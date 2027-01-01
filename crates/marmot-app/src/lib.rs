@@ -3037,6 +3037,7 @@ impl MarmotApp {
                     direct_handoffs_checked: std::collections::HashSet::new(),
                     released_backfill_reload_pending: true,
                     runner_post_join: HashMap::new(),
+                    post_join_skipped_groups: std::sync::Mutex::new(HashMap::new()),
                 },
             )),
             conversation_captures: Vec::new(),

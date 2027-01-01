@@ -31,28 +31,107 @@ pub(crate) struct Collection {
 }
 
 impl AppClient {
+    /// Whether `group_id` is projected and therefore eligible for post-join
+    /// history collection. Shared with [`AppClient::post_join_owed`] so
+    /// unprojected candidates (including groups that ended before their first
+    /// projection) do not keep the worker waking every 15 s.
+    pub(in crate::client) fn is_post_join_projected(&self, group_id: &GroupId) -> bool {
+        self.state.groups.contains(group_id)
+    }
+
+    /// Whether `group_id` is currently skipped by post-join because it is
+    /// terminal or unrecoverable, refreshing its cached `ChangeStamp` in place
+    /// on a stamp miss so unrelated state writes on a still-skipped group do
+    /// not falsely report owed post-join work or trip the missed-wake watchdog.
+    pub(in crate::client) fn post_join_group_is_skipped(
+        &self,
+        group_id: &GroupId,
+        stamp: marmot_session::ChangeStamp,
+    ) -> bool {
+        if self
+            .history_recovery
+            .post_join_skipped_groups()
+            .get(group_id)
+            .is_some_and(|cached| stamp.unchanged_since(cached))
+        {
+            return true;
+        }
+        match self.runtime.group_record(group_id) {
+            Ok(record) if record.is_terminal() || record.unrecoverable => {
+                self.history_recovery
+                    .post_join_skipped_groups()
+                    .insert(group_id.clone(), stamp);
+                true
+            }
+            Ok(_) => {
+                self.history_recovery
+                    .post_join_skipped_groups()
+                    .remove(group_id);
+                false
+            }
+            Err(error) => {
+                let app_error = AppError::from(error);
+                let unrecoverable = self.unrecoverable_fact(group_id, Err(&app_error));
+                if unrecoverable.value {
+                    if unrecoverable.settled {
+                        self.history_recovery
+                            .post_join_skipped_groups()
+                            .insert(group_id.clone(), stamp);
+                    }
+                    true
+                } else {
+                    self.history_recovery
+                        .post_join_skipped_groups()
+                        .remove(group_id);
+                    false
+                }
+            }
+        }
+    }
+
     pub(crate) fn advance_runner_post_join(
         &mut self,
     ) -> futures::future::BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async move {
+            let candidate_ids = self.runtime.owed_post_join_group_ids()?;
+            let projected_candidates: Vec<GroupId> = candidate_ids
+                .into_iter()
+                .filter(|group_id| self.is_post_join_projected(group_id))
+                .collect();
+            if projected_candidates.is_empty()
+                && self.history_recovery.state.runner_post_join.is_empty()
+            {
+                self.history_recovery.clear_post_join_skipped_groups();
+                return Ok(());
+            }
+            let candidate_set: HashSet<&GroupId> = projected_candidates.iter().collect();
+            self.history_recovery
+                .post_join_skipped_groups()
+                .retain(|group_id, _| candidate_set.contains(group_id));
+
+            let generations = self
+                .runtime
+                .group_change_generations(projected_candidates.iter());
+
+            let mut eligible = Vec::new();
+            for (group_id, generation) in projected_candidates.into_iter().zip(generations) {
+                if self.post_join_group_is_skipped(&group_id, generation.state) {
+                    continue;
+                }
+                eligible.push(group_id);
+            }
+
+            if eligible.is_empty() {
+                self.history_recovery.state.runner_post_join.clear();
+                return Ok(());
+            }
+
             let storage = self.app.account_storage(&self.state.label)?;
             let app = storage.app_storage();
             let now = self.wall_now_seconds();
             let routes = self.recovery_runner_routes_at(now)?;
             let mut waiting = HashSet::new();
-            for group in self.state.groups.clone() {
-                let Ok(bytes) = hex::decode(&group.group_id_hex) else {
-                    continue;
-                };
-                let group_id = GroupId::new(bytes);
-                if self
-                    .runtime
-                    .group_record(&group_id)
-                    .is_ok_and(|record| record.is_terminal())
-                    || self.group_unrecoverable(group_id.as_slice())
-                {
-                    continue;
-                }
+            for group_id in eligible {
                 let fetch = self.runtime.post_join_history_fetch(&group_id)?;
                 let obligations = self.runtime.maintenance_obligations_for_group(&group_id)?;
                 let prerequisite = obligations.iter().find(|job| {
@@ -252,12 +331,14 @@ impl AppClient {
                 } else {
                     Vec::new()
                 };
-                storage.with_transaction(|storage| {
-                    for update in &updates {
-                        storage.put_maintenance_obligation(update)?;
-                    }
-                    Ok::<_, cgka_traits::storage::StorageError>(())
-                })?;
+                if !updates.is_empty() {
+                    storage.with_transaction(|storage| {
+                        for update in &updates {
+                            storage.put_maintenance_obligation(update)?;
+                        }
+                        Ok::<_, cgka_traits::storage::StorageError>(())
+                    })?;
+                }
                 let fetch = self.runtime.post_join_history_fetch(group_id)?;
                 if fetch.is_some_and(|fetch| {
                     fetch.obligation_id == collection.copy && fetch.completion.is_none()

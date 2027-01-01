@@ -161,6 +161,7 @@ impl AppClient {
         &mut self,
         exchange: &Exchange,
         slot: &DeviceSlotId,
+        held: &mut Option<Vec<GroupId>>,
         flag: fn(DeviceSettingsV1) -> bool,
     ) -> Result<bool, AppError> {
         let Some(entry) = exchange.roster.devices.get(slot) else {
@@ -179,10 +180,13 @@ impl AppClient {
         }
         // A different id retires this intention only after every own Commit
         // has reached its outcome, exactly as the D37 recovery owner requires.
-        let held = self.epoch_gap_held_groups()?;
+        let held = match held {
+            Some(held) => held.as_slice(),
+            None => held.insert(self.epoch_gap_held_groups()?).as_slice(),
+        };
         if !self
             .runtime
-            .device_group_takes_commit(&exchange.group_id, &held)?
+            .device_group_takes_commit(&exchange.group_id, held)?
         {
             return Ok(false);
         }
@@ -290,7 +294,9 @@ impl AppClient {
                 if !recover_first {
                     return Err(AppError::DeviceGroupRefused("device_group_busy"));
                 }
-                self.settle_kept_device_edit(kept.clone()).await?;
+                let mut held = None;
+                self.settle_kept_device_edit(kept.clone(), &mut held)
+                    .await?;
                 continue;
             }
             let replaced = match kept {
@@ -308,8 +314,9 @@ impl AppClient {
                 written: vec![fresh_rename_id()],
                 replaced,
             };
+            let mut held = None;
             return match self
-                .commit_device_rename(&group_id, slot, entry.rename_id, record)
+                .commit_device_rename(&group_id, slot, entry.rename_id, record, &mut held)
                 .await?
             {
                 RenameCommit::Sent => Ok(()),
@@ -339,8 +346,9 @@ impl AppClient {
             return Ok(());
         }
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let mut held = None;
         for record in storage.device_renames()? {
-            if !self.settle_kept_device_edit(record).await? {
+            if !self.settle_kept_device_edit(record, &mut held).await? {
                 break;
             }
         }
@@ -352,12 +360,19 @@ impl AppClient {
     async fn settle_kept_device_edit(
         &mut self,
         mut record: DeviceRenameRecord,
+        held: &mut Option<Vec<GroupId>>,
     ) -> Result<bool, AppError> {
         let Some((group_id, roster)) = self.trusted_device_roster()? else {
             return Ok(false);
         };
-        let held = self.epoch_gap_held_groups()?;
-        if !self.runtime.device_group_takes_commit(&group_id, &held)? {
+        let held_slice = match held {
+            Some(held) => held.as_slice(),
+            None => held.insert(self.epoch_gap_held_groups()?).as_slice(),
+        };
+        if !self
+            .runtime
+            .device_group_takes_commit(&group_id, held_slice)?
+        {
             return Ok(false);
         }
         let slot = device_slot(&record.slot_id_hex)?;
@@ -373,7 +388,7 @@ impl AppClient {
             Standing::Lost => {
                 record.written.push(fresh_rename_id());
                 if let RenameCommit::Busy = self
-                    .commit_device_rename(&group_id, slot, entry.rename_id, record)
+                    .commit_device_rename(&group_id, slot, entry.rename_id, record, held)
                     .await?
                 {
                     return Ok(false);
@@ -393,9 +408,15 @@ impl AppClient {
         slot: DeviceSlotId,
         expected: Option<DeviceRenameId>,
         mut record: DeviceRenameRecord,
+        held: &mut Option<Vec<GroupId>>,
     ) -> Result<RenameCommit, AppError> {
         bound(&mut record, expected);
-        let held = self.epoch_gap_held_groups()?;
+        // Taking clears the caller's cache before this method awaits so any
+        // subsequent loop turn recomputes post-await epoch-gap holds.
+        let held_slice = match held.take() {
+            Some(held_slice) => held_slice,
+            None => self.epoch_gap_held_groups()?,
+        };
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let previous = storage.device_rename(&record.slot_id_hex)?;
         storage.put_device_rename(&record)?;
@@ -404,7 +425,7 @@ impl AppClient {
         let settings = record.settings;
         let edit = self
             .runtime
-            .edit_device_roster_entry(group_id, &slot, &held, |entry| {
+            .edit_device_roster_entry(group_id, &slot, &held_slice, |entry| {
                 // Only on the entry the record was built from: any other
                 // reads as unchanged, and the rename waits.
                 if entry.rename_id == expected {
@@ -418,7 +439,7 @@ impl AppClient {
             .await;
         let nothing_sent = match nothing_went_out(&edit) {
             Some(nothing_sent) => nothing_sent,
-            None => self.rename_never_went_out(group_id, &slot, rename_id, &held),
+            None => self.rename_never_went_out(group_id, &slot, rename_id, &held_slice),
         };
         let outcome = match edit {
             Ok(DeviceRosterEdit::Committed(effects)) => {

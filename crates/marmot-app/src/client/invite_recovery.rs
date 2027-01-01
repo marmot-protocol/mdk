@@ -82,6 +82,7 @@ impl AppClient {
                 .or_default()
                 .push(record);
         }
+        rows.recipient_recoveries = self.runtime.recipient_group_rejoin_statuses()?;
         Ok(rows)
     }
 
@@ -169,15 +170,24 @@ impl AppClient {
         }
         let history_notice_ids = read.group_notice_ids(group_id, facts);
         let sibling_recovery = self.sibling_recovery_status_for_group(group_id)?;
+        let automatic_recovery_failed = if group.is_terminal() || !group.unrecoverable {
+            false
+        } else if let Some(rows) = rows {
+            matches!(
+                rows.recipient_recoveries.get(group_id),
+                Some(marmot_session::GroupRejoinStatus::Parked { .. })
+            )
+        } else {
+            matches!(
+                self.runtime.group_rejoin_status(group_id)?,
+                marmot_session::GroupRejoinStatus::Parked { .. }
+            )
+        };
         let status = crate::GroupRecoveryStatus {
             pending_reinvites,
             failed_reinvites,
             group_id_hex: hex::encode(group_id.as_slice()),
-            automatic_recovery_failed: !group.is_terminal()
-                && matches!(
-                    self.runtime.group_rejoin_status(group_id)?,
-                    marmot_session::GroupRejoinStatus::Parked { .. }
-                ),
+            automatic_recovery_failed,
             rejoin_invitations,
             history_may_be_incomplete: !history_notice_ids.is_empty(),
             history_notice_ids,
@@ -292,29 +302,64 @@ impl AppClient {
         }
         self.app.ensure_storage_open("automatic group recovery")?;
         let mut before = Vec::new();
+        let mut before_statuses = None;
         for group_id in self.runtime.live_group_ids()? {
             if matches!(
                 self.runtime.epoch_state(&group_id),
                 Some(cgka_traits::EpochState::Unrecoverable { .. })
             ) {
-                let parked = matches!(
-                    self.runtime.group_rejoin_status(&group_id)?,
-                    marmot_session::GroupRejoinStatus::Parked { .. }
-                );
+                let group = self.runtime.group_record(&group_id)?;
+                let parked = if group.unrecoverable && !group.is_terminal() {
+                    let statuses = match &before_statuses {
+                        Some(statuses) => statuses,
+                        None => {
+                            before_statuses.insert(self.runtime.recipient_group_rejoin_statuses()?)
+                        }
+                    };
+                    matches!(
+                        statuses.get(&group_id),
+                        Some(marmot_session::GroupRejoinStatus::Parked { .. })
+                    )
+                } else {
+                    false
+                };
                 before.push((group_id, parked));
             }
         }
         self.sync_key_package_announcement_group()?;
         self.sync_device_tag_group()?;
         let _ = self.sync_sibling_recovery_nip59_deferrals();
-        let held = self.epoch_gap_held_groups()?;
+        let mut held = self.epoch_gap_held_groups()?;
         let peers = self.runtime.prepare_group_recovery_holding(&held);
         // Preparation can commit earlier groups before a later group fails.
         let mut status_changes = Ok(());
+        let mut after_statuses = None;
         for (group_id, parked) in before {
-            let changed = match self.runtime.group_rejoin_status(&group_id) {
-                Ok(status) => {
-                    parked != matches!(status, marmot_session::GroupRejoinStatus::Parked { .. })
+            let changed = match self.runtime.group_record(&group_id) {
+                Ok(group) if !group.unrecoverable || group.is_terminal() => parked,
+                Ok(_) => {
+                    let statuses = after_statuses.get_or_insert_with(|| {
+                        match self.runtime.recipient_group_rejoin_statuses() {
+                            Ok(statuses) => Some(statuses),
+                            Err(error) => {
+                                // A later snapshot cannot recover a missed refresh cue.
+                                if status_changes.is_ok() {
+                                    status_changes = Err(error);
+                                }
+                                None
+                            }
+                        }
+                    });
+                    match statuses {
+                        Some(statuses) => {
+                            let after_parked = matches!(
+                                statuses.get(&group_id),
+                                Some(marmot_session::GroupRejoinStatus::Parked { .. })
+                            );
+                            parked != after_parked
+                        }
+                        None => true,
+                    }
                 }
                 Err(error) => {
                     // A later snapshot cannot recover a missed refresh cue.
@@ -330,6 +375,7 @@ impl AppClient {
         }
         let peers = peers?;
         status_changes?;
+        let resolved_peers = !peers.is_empty();
         let directory = self.app.directory();
         for peer in peers {
             let member = hex::encode(peer.as_slice());
@@ -356,7 +402,9 @@ impl AppClient {
         self.app.ensure_storage_open("automatic group recovery")?;
         self.sync_key_package_announcement_group()?;
         self.sync_device_tag_group()?;
-        let held = self.epoch_gap_held_groups()?;
+        if resolved_peers {
+            held = self.epoch_gap_held_groups()?;
+        }
         let mut effects = marmot_session::AccountDeviceEffects::default();
         let result = self
             .runtime
@@ -377,16 +425,27 @@ impl AppClient {
     }
 
     pub(crate) fn retry_parked_rejoins(&mut self) -> Result<(), AppError> {
+        let mut statuses = None;
         for group_id in self.runtime.live_group_ids()? {
             if matches!(
                 self.runtime.epoch_state(&group_id),
                 Some(cgka_traits::EpochState::Unrecoverable { .. })
-            ) && matches!(
-                self.runtime.group_rejoin_status(&group_id)?,
-                marmot_session::GroupRejoinStatus::Parked { .. }
             ) {
-                self.runtime.retry_group_rejoin(&group_id)?;
-                self.mark_recovery_status_changed(&group_id);
+                let group = self.runtime.group_record(&group_id)?;
+                if !group.unrecoverable || group.is_terminal() {
+                    continue;
+                }
+                let map = match &statuses {
+                    Some(map) => map,
+                    None => statuses.insert(self.runtime.recipient_group_rejoin_statuses()?),
+                };
+                if matches!(
+                    map.get(&group_id),
+                    Some(marmot_session::GroupRejoinStatus::Parked { .. })
+                ) {
+                    self.runtime.retry_group_rejoin(&group_id)?;
+                    self.mark_recovery_status_changed(&group_id);
+                }
             }
         }
         Ok(())
@@ -602,6 +661,7 @@ fn without_consumed_packages<T>(packages: Vec<(String, bool, T)>) -> Vec<T> {
 pub(crate) struct InvitationRows {
     rejoins: HashMap<GroupId, Vec<PendingWelcome>>,
     reinvites: HashMap<GroupId, Vec<OwnCommitIntent>>,
+    recipient_recoveries: HashMap<GroupId, marmot_session::GroupRejoinStatus>,
 }
 
 /// What keeping a group's recovery status rests on besides its group's
@@ -683,11 +743,12 @@ mod tests {
         for fail_status_read in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let (app, _, _) = fixture::app(&dir, "wss://relay.example");
-            let mut client = app.client("alice").await.unwrap();
-            let mut groups = [
-                fixture::group(&mut client, "first").await,
-                fixture::group(&mut client, "second").await,
-            ];
+            let mut client = crate::client::boxed(|| app.client("alice")).await.unwrap();
+            let first = crate::client::boxed(|| fixture::group(&mut client, "first")).await;
+            let second = crate::client::boxed(|| fixture::group(&mut client, "second")).await;
+            let mut groups = [first, second];
+            let corrupt_group =
+                crate::client::boxed(|| fixture::group(&mut client, "corrupt-status")).await;
             groups.sort_by(|left, right| left.as_slice().cmp(right.as_slice()));
             drop(client);
 
@@ -697,7 +758,7 @@ mod tests {
                 halted.unrecoverable = true;
                 storage.put_group(&halted).unwrap();
             }
-            let mut client = app.client("alice").await.unwrap();
+            let mut client = crate::client::boxed(|| app.client("alice")).await.unwrap();
             for group in &groups {
                 client.runtime.retry_group_rejoin(group).unwrap();
             }
@@ -730,13 +791,16 @@ mod tests {
                         "CREATE TRIGGER fail_status_read AFTER UPDATE ON cgka_group_rejoin
                  WHEN NEW.group_id = x'{}' AND NEW.role = 0
                  BEGIN INSERT INTO cgka_group_rejoin (group_id, role, request_id, record)
-                 VALUES (NEW.group_id, 1, zeroblob(32), x'00'); END;",
+                 VALUES (x'{}', 0, zeroblob(32), x'00'); END;",
                         hex::encode(groups[0].as_slice()),
+                        hex::encode(corrupt_group.as_slice()),
                     ))
                     .unwrap();
             }
 
-            let error = client.advance_auto_recovery().await.unwrap_err();
+            let error = crate::client::boxed(|| client.advance_auto_recovery())
+                .await
+                .unwrap_err();
             assert!(
                 matches!(
                     error.as_engine_error(),
@@ -751,7 +815,10 @@ mod tests {
                     Err(cgka_traits::storage::StorageError::Serialization(_))
                 ));
                 connection
-                    .execute("DELETE FROM cgka_group_rejoin WHERE role = 1", [])
+                    .execute(
+                        "DELETE FROM cgka_group_rejoin WHERE group_id = ?1 AND role = 0",
+                        [corrupt_group.as_slice()],
+                    )
                     .unwrap();
             }
             let after = storage.list_group_recoveries().unwrap();

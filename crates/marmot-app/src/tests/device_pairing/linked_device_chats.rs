@@ -5849,3 +5849,217 @@ async fn a_chat_whose_relays_refuse_every_add_spends_ever_fewer_key_packages() {
     )
     .await;
 }
+
+/// Both `add_linked_devices_to_chats` and `fill_sibling_chat_gaps` must load
+/// epoch-gap holds lazily on their first settings check rather than seeding
+/// their settings cache from the pass-start `held` snapshot captured before
+/// earlier maintenance steps (Welcome sends, sibling recovery, account seed
+/// upkeep). When a preceding maintenance step records a new hold on the device
+/// group, a replaced local opt-out must defer the Add until the hold clears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linked_chat_scans_observe_hold_recorded_after_pass_snapshot() {
+    for gap_fill in [false, true] {
+        let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+        let chat = create_chat(&mut phone.client, "chat 0", &[]).await;
+        let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        for device in [&mut phone, &mut laptop] {
+            converge_device_group(&mut device.client, &relay, &mut device.cursor, &group, 8).await;
+        }
+        // Leave a Standing::Replaced local opt-out on `phone`: `phone` opted
+        // `laptop` out, then `laptop` turned `add_to_all_chats` back on with a
+        // newer rename id. Retiring that opt-out requires the device group not
+        // to be epoch-gap held.
+        let slot_hex = laptop.slot_hex();
+        let slot: [u8; 32] = hex::decode(&slot_hex).unwrap().try_into().unwrap();
+        boxed(|| {
+            phone
+                .client
+                .update_linked_device_settings(&slot_hex, Some(false), None, None)
+        })
+        .await
+        .unwrap();
+        for device in [&mut phone, &mut laptop] {
+            converge_device_group(&mut device.client, &relay, &mut device.cursor, &group, 8).await;
+        }
+        boxed(|| {
+            laptop
+                .client
+                .update_linked_device_settings(&slot_hex, Some(true), None, None)
+        })
+        .await
+        .unwrap();
+        for device in [&mut phone, &mut laptop] {
+            converge_device_group(&mut device.client, &relay, &mut device.cursor, &group, 8).await;
+        }
+        assert!(
+            phone.roster(&group).devices[&slot]
+                .settings
+                .add_to_all_chats
+        );
+        assert_eq!(
+            phone
+                .storage()
+                .device_rename(&slot_hex)
+                .unwrap()
+                .and_then(|record| record.settings)
+                .map(|settings| settings.add_to_all_chats),
+            Some(false),
+            "phone still retains its replaced local opt-out"
+        );
+        if gap_fill {
+            account_database(&phone.app)
+                .execute(
+                    "UPDATE device_links SET decided_at = decided_at - ?1",
+                    [i64::try_from(LINK_CHAT_ADD_SECS).unwrap()],
+                )
+                .unwrap();
+        }
+
+        // Queue an owed sibling Welcome whose send runs between the pass-start
+        // `epoch_gap_held_groups` snapshot and the linked-device chat scans:
+        // pause maintenance during `create_chat` so the founding 461 stays
+        // uncarried until `send_owed_sibling_welcomes` publishes it below.
+        phone.client.pause_maintenance();
+        let _trigger_chat = create_chat(&mut phone.client, "trigger", &[]).await;
+        phone.client.resume_maintenance();
+        assert!(
+            !phone
+                .client
+                .runtime
+                .owed_sibling_welcomes(cgka_traits::Timestamp(phone.client.wall_now_seconds()))
+                .unwrap()
+                .is_empty(),
+            "creating trigger chat while relay is unavailable leaves a sibling Welcome owed"
+        );
+        let taken_before = taken_from(&phone, &laptop);
+        assert!(held_from(&phone, &laptop) > 0);
+
+        // Mirror `run_due_maintenance` (`client/mod.rs:2564-2603`): capture
+        // `held` before `send_owed_sibling_welcomes`, record a new epoch-gap
+        // hold on the device group during that preceding maintenance step, then
+        // run the chat scan with the stale pass-start `&held` slice.
+        let held = phone.client.epoch_gap_held_groups().unwrap();
+        assert!(
+            held.is_empty(),
+            "device group is not held at the pass-start snapshot"
+        );
+        let dg_epoch = phone.client.runtime.group_record(&group).unwrap().epoch.0;
+        let app_for_hook = phone.app.clone();
+        let group_for_hook = group.clone();
+        let hold_recorded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hold_recorded_hook = hold_recorded.clone();
+        *relay.on_published.lock().unwrap() = Some(Box::new(move |_| {
+            if !hold_recorded_hook.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                app_for_hook
+                    .account_storage("alice")
+                    .unwrap()
+                    .app_storage()
+                    .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+                        group_id_hex: hex::encode(group_for_hook.as_slice()),
+                        stalled_epoch: dg_epoch,
+                    }])
+                    .unwrap();
+            }
+        }));
+        boxed(|| phone.client.send_owed_sibling_welcomes(&held)).await;
+        *relay.on_published.lock().unwrap() = None;
+        assert!(
+            hold_recorded.load(std::sync::atomic::Ordering::Acquire),
+            "preceding send_owed_sibling_welcomes step must publish and record the hold"
+        );
+        let current_held = phone.client.epoch_gap_held_groups().unwrap();
+        assert_eq!(
+            current_held,
+            vec![group.clone()],
+            "device group is now held before the chat scan starts"
+        );
+        assert!(
+            phone
+                .client
+                .runtime
+                .device_group_takes_commit(&group, &held)
+                .unwrap(),
+            "stale pass-start snapshot alone would still admit the Add"
+        );
+        assert!(
+            !phone
+                .client
+                .runtime
+                .device_group_takes_commit(&group, &current_held)
+                .unwrap(),
+            "fresh holds must defer the Add"
+        );
+
+        let mut selection = Default::default();
+        if gap_fill {
+            phone.client.device_group_retry_at = None;
+            boxed(|| {
+                phone
+                    .client
+                    .fill_sibling_chat_gaps(&held, 1, &mut selection)
+            })
+            .await;
+            assert!(
+                phone.client.sibling_chat_gaps.last_ready_targets.is_empty(),
+                "newly recorded hold must exclude laptop from gap-fill settings eligibility before group_quiet runs"
+            );
+            assert!(
+                phone.client.device_group_retry_at.is_some(),
+                "newly recorded hold observed during gap-fill settings check must schedule a quiet retry"
+            );
+        } else {
+            assert_eq!(
+                boxed(|| phone
+                    .client
+                    .add_linked_devices_to_chats(&held, &mut selection))
+                .await,
+                0,
+                "newly recorded hold must defer add_linked_devices_to_chats"
+            );
+        }
+        assert_eq!(
+            taken_from(&phone, &laptop),
+            taken_before,
+            "newly recorded hold must defer spending private stock (gap_fill={gap_fill})"
+        );
+        assert_eq!(
+            leaves_of(&phone, &laptop, &chat, &group),
+            0,
+            "newly recorded hold must defer adding laptop to chat (gap_fill={gap_fill})"
+        );
+
+        // Once the hold clears, the scan admits the Add cleanly.
+        account_database(&phone.app)
+            .execute(
+                "DELETE FROM account_recovery_epoch_gaps WHERE group_id = ?1",
+                [group.as_slice()],
+            )
+            .unwrap();
+        assert!(phone.client.epoch_gap_held_groups().unwrap().is_empty());
+        let mut selection = Default::default();
+        if gap_fill {
+            boxed(|| {
+                phone
+                    .client
+                    .fill_sibling_chat_gaps(&held, 1, &mut selection)
+            })
+            .await;
+            assert_eq!(
+                phone.client.sibling_chat_gaps.last_ready_targets,
+                vec![slot],
+                "clearing the hold must admit laptop as a gap-fill ready target"
+            );
+        } else {
+            assert_eq!(
+                boxed(|| phone
+                    .client
+                    .add_linked_devices_to_chats(&held, &mut selection))
+                .await,
+                1
+            );
+        }
+        assert_eq!(taken_from(&phone, &laptop), taken_before + 1);
+        assert_eq!(leaves_of(&phone, &laptop, &chat, &group), 1);
+    }
+}

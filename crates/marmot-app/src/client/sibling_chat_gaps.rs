@@ -261,6 +261,10 @@ pub(crate) struct SiblingChatGaps {
     /// journey test can find an approver quiet without waiting for it.
     #[cfg(test)]
     pub(crate) test_approver_clock_ahead: u64,
+    /// The ready targets computed by `gap_siblings` on the most recent
+    /// `try_fill_sibling_chat_gaps` pass, before `group_quiet` runs.
+    #[cfg(test)]
+    pub(crate) last_ready_targets: Vec<DeviceSlotId>,
 }
 
 impl SiblingChatGaps {
@@ -558,14 +562,19 @@ impl AppClient {
         slot: &DeviceSlotId,
     ) -> Result<Vec<GroupId>, AppError> {
         let mut chats = self.stock_waiters(slot);
-        if chats.is_empty() || !self.gap_siblings(exchange)?.ready.contains(slot) {
+        let mut held = None;
+        if chats.is_empty() || !self.gap_siblings(exchange, &mut held)?.ready.contains(slot) {
             return Ok(Vec::new());
         }
         chats.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
         Ok(chats)
     }
 
-    fn gap_siblings(&mut self, exchange: &Exchange) -> Result<GapSiblings, AppError> {
+    fn gap_siblings(
+        &mut self,
+        exchange: &Exchange,
+        held: &mut Option<Vec<GroupId>>,
+    ) -> Result<GapSiblings, AppError> {
         let excluded = self.excluded_sibling_slots(exchange)?;
         let mut siblings = GapSiblings {
             eligible: Vec::new(),
@@ -583,9 +592,9 @@ impl AppClient {
                 && exchange.link_made(slot)
             {
                 siblings.eligible.push(*slot);
-                match self
-                    .device_setting_ready(exchange, slot, |settings| settings.add_to_all_chats)
-                {
+                match self.device_setting_ready(exchange, slot, held, |settings| {
+                    settings.add_to_all_chats
+                }) {
                     Ok(true) => siblings.ready.push(*slot),
                     Ok(false) => {}
                     Err(error) => {
@@ -809,24 +818,45 @@ impl AppClient {
         let Some(exchange) = self.device_group_exchange()? else {
             return Ok(());
         };
+        // Load holds lazily on the first settings check so holds recorded by
+        // earlier maintenance steps (Welcome sends, sibling recovery, account
+        // seed upkeep) are never masked by the pass-start snapshot.
+        let mut held_cache = None;
         let GapSiblings {
             eligible,
             ready,
             mut first_error,
-        } = self.gap_siblings(&exchange)?;
+        } = self.gap_siblings(&exchange, &mut held_cache)?;
+        #[cfg(test)]
+        {
+            self.sibling_chat_gaps.last_ready_targets = ready.clone();
+        }
+        let current_held = held_cache.as_deref().unwrap_or(held);
         // What only an event or the device group's hold ending changes: its
         // due chats wait for that, not for a 15 s retry (mdk#3265).
         let sender_blocked = ready.is_empty()
-            || held.contains(&exchange.group_id)
+            || current_held.contains(&exchange.group_id)
             || !claimant_is_eligible(&exchange, &exchange.own_slot)
             || !exchange.tagged;
-        if held.contains(&exchange.group_id) {
-            // Look again when the device group's hold ends.
-            self.retry_when_quiet(&exchange.group_id)?;
-        }
         let sender_ready = !sender_blocked && self.group_quiet(&exchange.group_id)?;
-        self.sibling_chat_gaps.sender_waiting = sender_blocked
-            || (!sender_ready && self.quiet_retry_at(&exchange.group_id)? != Some(0));
+        let device_group_held = current_held.contains(&exchange.group_id);
+        let quiet_retry = if device_group_held || (!sender_blocked && !sender_ready) {
+            self.quiet_retry_at(&exchange.group_id)?
+        } else {
+            None
+        };
+        if let Some(at) = quiet_retry {
+            if at > 0 {
+                // Look again when the device group's epoch-gap hold ends,
+                // including a hold recorded after the pass-start snapshot.
+                self.device_group_retry_at =
+                    Some(self.device_group_retry_at.map_or(at, |next| next.min(at)));
+            } else if device_group_held {
+                self.device_group_work_changed = true;
+            }
+        }
+        self.sibling_chat_gaps.sender_waiting =
+            sender_blocked || (!sender_ready && quiet_retry != Some(0));
         if eligible.is_empty() {
             self.sibling_chat_gaps.sender_waiting = false;
             self.sibling_chat_gaps.eligibility = None;
@@ -1131,7 +1161,8 @@ impl AppClient {
             {
                 continue;
             }
-            let current_siblings = self.gap_siblings(&current)?;
+            let mut held = None;
+            let current_siblings = self.gap_siblings(&current, &mut held)?;
             if let Some(error) = current_siblings.first_error {
                 first_error.get_or_insert(error);
             }

@@ -218,8 +218,12 @@ impl AppClient {
         // Chats whose acceptance this scan recorded: no device is added to
         // them before that acceptance is sent, after the scan.
         let mut awaiting_acceptance = HashSet::new();
+        // Load holds lazily on the first settings check so holds recorded by
+        // earlier maintenance steps (Welcome sends, sibling recovery, account
+        // seed upkeep) are never masked by the pass-start snapshot.
+        let mut held_cache = None;
         for mut device in new_devices {
-            match self.device_setting_ready(&exchange, &device.slot, |settings| {
+            match self.device_setting_ready(&exchange, &device.slot, &mut held_cache, |settings| {
                 settings.add_to_all_chats
             }) {
                 Ok(true) => {}
@@ -354,6 +358,7 @@ impl AppClient {
                 let result = self
                     .add_sibling_to_chat_or_wait(&chat, &device.slot, candidate)
                     .await;
+                held_cache = None;
                 if let Err(error) = result {
                     actionable_remaining = actionable_remaining.saturating_sub(1);
                     first_error.get_or_insert(error);
@@ -388,12 +393,14 @@ impl AppClient {
                     }
                 }
             }
-            if complete
-                && let Err(error) = self
+            if complete {
+                let reported = self
                     .report_link_chats(&exchange, &device, &expected, remaining, closed_count)
-                    .await
-            {
-                first_error.get_or_insert(error);
+                    .await;
+                held_cache = None;
+                if let Err(error) = reported {
+                    first_error.get_or_insert(error);
+                }
             }
         }
         first_error.map_or(Ok(()), Err)

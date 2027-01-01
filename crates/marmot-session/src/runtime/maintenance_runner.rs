@@ -515,6 +515,20 @@ where
             .and_then(|state| state.post_join_history))
     }
 
+    /// Group ids that currently owe a post-join history fetch or still hold a
+    /// `PostJoin` obligation in `CatchUp`/`EoseTimeout`.
+    #[doc(hidden)]
+    pub fn owed_post_join_group_ids(&self) -> SessionResult<Vec<GroupId>> {
+        self.session.owed_post_join_group_ids()
+    }
+
+    /// Whether `group_id` currently owes a post-join history fetch or still
+    /// holds a `PostJoin` obligation in `CatchUp`/`EoseTimeout`.
+    #[doc(hidden)]
+    pub fn group_has_owed_post_join(&self, group_id: &GroupId) -> SessionResult<bool> {
+        self.session.group_has_owed_post_join(group_id)
+    }
+
     /// Record that the subscription for the group's owed post-join history
     /// fetch is installed, and return that fetch's id. Its deadline starts
     /// here, and again at every installation. The self-update obligation's

@@ -154,11 +154,12 @@ where
         if !self.maintenance_is_paused() {
             self.account_devices_activations_due(held, &mut due);
         }
+        let mut delivery_rows = None;
         for obligation in obligations
             .iter()
             .filter(|obligation| obligation_open(obligation))
         {
-            self.obligation_due(obligation, held, &mut due)?;
+            self.obligation_due(obligation, held, &mut delivery_rows, &mut due)?;
         }
         Ok(due)
     }
@@ -167,6 +168,7 @@ where
         &self,
         obligation: &MaintenanceObligation,
         held: &[(GroupId, Timestamp)],
+        delivery_rows: &mut Option<GroupMaintenanceRows>,
         due: &mut MaintenanceDue,
     ) -> AccountResult<()> {
         if self
@@ -220,7 +222,9 @@ where
                     held.iter().find(|(group, _)| *group == obligation.group_id)
                 {
                     due.at(*until);
-                } else if let Some(until) = self.commit_delivery_hold_until(&obligation.group_id)? {
+                } else if let Some(until) =
+                    self.commit_delivery_hold_until(&obligation.group_id, delivery_rows)?
+                {
                     due.at(until);
                 } else {
                     due.owed();
@@ -232,10 +236,19 @@ where
 
     /// When the commit-delivery hold on `group_id`'s self-update ends, if
     /// one holds it now.
-    fn commit_delivery_hold_until(&self, group_id: &GroupId) -> AccountResult<Option<Timestamp>> {
+    fn commit_delivery_hold_until(
+        &self,
+        group_id: &GroupId,
+        delivery_rows: &mut Option<GroupMaintenanceRows>,
+    ) -> AccountResult<Option<Timestamp>> {
         let now = self.wall_clock.now();
+        let rows = match delivery_rows {
+            Some(rows) => rows,
+            None => delivery_rows.insert(self.group_maintenance_rows()?),
+        };
         Ok(self
-            .undelivered_commit(group_id)?
+            .undelivered_commit_until_in(group_id, Some(rows))?
+            .0
             .map(|commit| {
                 Timestamp(
                     commit
