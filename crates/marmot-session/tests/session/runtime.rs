@@ -519,6 +519,9 @@ struct RecordingAdapterInner {
     /// return `v`, allowing tests to model a frame-only NIP-11 limit without
     /// a verified event-size limit above 64 KiB).
     welcome_verified_limit: Mutex<Option<Option<usize>>>,
+    /// Relays marked ineligible for anonymous Welcome publishes (e.g. NIP-11
+    /// `auth_required: true`).
+    welcome_ineligible: Mutex<Vec<TransportEndpoint>>,
     /// Each warm-up's endpoints, in order.
     warm_ups: Mutex<Vec<Vec<TransportEndpoint>>>,
     /// Fail every warm-up's lookups, leaving the limits unknown.
@@ -706,6 +709,12 @@ impl RecordingAdapter {
     /// 1 MB frame limit).
     fn limit_welcomes_verified_to(&self, verified_max_event_bytes: Option<usize>) {
         *self.inner.welcome_verified_limit.lock().unwrap() = Some(verified_max_event_bytes);
+    }
+
+    /// Mark `endpoints` as ineligible for anonymous Welcome delivery (for
+    /// example, NIP-11 `auth_required: true`).
+    fn mark_welcome_ineligible(&self, endpoints: Vec<TransportEndpoint>) {
+        *self.inner.welcome_ineligible.lock().unwrap() = endpoints;
     }
 
     /// Each warm-up's endpoints, in order.
@@ -1034,6 +1043,7 @@ impl TransportAdapter for RecordingAdapter {
             self.inner.looked_up.lock().unwrap().clone(),
             *self.inner.welcome_limit.lock().unwrap(),
             *self.inner.welcome_verified_limit.lock().unwrap(),
+            self.inner.welcome_ineligible.lock().unwrap().clone(),
         ))
     }
 
@@ -1398,8 +1408,15 @@ async fn invite_dropped_mid_seal_is_rolled_back_by_maintenance() {
 
 /// [`RecordingAdapter`]'s cached limits: each looked-up relay's `max_event_bytes`
 /// is the second field (0 unless a test raises it), its optional third field
-/// overrides `verified_max_event_bytes`, and every other limit is unknown.
-struct LookedUpLimits(Vec<TransportEndpoint>, usize, Option<Option<usize>>);
+/// overrides `verified_max_event_bytes`, the fourth lists relays ineligible for
+/// anonymous Welcome publishes (`welcome_ineligible`), and every other limit is
+/// unknown.
+struct LookedUpLimits(
+    Vec<TransportEndpoint>,
+    usize,
+    Option<Option<usize>>,
+    Vec<TransportEndpoint>,
+);
 
 impl cgka_traits::EventSizeLimits for LookedUpLimits {
     fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
@@ -1414,6 +1431,10 @@ impl cgka_traits::EventSizeLimits for LookedUpLimits {
             Some(override_limit) => override_limit,
             None => Some(self.1),
         }
+    }
+
+    fn welcome_ineligible(&self, endpoint: &TransportEndpoint) -> bool {
+        self.3.contains(endpoint)
     }
 }
 

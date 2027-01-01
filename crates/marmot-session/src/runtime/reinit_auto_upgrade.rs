@@ -523,9 +523,24 @@ where
                 .welcome_oversized_for_relays(&recipients, referenced)
                 .await
                 .is_none();
-            return Ok(
-                (!referenced_fits).then_some(ReInitPhase2Undeliverable::ReferencedWelcomeTooLarge)
-            );
+            // `welcome_size_class_over` intentionally falls back to all
+            // endpoints when every relay is `welcome_ineligible` (e.g.
+            // `auth_required`) so general sends do not misreport auth gates as
+            // `EventTooLarge`. Phase 2 Welcomes are always sent anonymously,
+            // so preflight must require at least one reachable inbox relay
+            // eligible for anonymous delivery before retiring `G_old`.
+            let limits = self.adapter.event_size_limits();
+            let every_recipient_has_eligible_relay = referenced.iter().all(|welcome| {
+                let Ok(target) = self.routing.inbox_target(&welcome.recipient) else {
+                    return false;
+                };
+                limits
+                    .publish_endpoints(&target)
+                    .iter()
+                    .any(|endpoint| !limits.welcome_ineligible(endpoint))
+            });
+            return Ok((!(referenced_fits && every_recipient_has_eligible_relay))
+                .then_some(ReInitPhase2Undeliverable::ReferencedWelcomeTooLarge));
         }
         // Above the 64 KiB inline threshold, only explicitly verified relay
         // limits (e.g. a deployment override, never an unverified NIP-11

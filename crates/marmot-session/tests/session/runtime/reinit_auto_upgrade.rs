@@ -1774,18 +1774,70 @@ mod reinit_auto_upgrade {
         assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
         let commit_due = schedule.due_at;
 
-        // Relay has only a large unverified frame limit (no verified event-size
-        // limit above threshold): inline is NOT admitted, but Phase 2 can use
-        // the group-only predecessor endpoint, so Phase 1 commits cleanly.
+        // First: Bob's sole inbox relay requires auth (`welcome_ineligible`)
+        // and its byte limit rejects inline while fitting the referenced
+        // Welcome. Phase 1 must stay on hold because Phase 2 delivers Welcomes
+        // anonymously and no eligible inbox relay exists.
+        let measured = fixture
+            .alice
+            .runtime
+            .session()
+            .measure_reinit_phase2_before_commit(
+                &group_id,
+                REINIT_PQ_SUITE,
+                cgka_engine::ReInitAccountProofTransition::Preserve,
+                true,
+            )
+            .unwrap();
+        let largest = |welcomes: &[cgka_traits::OutboundWelcome]| {
+            welcomes
+                .iter()
+                .map(|welcome| fixture.alice.runtime.sealed_welcome_len(welcome))
+                .max()
+                .unwrap()
+        };
+        let inline_len = largest(&measured.inline.welcomes);
+        let referenced_len = largest(&measured.by_reference.expect("Bob takes references"));
+        assert!(referenced_len < inline_len, "{referenced_len} < {inline_len}");
+
         let relay = TransportEndpoint(REINIT_RELAY.into());
         fixture
             .alice
             .adapter
-            .refuse_welcomes_as_too_large(vec![relay]);
+            .refuse_welcomes_as_too_large(vec![relay.clone()]);
+        fixture
+            .alice
+            .adapter
+            .limit_welcomes_to((referenced_len + inline_len) / 2);
+        fixture
+            .alice
+            .adapter
+            .mark_welcome_ineligible(vec![relay]);
+
+        fixture.run_at(commit_due.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert_eq!(
+            maintenance.reinit_request, None,
+            "Phase 1 must stay on hold when a member's only inbox relay requires auth"
+        );
+        let schedule = maintenance
+            .reinit_auto_upgrade
+            .expect("the countdown is kept");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        assert_eq!(
+            schedule.undeliverable,
+            Some(cgka_traits::ReInitPhase2Undeliverable::ReferencedWelcomeTooLarge)
+        );
+
+        // Once the relay allows anonymous Welcome delivery and has only a large
+        // unverified frame limit (no verified event-size limit above threshold),
+        // inline is NOT admitted, but Phase 2 can use the group-only
+        // predecessor endpoint, so the retry commits Phase 1 cleanly.
+        fixture.alice.adapter.mark_welcome_ineligible(Vec::new());
         fixture.alice.adapter.limit_welcomes_to(999_990);
         fixture.alice.adapter.limit_welcomes_verified_to(Some(512));
 
-        fixture.run_at(commit_due.0).await;
+        fixture.run_at(schedule.due_at.0).await;
         let maintenance = fixture.alice.maintenance(&group_id);
         assert!(
             maintenance.reinit_request.is_some(),
