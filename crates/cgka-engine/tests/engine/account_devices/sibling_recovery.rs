@@ -33,10 +33,10 @@ use cgka_engine::ratchet_tree_blob::decrypt_and_verify_ratchet_tree_blob;
 use cgka_engine::{
     ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY,
     MAX_RETAINED_SIBLING_RECOVERY_KPS_PER_GROUP_SLOT, OwedSiblingWelcome,
-    RatchetTreeFetchInspection, SiblingRecoveryGrant, SiblingRecoveryGrantOptions,
-    SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome, SiblingRecoveryMessage,
-    SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation, SiblingRecoveryProbeTip,
-    SiblingRecoveryStageOutcome, SiblingRecoveryWelcome,
+    RatchetTreeFetchInspection, SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS, SiblingRecoveryGrant,
+    SiblingRecoveryGrantOptions, SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome,
+    SiblingRecoveryMessage, SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation,
+    SiblingRecoveryProbeTip, SiblingRecoveryStageOutcome, SiblingRecoveryWelcome,
 };
 use cgka_traits::app_components::{
     DEVICE_ROSTER_COMPONENT_ID, DeviceRosterV1, DeviceSlotId, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
@@ -292,15 +292,37 @@ fn found_routed_group_with_admins(
     gid
 }
 
-/// Set up a chat with `alice` (external account, admin) and two tagged siblings
-/// of `bob` (`bob1` at slot 1, `bob2` at slot 2) in `bob`'s device group.
-fn two_sibling_chat(
+fn device_with_clock(account: &[u8], clock: Arc<AtomicU64>) -> Device {
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut supported = default_group_components();
+    supported.extend([
+        ACCOUNT_DEVICES_COMPONENT_ID,
+        DEVICE_ROSTER_COMPONENT_ID,
+        cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID,
+    ]);
+    let engine = EngineBuilder::new(storage.clone())
+        .identity(pad32(account))
+        .account_identity_proof_signer(support::proof_signer(account))
+        .supported_app_components(supported)
+        .feature_registry(selfremove_registry())
+        .maintenance_sources(
+            Arc::new(AtomicWallClock(clock)),
+            Arc::new(cgka_engine::OsEntropy),
+        )
+        .peeler(Box::new(PEELER))
+        .build()
+        .unwrap();
+    Device { engine, storage }
+}
+
+fn finish_two_sibling_chat(
+    mut alice: Device,
+    mut bob1: Device,
+    mut bob2: Device,
+    device_gid: GroupId,
     require_account_devices: bool,
     bob_is_admin: bool,
 ) -> (Device, Device, Device, GroupId, GroupId) {
-    let (mut bob1, mut rest, device_gid) = tagged_devices(b"bob", 1);
-    let mut bob2 = rest.pop().unwrap();
-    let mut alice = chat_device(b"alice");
     let initial_admins = if bob_is_admin {
         vec![bob1.engine.self_id()]
     } else {
@@ -322,6 +344,47 @@ fn two_sibling_chat(
         )
     };
     (alice, bob1, bob2, gid, device_gid)
+}
+
+/// Set up a chat with `alice` (external account, admin) and two tagged siblings
+/// of `bob` (`bob1` at slot 1, `bob2` at slot 2) in `bob`'s device group.
+fn two_sibling_chat(
+    require_account_devices: bool,
+    bob_is_admin: bool,
+) -> (Device, Device, Device, GroupId, GroupId) {
+    let (bob1, mut rest, device_gid) = tagged_devices(b"bob", 1);
+    let bob2 = rest.pop().unwrap();
+    let alice = chat_device(b"alice");
+    finish_two_sibling_chat(
+        alice,
+        bob1,
+        bob2,
+        device_gid,
+        require_account_devices,
+        bob_is_admin,
+    )
+}
+
+/// Same as [`two_sibling_chat`] with all three engines pinned to `clock`.
+fn two_sibling_chat_with_clock(
+    require_account_devices: bool,
+    bob_is_admin: bool,
+    clock: Arc<AtomicU64>,
+) -> (Device, Device, Device, GroupId, GroupId) {
+    let (bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+        device_with_clock(b"bob", clock.clone()),
+        device_with_clock(b"bob", clock.clone()),
+    ]);
+    let bob2 = rest.pop().unwrap();
+    let alice = device_with_clock(b"alice", clock);
+    finish_two_sibling_chat(
+        alice,
+        bob1,
+        bob2,
+        device_gid,
+        require_account_devices,
+        bob_is_admin,
+    )
 }
 
 #[test]
@@ -5704,12 +5767,14 @@ fn negative_grant_and_tentative_welcome_validations_reject_without_mutating_stat
     use openmls::prelude::{Lifetime, MlsMessageOut};
     use tls_codec::Serialize as _;
 
-    let (mut alice, mut bob1, mut bob2, gid, device_gid) = two_sibling_chat(true, true);
+    let now = now_secs();
+    let clock = Arc::new(AtomicU64::new(now));
+    let (mut alice, mut bob1, mut bob2, gid, device_gid) =
+        two_sibling_chat_with_clock(true, true, clock.clone());
     let roster = current_roster(&bob1, &device_gid);
     let coord_slot = slot(1);
     let req_slot = slot(2);
     let req_id = [0x96; 32];
-    let now = now_secs();
     let exp = now + 300;
 
     let c = send_commit(&mut alice, self_update(&gid), &gid);
@@ -5754,17 +5819,29 @@ fn negative_grant_and_tentative_welcome_validations_reject_without_mutating_stat
         panic!("expected grant");
     };
 
-    // 1. expires_at > now + 660 (clock skew exceeded) rejected on both probe and grant.
-    let skew_now = now_secs();
-    let mut skew_probe = probe.clone();
-    skew_probe.expires_at = skew_now + 665;
+    // 1. expires_at > now + 660 (clock skew exceeded) rejected on both probe and grant,
+    //    while the exact `now + 660` boundary is still accepted on probe evaluation.
+    //    Shift the pinned wall clock relative to `exp` so both checks are deterministic
+    //    and `valid_grant` keeps a valid TBS signature (testing the TTL check rather
+    //    than failing later on signature mismatch).
+    clock.store(
+        exp - SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS,
+        Ordering::SeqCst,
+    );
     assert!(matches!(
         bob1.engine
-            .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &skew_probe),
+            .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &probe),
+        Ok(SiblingRecoveryProbeEvaluation::Eligible { .. })
+    ));
+    clock.store(
+        exp - SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS - 1,
+        Ordering::SeqCst,
+    );
+    assert!(matches!(
+        bob1.engine
+            .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &probe),
         Err(EngineError::GroupRecoverySourceMismatch { .. })
     ));
-    let mut skew_grant = valid_grant.clone();
-    skew_grant.expires_at = skew_now + 665;
     assert!(matches!(
         bob1.engine.stage_sibling_recovery_grant(
             &gid,
@@ -5772,11 +5849,12 @@ fn negative_grant_and_tentative_welcome_validations_reject_without_mutating_stat
             req_slot,
             probe.tip,
             corroborated_by_other_account,
-            &skew_grant,
+            &valid_grant,
             OutboundRatchetTreeMode::Inline,
         ),
         Err(EngineError::GroupRecoverySourceMismatch { .. })
     ));
+    clock.store(now, Ordering::SeqCst);
 
     // 2. Corrupted device_signature rejected on coordinator staging.
     let mut bad_sig_grant = valid_grant.clone();
@@ -6058,7 +6136,7 @@ fn negative_grant_and_tentative_welcome_validations_reject_without_mutating_stat
         };
         bob1.engine.confirm_published(pending).unwrap();
         assert_accepted(&mut alice, &recover_commit, &gid);
-        let (_, valid_rw) = take_owed_recovery_welcome(&bob1, &gid);
+        let (_, valid_rw) = take_owed_recovery_welcome_at(&bob1, &gid, Timestamp(now));
 
         // (a) Wrong coordinator_key_hash in expected_grant -> GroupInfo.signer check rejects!
         let wrong_signer_grant = ExpectedSiblingRecoveryGrant {
