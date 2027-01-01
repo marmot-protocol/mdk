@@ -40,6 +40,10 @@ Tests: `tests/home.rs` (account home).
   post-commit wipe work across restarts and are reconciled by `AccountHome::reconcile_pending_credential_cleanups` on
   exclusive app startup and under `mutation_lock` during account mutations — never on read-only open, `account`, or
   `accounts` / `accounts_strict`.
+- `.wipe-requested-<random>` in an account's directory (`note_wipe_request`) notes one wipe that removed nothing yet,
+  while `sign_out_and_wipe` waits on the network. `marmot-app` removes the accounts that still hold one
+  (`accounts_to_wipe`) on exclusive startup. It takes the note back when a wipe ends without removing the
+  account, but not when the runtime stops: the next startup finishes that one.
 - Do not log account ids, group ids, relay URLs, message ids, pubkeys, payloads, ciphertext, plaintext, or key material.
 
 ## Verification

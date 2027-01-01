@@ -989,7 +989,9 @@ from the device group and from the rest. `WipeOutcome::groups_left_to_siblings` 
 it can't ask them in time, it tries to leave every chat itself, reporting any it can't in `group_leave_failures`, and
 sets `siblings_not_reached`: tell the user its other devices couldn't be asked, and that they may still list it until
 the user removes it from one of them. The other devices show it as `LinkedDeviceStatus::Leaving` until they remove it. A
-device removed while it signs out finishes signing out and is not unlinked. Signing out targets this device only; it
+device removed while it signs out finishes signing out and is not unlinked. If the app ends before the wipe, the next
+start removes the account from this device without repeating the other steps; a cancelled sign-out is not finished
+later. Signing out targets this device only; it
 does not submit an account-wide Leave decision. An active admin's SelfRemove is refused, so in a chat its account
 administers with another account, where none of the account's other devices has a leaf, it steps the account down first
 and then leaves, as an admin's Leave does (mdk#2818). One wait of about 30 seconds covers all such chats, and each

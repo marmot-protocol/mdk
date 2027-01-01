@@ -8801,7 +8801,7 @@ async fn background_wins_handoff() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum AccountTeardown {
     Remove,
     SignOut,
@@ -8815,7 +8815,7 @@ async fn label_reuse_keeps_replacement() {
         AccountTeardown::SignOut,
         AccountTeardown::Wipe,
     ] {
-        let (_dir, runtime, network, secrets) = generated_setup_fixture();
+        let (dir, runtime, network, secrets) = generated_setup_fixture();
         let home = runtime.accounts.app.account_home();
         let original = home.create_account("reused-label").unwrap();
         let transaction = runtime
@@ -8846,6 +8846,20 @@ async fn label_reuse_keeps_replacement() {
         home.remove_account(&original.label).unwrap();
         let replacement = home.create_account(&original.label).unwrap();
         assert_ne!(replacement.account_id_hex, original.account_id_hex);
+        if teardown == AccountTeardown::Wipe {
+            // Giving up a wipe of the replacement leaves no note of it, although
+            // the wipe of the original still waits.
+            let gate = runtime
+                .account_setup()
+                .app()
+                .onboarding_transaction(&replacement.account_id_hex);
+            let _gate = gate.lock().await;
+            let mut wipe = Box::pin(runtime.sign_out_and_wipe(&replacement.label));
+            assert!(futures::poll!(wipe.as_mut()).is_pending());
+            assert_eq!(home.accounts_to_wipe().unwrap(), vec![replacement.clone()]);
+            drop(wipe);
+            assert!(home.accounts_to_wipe().unwrap().is_empty());
+        }
         drop(gate);
         let removed = timeout(Duration::from_secs(30), removal).await.unwrap();
         assert!(
@@ -8871,13 +8885,22 @@ async fn label_reuse_keeps_replacement() {
         );
         assert_eq!(
             *secrets.written.lock(),
-            vec![original.account_id_hex, replacement.account_id_hex]
+            vec![original.account_id_hex, replacement.account_id_hex.clone()]
         );
         assert!(
             network.attempts.lock().is_empty(),
             "{teardown:?} must not publish for the replacement"
         );
         runtime.shutdown_and_close().await.unwrap();
+        let restarted = MarmotApp::try_with_relays_and_account_home_and_config(
+            dir.path(),
+            Vec::new(),
+            AccountHome::open_with_secret_store(dir.path(), secrets),
+            crate::MarmotAppConfig::white_noise(),
+        )
+        .unwrap();
+        let accounts = restarted.account_home().accounts().unwrap();
+        assert_eq!(accounts, [replacement], "{teardown:?}, after a restart");
     }
 }
 
@@ -9120,6 +9143,12 @@ async fn foreground_before_withdrawal() {
         assert!(
             !network.events.lock().iter().any(|event| event.kind == 5),
             "{removal:?} withdrew the slot before foreground setup completed"
+        );
+        let noted = runtime.accounts.app.account_home().accounts_to_wipe();
+        assert_eq!(
+            noted.unwrap().len(),
+            usize::from(removal == GeneratedSetupRemoval::Wipe),
+            "a restart during this wait finishes a wipe"
         );
 
         network.release_publish.notify_waiters();

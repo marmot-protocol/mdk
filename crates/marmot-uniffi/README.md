@@ -2242,6 +2242,8 @@ signing out too (mdk#2628):
   `group_leave_failures`, and sets `siblings_not_reached`. Tell the user their other devices couldn't be asked, and
   that those devices may still list this one until the user removes it from one of them.
 - The other devices list it with `LinkedDeviceStatusFfi::Leaving` until they remove it, then drop it.
+- If the app is closed or killed before the wipe, the next start removes the account from this device and does not
+  repeat the other steps.
 
 Signing out is device-only and does not submit an account-wide Leave decision. An active admin cannot self-remove, so in
 a chat the account administers with another account, where none of its other devices has a leaf, signing out steps the

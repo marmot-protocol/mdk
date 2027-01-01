@@ -906,6 +906,62 @@ async fn a_cancelled_sign_out_leaves_the_account_not_signing_out() {
     runtime.shutdown().await;
 }
 
+/// A wipe waits on the siblings and the relays before it removes anything
+/// here. When the process ends in that time, the next start finishes it. A
+/// wipe its caller cancelled is given up, once no other wipe of it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_start_finishes_a_wipe_the_process_did_not() {
+    let (mut devices, _group) = tagging_devices().await;
+    chat_with_both(&mut devices).await;
+    let Devices {
+        _dirs,
+        relay,
+        laptop_app,
+        laptop,
+        ..
+    } = devices;
+    drop(laptop);
+    let home = laptop_app.account_home();
+    let noted = || home.accounts_to_wipe().unwrap().len();
+    let runtime = MarmotAppRuntime::new(laptop_app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.catch_up_accounts().await.unwrap();
+    relay.fail_publishes_of_kind(445);
+
+    let mut wipe = Box::pin(runtime.sign_out_and_wipe("alice"));
+    assert!(futures::poll!(wipe.as_mut()).is_pending());
+    assert_eq!(noted(), 1);
+    let mut again = Box::pin(runtime.sign_out_and_wipe("alice"));
+    assert!(futures::poll!(again.as_mut()).is_pending());
+    drop(wipe);
+    assert_eq!(noted(), 1, "the second wipe still runs");
+    drop(again);
+    assert_eq!(noted(), 0, "cancelled");
+
+    relay.allow_all_publish_kinds();
+    relay.block_next_publish_of_kind(445);
+    let mut wipe = Box::pin(runtime.sign_out_and_wipe("alice"));
+    tokio::select! {
+        _ = &mut wipe => panic!("the wipe waits on the siblings"),
+        () = relay.wait_for_blocked_publish() => {}
+    }
+    let (outcome, closed) = tokio::join!(wipe, runtime.shutdown_and_close());
+    closed.unwrap();
+    assert!(!outcome.unwrap().local_cleanup.completed);
+    assert_eq!(home.accounts().unwrap().len(), 1);
+    let root = home.root().to_owned();
+    drop((runtime, laptop_app));
+
+    let restarted = MarmotApp::try_with_relays_and_account_home_and_config(
+        &root,
+        vec!["wss://relay.example".into()],
+        AccountHome::open(&root),
+        device_group_defaults(),
+    )
+    .unwrap();
+    assert!(restarted.account_home().accounts().unwrap().is_empty());
+}
+
 /// A host that cancels a wipe and starts another overlaps two sign-outs of
 /// one account: it stays signing out until the last of them ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
