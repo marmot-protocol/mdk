@@ -1407,6 +1407,10 @@ pub struct AppClient {
     /// its private KeyPackages while it waits for its linker's seed
     /// (mdk#4174).
     pub(crate) account_pq_seed: Box<account_pq_seed::AccountPqSeedState>,
+    /// Bounded dedup set for parked own device-group sends already withdrawn on
+    /// `GroupStateInvalidated` (`SupersededByBranchSelection`) (mdk#5230).
+    pub(crate) handled_parked_device_group_withdrawals:
+        Box<device_group::WithdrawnDeviceGroupMessages>,
     /// The client just opened, so the device-group seams announce
     /// `ChatHistoryImportsChanged` once whatever the answer (mdk#2628 4.2d).
     pub(crate) chat_history_imports_changed: bool,

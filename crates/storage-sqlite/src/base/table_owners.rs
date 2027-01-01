@@ -306,6 +306,8 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("peer_pq_key_pins", Side::App, TableClass::LocalState),
     ("pending_push_registration_removals", Side::App, TableClass::Ledger),
     ("pending_push_registration_shares", Side::App, TableClass::Ledger),
+    ("private_key_package_deferred_requests", Side::App, TableClass::Ledger),
+    ("private_key_package_hand_off_events", Side::App, TableClass::Ledger),
     ("private_key_package_requests", Side::App, TableClass::Ledger),
     ("private_key_packages_received", Side::App, TableClass::Ledger),
     ("push_registration", Side::App, TableClass::Ledger),
@@ -450,6 +452,8 @@ pub(crate) const GROUP_DELETES: &[(&str, GroupDelete)] = &[
     ("openmls_values", GroupDelete::OnForget),
     ("pending_application_authority", GroupDelete::OnForget),
     ("pending_push_registration_removals", GroupDelete::OnForget),
+    ("private_key_package_deferred_requests", GroupDelete::OnForget),
+    ("private_key_package_hand_off_events", GroupDelete::OnForget),
     ("small_state_items", GroupDelete::OnForget),
 
     ("account_compromise_warning_baseline", GroupDelete::Never("the account has one, and the next baseline replaces it")),

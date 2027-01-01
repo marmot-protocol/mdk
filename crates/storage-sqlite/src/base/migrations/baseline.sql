@@ -1115,7 +1115,7 @@ CREATE TABLE private_key_package_requests (
             issuer_slot_hex TEXT PRIMARY KEY NOT NULL,
             need INTEGER NOT NULL CHECK(need BETWEEN 1 AND 100),
             requested_at INTEGER CHECK(requested_at >= 0)
-        );
+        , last_request_event_id TEXT);
 CREATE TABLE app_sticker_packs (
     coordinate TEXT PRIMARY KEY NOT NULL,
     author_pubkey_hex TEXT NOT NULL,
@@ -2081,6 +2081,19 @@ CREATE TABLE "sibling_recovery_episodes" (
              seen_requires_admin INTEGER NOT NULL DEFAULT 0,
              updated_at INTEGER NOT NULL
          );
+CREATE TABLE private_key_package_deferred_requests (
+            group_id_hex TEXT NOT NULL,
+            from_slot_hex TEXT NOT NULL,
+            ciphersuite INTEGER NOT NULL CHECK(ciphersuite >= 0 AND ciphersuite <= 65535),
+            want INTEGER NOT NULL CHECK(want BETWEEN 1 AND 100),
+            message_id_hex TEXT NOT NULL,
+            PRIMARY KEY (group_id_hex, from_slot_hex, ciphersuite)
+        );
+CREATE TABLE private_key_package_hand_off_events (
+            key_package_ref_hex TEXT PRIMARY KEY NOT NULL,
+            group_id_hex TEXT NOT NULL,
+            app_event_id TEXT NOT NULL
+        );
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);
 CREATE UNIQUE INDEX idx_app_events_source_message
@@ -2435,6 +2448,8 @@ CREATE INDEX account_recovery_coverage_uncovers_route_generation
                  route_kind, route_id, generation, since_seconds, until_seconds
              )
              WHERE route_kind IS NOT NULL AND route_id IS NOT NULL;
+CREATE INDEX idx_private_key_package_hand_off_events_event
+            ON private_key_package_hand_off_events (group_id_hex, app_event_id);
 CREATE VIEW visible_message_timeline AS SELECT * FROM message_timeline
             WHERE sender NOT IN (SELECT public_key FROM user_blocks)
             AND group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites);

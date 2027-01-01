@@ -555,6 +555,16 @@ pub(crate) struct PendingAppliedEffects {
     failed_message_update: Option<Option<storage_sqlite::TimelineProjectionUpdate>>,
 }
 
+impl PendingAppliedEffects {
+    pub(crate) fn has_failed_app_message(&self, group_id: &GroupId, app_event_id: &str) -> bool {
+        self.effects
+            .failed_app_messages
+            .iter()
+            .skip(self.failed_message_cursor)
+            .any(|failed| failed.group_id == *group_id && failed.app_event_id == app_event_id)
+    }
+}
+
 /// Session-owned wake state, retained until durable fanout cleanup prevents replay.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingMessageNotification {
@@ -2668,6 +2678,11 @@ impl AppClient {
         {
             if pending.failed_message_update.is_none() {
                 self.history_delivery_failed(&failed.app_event_id)?;
+                self.device_group_message_send_failed(
+                    &failed.group_id,
+                    &failed.app_event_id,
+                    &failed.message_id,
+                )?;
                 pending.failed_message_update = Some(
                     self.app
                         .account_storage(&self.state.label)?

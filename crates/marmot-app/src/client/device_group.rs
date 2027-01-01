@@ -48,7 +48,10 @@
 
 mod messages;
 
-pub(crate) use messages::{Exchange, KIND_DEVICE_HEARTBEAT, LoadedExchange, is_device_group_kind};
+pub(crate) use messages::{
+    Exchange, KIND_DEVICE_HEARTBEAT, LoadedExchange, PreparedDeviceGroupSend,
+    WithdrawnDeviceGroupMessages, is_device_group_kind,
+};
 
 use cgka_traits::app_components::{
     ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, AppComponentData,

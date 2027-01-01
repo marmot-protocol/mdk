@@ -91,6 +91,17 @@ async fn reopen_with(
     alice: &str,
     suites: &[u16],
 ) -> Device {
+    reopen_with_clock(device, relay, alice, suites, None).await
+}
+
+/// [`reopen_with`], preserving an optional [`ManualSessionClock`].
+async fn reopen_with_clock(
+    device: Device,
+    relay: &Arc<ScriptedPushRelayClient>,
+    alice: &str,
+    suites: &[u16],
+    clock: Option<ManualSessionClock>,
+) -> Device {
     let Device {
         _dir,
         client,
@@ -98,7 +109,10 @@ async fn reopen_with(
         ..
     } = device;
     drop(client);
-    let app = suite_app(relay, &_dir, alice, suites);
+    let mut app = suite_app(relay, &_dir, alice, suites);
+    if let Some(clock) = clock {
+        app = app.with_session_clock_for_test(clock);
+    }
     let client = boxed(|| app.client("alice")).await.unwrap();
     Device {
         _dir,
@@ -158,6 +172,233 @@ async fn a_classical_device_group_never_carries_the_account_seed() {
     assert_eq!(
         other_pq_key_flags(&mut phone).await,
         BTreeMap::from([(tablet.slot_hex(), false)])
+    );
+}
+
+/// mdk#5230: parked own `kind:476` (small-state broadcast request) and
+/// `kind:477` (link-chat inventory) sends are intentionally skipped on
+/// `GroupStateInvalidated(SupersededByBranchSelection)` and must NOT be
+/// recorded in `handled_parked_device_group_withdrawals`, so their subsequent
+/// `AppMessageInvalidated` still dispatches normally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_small_state_broadcast_request_and_inventory_still_dispatch_on_invalidation() {
+    use crate::tests::canonical_membership::deliver_new;
+    use crate::tests::device_group::converge_device_group;
+    use cgka_traits::engine::{AppMessageInvalidationReason, GroupEvent};
+    use cgka_traits::storage::MessageStorage as _;
+    use cgka_traits::{EpochId, MessageState};
+
+    const KIND_LINK_CHAT_INVENTORY: u64 = 477;
+
+    let clock = ManualSessionClock::from_system_now();
+    // Use a non-zero settlement quiescence window so laptop's two rival commits
+    // join a single Collecting pass and real convergence parks phone's losing
+    // `MessageState::Sent` own sends into `MessageState::ConvergenceDeferred`
+    // (emitting `SupersededByBranchSelection` before `AppMessageInvalidated`).
+    let (relay, [mut phone, mut laptop]) =
+        boxed(|| alice_devices_with_options::<2>(1_500, false, false, None, Some(clock.clone())))
+            .await;
+    let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    let group_hex = hex::encode(group.as_slice());
+
+    async fn settle_converge(
+        device: &mut Device,
+        relay: &ScriptedPushRelayClient,
+        clock: &ManualSessionClock,
+        group: &GroupId,
+    ) {
+        deliver_new(&mut device.client, relay, &mut device.cursor).await;
+        clock.advance_ms(2_000);
+        converge_device_group(&mut device.client, relay, &mut device.cursor, group, 8).await;
+    }
+
+    // Advance one shared epoch so the fork's source epoch keeps an anchor.
+    phone.self_update(&group).await;
+    settle_converge(&mut phone, &relay, &clock, &group).await;
+    settle_converge(&mut laptop, &relay, &clock, &group).await;
+
+    let recorded_of_kind = |device: &Device, kind: u64| -> Vec<(String, MessageId)> {
+        device
+            .account_storage()
+            .app_storage()
+            .device_group_messages()
+            .unwrap()
+            .into_iter()
+            .filter(|(g, _, _, k)| g == &group_hex && *k == kind)
+            .filter_map(|(_, ev, mid, _)| {
+                mid.map(|m| (ev, MessageId::new(hex::decode(m).unwrap())))
+            })
+            .collect()
+    };
+
+    // Seed small-state schedule with `request_owed = false` so `kind:476`
+    // withdrawal has an observable effect.
+    phone
+        .account_storage()
+        .app_storage()
+        .start_small_state()
+        .unwrap();
+    phone
+        .account_storage()
+        .app_storage()
+        .small_state_broadcast_request_sent()
+        .unwrap();
+    assert!(
+        !phone
+            .account_storage()
+            .app_storage()
+            .small_state_schedule()
+            .unwrap()
+            .unwrap()
+            .request_owed
+    );
+
+    // Phone commits on a losing branch and sends an own kind:476 and a real
+    // kind:477 inventory report (which arms its 1 h resend timer).
+    phone.self_update(&group).await;
+    boxed(|| {
+        phone.client.send_device_group_message(
+            &group,
+            crate::small_state::KIND_SMALL_STATE_BROADCAST_REQUEST,
+            crate::small_state::BROADCAST_REQUEST.to_owned(),
+        )
+    })
+    .await
+    .unwrap();
+    let count_477_before = recorded_of_kind(&phone, KIND_LINK_CHAT_INVENTORY).len();
+    let mut selection = Default::default();
+    let _ = boxed(|| {
+        phone
+            .client
+            .add_linked_devices_to_chats(&[], &mut selection)
+    })
+    .await;
+    let recorded_477 = recorded_of_kind(&phone, KIND_LINK_CHAT_INVENTORY);
+    assert_eq!(
+        recorded_477.len(),
+        count_477_before + 1,
+        "add_linked_devices_to_chats must publish a real kind:477 inventory on the losing branch"
+    );
+    let (_, mid_476) = recorded_of_kind(
+        &phone,
+        crate::small_state::KIND_SMALL_STATE_BROADCAST_REQUEST,
+    )
+    .pop()
+    .expect("recorded own 476");
+    let (_, mid_477) = recorded_477.last().expect("recorded own 477").clone();
+
+    // Before convergence, kind:477's 1 h resend timer suppresses a repeat send
+    // even after advancing the clock by 2 s, and kind:476's request_owed is false.
+    clock.advance_ms(2_000);
+    let published_before_suppressed = relay.published_event_ids().len();
+    let mut selection = Default::default();
+    let _ = boxed(|| {
+        phone
+            .client
+            .add_linked_devices_to_chats(&[], &mut selection)
+    })
+    .await;
+    assert_eq!(
+        relay.published_event_ids().len(),
+        published_before_suppressed,
+        "1 h resend timer must suppress duplicate kind:477 before branch switch"
+    );
+
+    // Laptop builds a longer rival branch; phone ingests both rival commits
+    // within the 1_500 ms settlement window so they join a single Collecting
+    // pass, then advances the clock past quiescence and converges. Real
+    // convergence parks phone's losing `Sent` own sends (`mid_476`, `mid_477`)
+    // in `MessageState::ConvergenceDeferred` and emits real
+    // `GroupStateInvalidated(SupersededByBranchSelection)`.
+    laptop.self_update(&group).await;
+    laptop.self_update(&group).await;
+    deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
+    clock.advance_ms(2_000);
+    converge_device_group(&mut phone.client, &relay, &mut phone.cursor, &group, 8).await;
+
+    assert_eq!(
+        phone.account_storage().get_message(&mid_476).unwrap().state,
+        MessageState::ConvergenceDeferred,
+        "real single-pass branch switch must park losing kind:476 in ConvergenceDeferred"
+    );
+    assert_eq!(
+        phone.account_storage().get_message(&mid_477).unwrap().state,
+        MessageState::ConvergenceDeferred,
+        "real single-pass branch switch must park losing kind:477 in ConvergenceDeferred"
+    );
+    // `SupersededByBranchSelection` scanned `mid_476` and `mid_477` in
+    // `ConvergenceDeferred` and MUST NOT dispatch them early (leaving both on
+    // `AppMessageInvalidated`) AND MUST NOT record them in
+    // `handled_parked_device_group_withdrawals`.
+    assert!(
+        !phone
+            .account_storage()
+            .app_storage()
+            .small_state_schedule()
+            .unwrap()
+            .unwrap()
+            .request_owed,
+        "SupersededByBranchSelection must not re-owe kind:476 while parked"
+    );
+    clock.advance_ms(2_000);
+    let published_while_parked = relay.published_event_ids().len();
+    let mut selection = Default::default();
+    let _ = boxed(|| {
+        phone
+            .client
+            .add_linked_devices_to_chats(&[], &mut selection)
+    })
+    .await;
+    assert_eq!(
+        relay.published_event_ids().len(),
+        published_while_parked,
+        "SupersededByBranchSelection must not reset kind:477 resend timer while parked"
+    );
+
+    // Now deliver `AppMessageInvalidated` for both parked messages (as anchor
+    // retirement later emits). Because `parked_only` dispatch returned
+    // `Ok(false)` instead of recording them in
+    // `handled_parked_device_group_withdrawals`, both MUST now dispatch.
+    for mid in [&mid_476, &mid_477] {
+        phone
+            .client
+            .observe_device_group_event(&GroupEvent::AppMessageInvalidated {
+                group_id: group.clone(),
+                message_id: mid.clone(),
+                epoch: EpochId(0),
+                reason: AppMessageInvalidationReason::BeyondAnchor,
+                decrypted_payload_ref: None,
+            })
+            .unwrap();
+    }
+    assert!(
+        phone
+            .account_storage()
+            .app_storage()
+            .small_state_schedule()
+            .unwrap()
+            .unwrap()
+            .request_owed,
+        "AppMessageInvalidated for parked kind:476 must not be swallowed by parked dedup"
+    );
+    clock.advance_ms(2_000);
+    let published_before_retry = relay.published_event_ids().len();
+    let mut selection = Default::default();
+    let _ = boxed(|| {
+        phone
+            .client
+            .add_linked_devices_to_chats(&[], &mut selection)
+    })
+    .await;
+    assert_eq!(
+        relay.published_event_ids().len(),
+        published_before_retry + 1,
+        "AppMessageInvalidated for parked kind:477 must reset due=0 and republish"
+    );
+    assert_eq!(
+        recorded_of_kind(&phone, KIND_LINK_CHAT_INVENTORY).len(),
+        count_477_before + 2,
+        "AppMessageInvalidated for parked kind:477 must not be swallowed by parked dedup"
     );
 }
 
@@ -558,7 +799,7 @@ mod post_quantum {
 
         laptop.step(&relay).await;
         assert!(active_with_syncing_off(&laptop, &group, &laptop_slot));
-        let earliest_repeat = unix_now_seconds() + 3600;
+        let earliest_repeat = unix_now_seconds() + 60;
         let before = relay.published_events.lock().unwrap().len();
         boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
         let due = phone
@@ -566,7 +807,7 @@ mod post_quantum {
             .account_pq_seed
             .next_due()
             .expect("first seed sent");
-        assert!((earliest_repeat..=unix_now_seconds() + 3600).contains(&due));
+        assert!((earliest_repeat..=unix_now_seconds() + 60).contains(&due));
         laptop.cursor = relay.published_events.lock().unwrap().len();
         assert!(laptop.cursor > before);
         assert_ne!(own_pq_key(&laptop, PQ_SUITE), account_key);
@@ -764,5 +1005,382 @@ mod post_quantum {
             );
         }
         boxed(|| tablet.client.rotate_key_package()).await.unwrap();
+    }
+
+    fn recorded_device_group_messages(
+        device: &Device,
+        group_hex: &str,
+        kind: u64,
+    ) -> Vec<(String, cgka_traits::MessageId)> {
+        device
+            .account_storage()
+            .app_storage()
+            .device_group_messages()
+            .unwrap()
+            .into_iter()
+            .filter(|(g, _, _, k)| g == group_hex && *k == kind)
+            .filter_map(|(_, ev, mid, _)| {
+                mid.map(|m| (ev, cgka_traits::MessageId::new(hex::decode(m).unwrap())))
+            })
+            .collect()
+    }
+
+    /// mdk#5230: `kind:478` repeats starting at 60 s (well below
+    /// `SEED_HOLD_SECS = 3600`), backs off 4× on subsequent repeats, clears
+    /// its repeat schedule promptly on branch withdrawal, and keeps exponential
+    /// `Repeat` backoff armed (while deleting refused `device_group_messages`
+    /// rows) on immediate or delayed relay refusals without arming a 15 s loop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pq_seed_retries_at_60s_backs_off_4x_and_clears_on_withdrawal_or_failure() {
+        use cgka_traits::EpochId;
+        use cgka_traits::engine::{AppMessageInvalidationReason, GroupEvent};
+
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        let account_key = own_pq_key(&phone, PQ_SUITE);
+        let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        let group_hex = hex::encode(group.as_slice());
+
+        // First send arms repeat at t0 + 60 s (<< SEED_HOLD_SECS).
+        let t0 = clock.wall_secs();
+        let before = relay.published_event_ids().len();
+        boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+        assert_eq!(relay.published_event_ids().len(), before + 1);
+        assert_eq!(phone.client.account_pq_seed.next_due(), Some(t0 + 60));
+
+        // 59 s later: still suppressed.
+        clock.advance_secs(59);
+        boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+        assert_eq!(relay.published_event_ids().len(), before + 1);
+
+        // At +60 s: resends and backs off 4× (240 s).
+        clock.advance_secs(1);
+        boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+        assert_eq!(relay.published_event_ids().len(), before + 2);
+        assert_eq!(phone.client.account_pq_seed.next_due(), Some(t0 + 60 + 240));
+
+        // Withdrawing the latest own kind:478 clears the repeat immediately.
+        let (_, latest_msg_id) =
+            recorded_device_group_messages(&phone, &group_hex, KIND_ACCOUNT_PQ_SEED)
+                .pop()
+                .expect("recorded kind:478");
+        phone.client.device_group_work_changed = false;
+        phone.client.maintenance_due_dirty_from_client = false;
+        phone
+            .client
+            .observe_device_group_event(&GroupEvent::AppMessageInvalidated {
+                group_id: group.clone(),
+                message_id: latest_msg_id,
+                epoch: EpochId(0),
+                reason: AppMessageInvalidationReason::LosingBranch,
+                decrypted_payload_ref: None,
+            })
+            .unwrap();
+        assert_eq!(phone.client.account_pq_seed.next_due(), None);
+        assert!(phone.client.device_group_work_changed);
+        assert!(phone.client.maintenance_due_dirty_from_client);
+
+        let raw_kind478_rows = |device: &Device| {
+            device
+                .account_storage()
+                .app_storage()
+                .device_group_messages()
+                .unwrap()
+                .into_iter()
+                .filter(|(g, _, _, k)| g == &group_hex && *k == KIND_ACCOUNT_PQ_SEED)
+                .count()
+        };
+
+        // Immediate terminal publish refusal (`NotSent`) keeps `begin_send`'s
+        // 60 s exponential `Repeat` backoff armed instead of arming a 15 s
+        // retry loop, and deletes the refused row from `device_group_messages`.
+        let rows_before_refusal = raw_kind478_rows(&phone);
+        let t_refuse = clock.wall_secs();
+        relay.reject_next_publish();
+        phone.client.device_group_work_changed = false;
+        phone.client.maintenance_due_dirty_from_client = false;
+        boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+        assert_eq!(
+            phone.client.account_pq_seed.next_due(),
+            Some(t_refuse + 60),
+            "relay refusal must keep 60 s exponential Repeat backoff armed"
+        );
+        assert!(
+            !phone.client.device_group_work_changed,
+            "relay refusal must not arm a 15 s retry loop"
+        );
+        assert!(
+            !phone.client.device_group_due(&[]).unwrap().owed,
+            "relay refusal must not mark device_group_due().owed"
+        );
+        assert_eq!(
+            raw_kind478_rows(&phone),
+            rows_before_refusal,
+            "refused kind:478 must not leave a leaked row in device_group_messages"
+        );
+
+        // 15 s later: still backed off — publishes nothing.
+        clock.advance_secs(15);
+        let published_before_15s = relay.published_event_ids().len();
+        boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+        assert_eq!(
+            relay.published_event_ids().len(),
+            published_before_15s,
+            "a second pass 15 s after relay refusal must publish nothing"
+        );
+
+        // A second consecutive refusal at +60 s backs off 4× (240 s) and
+        // still leaks zero `device_group_messages` rows.
+        clock.advance_secs(45);
+        let t_refuse_2 = clock.wall_secs();
+        relay.reject_next_publish();
+        boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+        assert_eq!(
+            phone.client.account_pq_seed.next_due(),
+            Some(t_refuse_2 + 240),
+            "second consecutive refusal must advance Repeat backoff 4× to 240 s"
+        );
+        assert_eq!(raw_kind478_rows(&phone), rows_before_refusal);
+
+        // Once the 240 s backoff elapses, upkeep succeeds; a delayed
+        // `failed_app_messages` for that send keeps Repeat armed and deletes
+        // only that send's `device_group_messages` row.
+        clock.advance_secs(240);
+        boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+        let due_after_send = phone.client.account_pq_seed.next_due();
+        assert!(due_after_send.is_some());
+        let (sent_ev_id, sent_msg_id) =
+            recorded_device_group_messages(&phone, &group_hex, KIND_ACCOUNT_PQ_SEED)
+                .pop()
+                .expect("recorded kind:478 send");
+        phone.client.device_group_work_changed = false;
+        let delayed_fail = marmot_session::AccountDeviceEffects {
+            failed_app_messages: vec![marmot_session::FailedApplicationMessage {
+                group_id: group.clone(),
+                app_event_id: sent_ev_id.clone(),
+                message_id: sent_msg_id,
+                reason: "delayed refusal".to_owned(),
+            }],
+            ..Default::default()
+        };
+        let _ = phone
+            .client
+            .observe_drained_session_events(&delayed_fail)
+            .await;
+        assert_eq!(
+            phone.client.account_pq_seed.next_due(),
+            due_after_send,
+            "delayed kind:478 failure must keep Repeat backoff armed"
+        );
+        assert!(!phone.client.device_group_work_changed);
+        assert_eq!(
+            phone
+                .account_storage()
+                .app_storage()
+                .device_group_message_kind_by_event(&group_hex, &sent_ev_id)
+                .unwrap(),
+            None,
+            "delayed kind:478 failure must delete its device_group_messages row"
+        );
+
+        deliver_new(&mut laptop.client, &relay, &mut laptop.cursor).await;
+        assert_eq!(own_pq_key(&laptop, PQ_SUITE), account_key);
+    }
+
+    /// mdk#5230: when `kind:478` publishes to relays and post-publish
+    /// projection/bookkeeping fails, `try_account_pq_seed_upkeep` must return
+    /// the projection error AND keep the repeat deadline armed so a follow-up
+    /// pass before the deadline does not republish a duplicate seed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_publish_projection_error_keeps_pq_seed_repeat_deadline_armed() {
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        let _group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        let account_key = own_pq_key(&phone, PQ_SUITE);
+
+        let t0 = clock.wall_secs();
+        let published_before = relay.published_event_ids().len();
+        phone.client.fail_next_sibling_welcome_carrier_lookup = true;
+
+        let err = boxed(|| phone.client.try_account_pq_seed_upkeep(&[]))
+            .await
+            .expect_err("post-publish projection error must be returned to the caller");
+        assert!(
+            !phone.client.fail_next_sibling_welcome_carrier_lookup,
+            "injected post-publish projection failure must have fired"
+        );
+        assert!(
+            matches!(
+                err,
+                crate::AppError::Storage(cgka_traits::StorageError::Busy(_))
+            ),
+            "expected injected StorageError::Busy projection error, got {err:?}"
+        );
+        assert_eq!(
+            relay.published_event_ids().len(),
+            published_before + 1,
+            "kind:478 must have been published before the projection error"
+        );
+        assert_eq!(
+            phone.client.account_pq_seed.next_due(),
+            Some(t0.saturating_add(60)),
+            "repeat deadline must stay armed after successful publication followed by a projection error"
+        );
+
+        // Retrying upkeep in the same pinned second must NOT emit a duplicate kind:478.
+        boxed(|| phone.client.try_account_pq_seed_upkeep(&[]))
+            .await
+            .unwrap();
+        assert_eq!(
+            relay.published_event_ids().len(),
+            published_before + 1,
+            "armed repeat deadline must suppress duplicate kind:478 sends before 60 s"
+        );
+
+        // The already-published kind:478 delivers and is adopted by laptop.
+        deliver_new(&mut laptop.client, &relay, &mut laptop.cursor).await;
+        assert_eq!(own_pq_key(&laptop, PQ_SUITE), account_key);
+    }
+
+    /// mdk#5230: a burst `kind:459` request arriving while the linked device is
+    /// in `account_pq_seed_hold` must issue nothing while held, persist across
+    /// reopen in `private_key_package_deferred_requests`, and fulfill the full
+    /// burst promptly once `kind:478` lifts the hold.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deferred_key_package_request_during_pq_seed_hold_fulfills_after_seed_adoption_including_reopen()
+     {
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        let account_key = own_pq_key(&phone, PQ_SUITE);
+        let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        let phone_slot_hex = hex::encode(phone.slot());
+        let laptop_slot = laptop.slot();
+        let laptop_slot_hex = hex::encode(laptop_slot);
+        let group_hex = hex::encode(group.as_slice());
+
+        // Phone requests a burst larger than default stock target while laptop
+        // is still in `account_pq_seed_hold`.
+        let burst_want = 35u32;
+        assert!(burst_want as usize > marmot_session::PRIVATE_KEY_PACKAGE_STOCK_TARGET);
+        phone
+            .client
+            .want_private_key_packages_for_ciphersuite(&laptop_slot, PQ_SUITE, burst_want)
+            .unwrap();
+        boxed(|| phone.client.sibling_key_package_upkeep(&[])).await;
+        deliver_new(&mut laptop.client, &relay, &mut laptop.cursor).await;
+
+        assert!(
+            laptop
+                .client
+                .runtime
+                .issued_private_key_packages()
+                .unwrap()
+                .is_empty(),
+            "SeedHoldBlocksPrivateKp: must not issue private KeyPackages during PQ seed hold"
+        );
+        let deferred_before = laptop
+            .account_storage()
+            .app_storage()
+            .deferred_private_key_package_request(&group_hex, &phone_slot_hex, PQ_SUITE)
+            .unwrap()
+            .expect("PQ burst request must be persisted while held");
+        assert_eq!(deferred_before.want, burst_want);
+
+        // Reopen laptop from disk while still in `account_pq_seed_hold`: the
+        // deferred burst survives reopen.
+        let alice = laptop.account_id();
+        let mut laptop =
+            boxed(|| reopen_with_clock(laptop, &relay, &alice, BOTH, Some(clock.clone()))).await;
+        let deferred_after = laptop
+            .account_storage()
+            .app_storage()
+            .deferred_private_key_package_request(&group_hex, &phone_slot_hex, PQ_SUITE)
+            .unwrap()
+            .expect("persisted PQ burst request must survive reopen");
+        assert_eq!(deferred_after.want, burst_want);
+
+        // Phone sends kind:478; laptop adopts the account PQ seed and fulfills
+        // the full deferred burst on the very next upkeep pass.
+        boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+        deliver_new(&mut laptop.client, &relay, &mut laptop.cursor).await;
+        assert_eq!(own_pq_key(&laptop, PQ_SUITE), account_key);
+
+        boxed(|| laptop.client.sibling_key_package_upkeep(&[])).await;
+        assert!(
+            laptop
+                .account_storage()
+                .app_storage()
+                .list_deferred_private_key_package_requests(&group_hex)
+                .unwrap()
+                .is_empty(),
+            "deferred request row must be deleted once fulfilled"
+        );
+
+        deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
+        let received_pq = phone
+            .account_storage()
+            .app_storage()
+            .received_private_key_packages_from(&laptop_slot_hex, clock.wall_secs())
+            .unwrap()
+            .into_iter()
+            .filter(|record| {
+                marmot_session::private_key_package_ciphersuite_id(&record.key_package)
+                    == Some(PQ_SUITE)
+            })
+            .count();
+        assert_eq!(
+            received_pq, burst_want as usize,
+            "reopened laptop must fulfill the full persisted burst above STOCK_TARGET"
+        );
+    }
+
+    /// mdk#5230: a real device-group fork (`GroupStateInvalidated` for
+    /// `SupersededByBranchSelection`) that parks an own `kind:478` in
+    /// `ConvergenceDeferred` clears its repeat immediately so upkeep retries in
+    /// the same pinned second with a distinct `app_event_id` and laptop adopts
+    /// the account PQ key on the winning branch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn withdrawn_parked_pq_seed_on_real_branch_switch_requeues_promptly() {
+        use crate::tests::device_group::converge_device_group;
+
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        let account_key = own_pq_key(&phone, PQ_SUITE);
+        let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        let group_hex = hex::encode(group.as_slice());
+
+        // Advance one shared epoch so the fork's source epoch keeps an anchor.
+        phone.self_update(&group).await;
+        converge_device_group(&mut phone.client, &relay, &mut phone.cursor, &group, 4).await;
+        converge_device_group(&mut laptop.client, &relay, &mut laptop.cursor, &group, 4).await;
+
+        // Phone commits on a losing branch and sends kind:478 there.
+        phone.self_update(&group).await;
+        boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+        assert!(phone.client.account_pq_seed.next_due().is_some());
+        let lost_seeds = recorded_device_group_messages(&phone, &group_hex, KIND_ACCOUNT_PQ_SEED);
+        assert_eq!(lost_seeds.len(), 1);
+
+        // Laptop builds a longer rival branch from the shared epoch.
+        laptop.self_update(&group).await;
+        laptop.self_update(&group).await;
+
+        // Phone converges onto laptop's branch: parked kind:478 repeat clears.
+        converge_device_group(&mut phone.client, &relay, &mut phone.cursor, &group, 8).await;
+        assert_eq!(
+            phone.client.account_pq_seed.next_due(),
+            None,
+            "real branch switch must clear parked kind:478 repeat"
+        );
+
+        // Re-send in the exact same pinned wall-clock second with a distinct id.
+        boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+        assert!(phone.client.account_pq_seed.next_due().is_some());
+        let all_seeds = recorded_device_group_messages(&phone, &group_hex, KIND_ACCOUNT_PQ_SEED);
+        assert_eq!(all_seeds.len(), 2);
+        assert_ne!(all_seeds[0].0, all_seeds[1].0);
+
+        converge_device_group(&mut laptop.client, &relay, &mut laptop.cursor, &group, 8).await;
+        assert_eq!(own_pq_key(&laptop, PQ_SUITE), account_key);
     }
 }

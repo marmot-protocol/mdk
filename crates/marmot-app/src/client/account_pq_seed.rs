@@ -13,11 +13,11 @@
 //!   and refuses one it reads.
 //! - Each maintenance pass sends the seed to every active device this device
 //!   linked whose device-group leaf carries another `0x8011` key, before chat
-//!   adds, and repeats it an hour later, backing off to a day, until that leaf
-//!   carries this device's key. A device sends only once its own leaf carries
-//!   its key and it holds the account's key itself, so it never passes on a
-//!   key it is about to give up. The repeats live in memory: a restart sends
-//!   again at once.
+//!   adds, and repeats it starting a minute later (`REPEAT_SECS`), backing off
+//!   4× up to a day, until that leaf carries this device's key. A device sends
+//!   only once its own leaf carries its key and it holds the account's key
+//!   itself, so it never passes on a key it is about to give up. The repeats
+//!   live in memory: a restart sends again at once.
 //! - A device takes a seed only from its own `linked_by` device, only when
 //!   the seed derives the `pq_pubkey` that device's leaf carries now. It
 //!   stores the seed in the account's secret store first, then has the engine
@@ -33,7 +33,7 @@
 //!   not carry it: a device that loses it gets it again from its linker, or
 //!   the account's key changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use cgka_traits::app_components::{
@@ -46,7 +46,7 @@ use storage_sqlite::PqKeyHash;
 use zeroize::Zeroizing;
 
 use super::AppClient;
-use super::device_group::Exchange;
+use super::device_group::{Exchange, PreparedDeviceGroupSend};
 use crate::AppError;
 
 const TRACE_TARGET: &str = "marmot_app::client::account_pq_seed";
@@ -54,13 +54,17 @@ const TRACE_TARGET: &str = "marmot_app::client::account_pq_seed";
 /// The account post-quantum seed transfer (marmot#556).
 pub(crate) const KIND_ACCOUNT_PQ_SEED: u64 = 478;
 
-/// The first repeat of a seed a linked device has not taken up.
-const REPEAT_SECS: u64 = 60 * 60;
+/// The first repeat of a seed a linked device has not taken up. Kept well
+/// below [`SEED_HOLD_SECS`] so a dropped or lost initial seed retries several
+/// times before the linked device's hold expires, then backs off 4× up to
+/// [`MAX_REPEAT_SECS`].
+const REPEAT_SECS: u64 = 60;
 /// The longest wait between repeats.
 const MAX_REPEAT_SECS: u64 = 24 * 60 * 60;
 /// How long after its `linked_at` a linked device waits for its linker's
 /// seed before it issues private KeyPackages under its own key.
 pub(crate) const SEED_HOLD_SECS: u64 = 60 * 60;
+const MAX_TRACKED_SEED_SENDS: usize = 256;
 
 /// The repeats of seeds this device sent and that their recipients have not
 /// taken up, and how long a hold on this device's private KeyPackages lasts.
@@ -68,11 +72,32 @@ pub(crate) const SEED_HOLD_SECS: u64 = 60 * 60;
 pub(crate) struct AccountPqSeedState {
     sends: HashMap<(GroupId, DeviceSlotId), Repeat>,
     hold_until: Option<u64>,
+    next_send_seq: u64,
+    latest_send_seq: HashMap<(GroupId, DeviceSlotId), u64>,
+    sent_seeds: HashMap<String, SentSeed>,
+    sent_seed_order: VecDeque<String>,
 }
 
+#[derive(Clone, Copy)]
 struct Repeat {
     due: u64,
     repeat_after: u64,
+}
+
+struct SentSeed {
+    group_id: GroupId,
+    recipient: DeviceSlotId,
+    seq: u64,
+    settled: bool,
+}
+
+struct SentSeedRollback {
+    app_event_id: String,
+    group_id: GroupId,
+    recipient: DeviceSlotId,
+    seq: u64,
+    prev_repeat: Option<Repeat>,
+    prev_seq: Option<u64>,
 }
 
 impl AccountPqSeedState {
@@ -83,6 +108,106 @@ impl AccountPqSeedState {
             .map(|repeat| repeat.due)
             .chain(self.hold_until)
             .min()
+    }
+
+    fn begin_send(
+        &mut self,
+        app_event_id: String,
+        group_id: GroupId,
+        recipient: DeviceSlotId,
+        now: u64,
+    ) -> SentSeedRollback {
+        let key = (group_id.clone(), recipient);
+        let prev_repeat = self.sends.get(&key).copied();
+        let prev_seq = self.latest_send_seq.get(&key).copied();
+        self.next_send_seq = self.next_send_seq.wrapping_add(1);
+        let seq = self.next_send_seq;
+        self.latest_send_seq.insert(key.clone(), seq);
+        let repeat = self.sends.entry(key).or_insert(Repeat {
+            due: now,
+            repeat_after: REPEAT_SECS,
+        });
+        repeat.due = now.saturating_add(repeat.repeat_after);
+        repeat.repeat_after = repeat.repeat_after.saturating_mul(4).min(MAX_REPEAT_SECS);
+        while self.sent_seed_order.len() >= MAX_TRACKED_SEED_SENDS {
+            if let Some(oldest) = self.sent_seed_order.pop_front() {
+                self.sent_seeds.remove(&oldest);
+            }
+        }
+        self.sent_seed_order.push_back(app_event_id.clone());
+        self.sent_seeds.insert(
+            app_event_id.clone(),
+            SentSeed {
+                group_id: group_id.clone(),
+                recipient,
+                seq,
+                settled: false,
+            },
+        );
+        SentSeedRollback {
+            app_event_id,
+            group_id,
+            recipient,
+            seq,
+            prev_repeat,
+            prev_seq,
+        }
+    }
+
+    fn rollback_send(&mut self, rollback: SentSeedRollback) {
+        let settled = self
+            .sent_seeds
+            .remove(&rollback.app_event_id)
+            .is_some_and(|entry| entry.settled);
+        if self
+            .sent_seed_order
+            .back()
+            .is_some_and(|id| id == &rollback.app_event_id)
+        {
+            self.sent_seed_order.pop_back();
+        }
+        let key = (rollback.group_id, rollback.recipient);
+        if !settled && self.latest_send_seq.get(&key) == Some(&rollback.seq) {
+            match rollback.prev_repeat {
+                Some(prev) => {
+                    self.sends.insert(key.clone(), prev);
+                }
+                None => {
+                    self.sends.remove(&key);
+                }
+            }
+            match rollback.prev_seq {
+                Some(prev) => {
+                    self.latest_send_seq.insert(key, prev);
+                }
+                None => {
+                    self.latest_send_seq.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn clear_send(&mut self, group_id: &GroupId, app_event_id: &str) -> bool {
+        let Some(entry) = self.sent_seeds.get_mut(app_event_id) else {
+            return false;
+        };
+        if entry.settled || &entry.group_id != group_id {
+            return false;
+        }
+        entry.settled = true;
+        let key = (entry.group_id.clone(), entry.recipient);
+        if self.latest_send_seq.get(&key) == Some(&entry.seq) {
+            self.sends.remove(&key);
+            return true;
+        }
+        false
+    }
+
+    /// Clear pending repeat state for the specific `(group_id, recipient)` of
+    /// a branch-withdrawn own kind `478` send when it has not been superseded
+    /// by a newer send. Returns `true` if a live send was cleared.
+    pub(crate) fn seed_withdrawn(&mut self, group_id: &GroupId, app_event_id: &str) -> bool {
+        self.clear_send(group_id, app_event_id)
     }
 }
 
@@ -237,6 +362,7 @@ impl AppClient {
         }
         if let Err(error) = self.try_account_pq_seed_upkeep(held).await {
             self.device_group_work_changed = true;
+            self.maintenance_due_dirty_from_client = true;
             tracing::warn!(
                 target: TRACE_TARGET,
                 method = "account_pq_seed_upkeep",
@@ -246,9 +372,13 @@ impl AppClient {
         }
     }
 
-    async fn try_account_pq_seed_upkeep(&mut self, held: &[GroupId]) -> Result<(), AppError> {
+    pub(crate) async fn try_account_pq_seed_upkeep(
+        &mut self,
+        held: &[GroupId],
+    ) -> Result<(), AppError> {
         let Some(exchange) = self.device_group_exchange()? else {
             self.account_pq_seed.sends.clear();
+            self.account_pq_seed.latest_send_seq.clear();
             return Ok(());
         };
         if held.contains(&exchange.group_id) || !exchange.tagged {
@@ -256,6 +386,7 @@ impl AppClient {
         }
         let Some(own_key) = self.post_quantum_device_group_key(&exchange)? else {
             self.account_pq_seed.sends.clear();
+            self.account_pq_seed.latest_send_seq.clear();
             return Ok(());
         };
         let leaves = self.device_group_leaf_keys(&exchange)?;
@@ -281,6 +412,9 @@ impl AppClient {
         let group = exchange.group_id.clone();
         self.account_pq_seed
             .sends
+            .retain(|(sent_in, slot), _| *sent_in == group && recipients.contains(slot));
+        self.account_pq_seed
+            .latest_send_seq
             .retain(|(sent_in, slot), _| *sent_in == group && recipients.contains(slot));
         let now = self.wall_now_seconds();
         let due: Vec<DeviceSlotId> = recipients
@@ -309,21 +443,39 @@ impl AppClient {
         }
         for slot in due {
             let content = encode(&slot, &seed);
-            let event = self.device_group_event(KIND_ACCOUNT_PQ_SEED, content.to_string())?;
-            if self
-                .send_device_group_event_at(&group, event, Some(exchange.pin))
-                .await?
+            let event =
+                self.unique_device_group_event(&group, KIND_ACCOUNT_PQ_SEED, content.to_string())?;
+            let prepared = self.prepare_device_group_event_at(&group, event, Some(exchange.pin))?;
+            let rollback = self.account_pq_seed.begin_send(
+                prepared.event.id.clone(),
+                group.clone(),
+                slot,
+                now,
+            );
+            match self
+                .send_prepared_device_group_event_at(&group, prepared, Some(exchange.pin))
+                .await
             {
-                let repeat = self
-                    .account_pq_seed
-                    .sends
-                    .entry((group.clone(), slot))
-                    .or_insert(Repeat {
-                        due: now,
-                        repeat_after: REPEAT_SECS,
-                    });
-                repeat.due = now.saturating_add(repeat.repeat_after);
-                repeat.repeat_after = repeat.repeat_after.saturating_mul(4).min(MAX_REPEAT_SECS);
+                PreparedDeviceGroupSend::Sent => {}
+                PreparedDeviceGroupSend::NotSent => {
+                    // Keep `begin_send`'s exponential `Repeat` backoff (60 s ->
+                    // 4x -> 24 h) armed on relay refusal instead of arming a
+                    // 15 s retry loop, and delete the refused send's row so
+                    // refusals cannot fill `device_group_messages`.
+                    self.warn_delete_device_group_message_by_event(
+                        &rollback.group_id,
+                        &rollback.app_event_id,
+                    );
+                }
+                PreparedDeviceGroupSend::RefusedBeforePublish(error) => {
+                    self.account_pq_seed.rollback_send(rollback);
+                    return Err(*error);
+                }
+                PreparedDeviceGroupSend::AmbiguousOrPostPublishError(error) => {
+                    // Publication succeeded or remains unresolved: keep the
+                    // repeat deadline armed and propagate the error.
+                    return Err(*error);
+                }
             }
         }
         Ok(())
@@ -389,6 +541,7 @@ impl AppClient {
             .replace_account_identity_proof_v3_signer(signer.as_ref())?;
         self.account_pq_seed.hold_until = None;
         self.device_group_work_changed = true;
+        self.maintenance_due_dirty_from_client = true;
         // Which sign-ins hold another key than the account's changed.
         self.unrecognized_sign_ins_changed = true;
         self.key_package_lifecycle_changed = true;

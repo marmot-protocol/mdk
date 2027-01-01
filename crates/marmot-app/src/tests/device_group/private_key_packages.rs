@@ -4892,3 +4892,917 @@ async fn post_restart_refusal_with_carrier_lookup_failure_holds_carrier_until_se
     phone.run_due_maintenance().await.unwrap();
     assert!(phone.state_group_record(&chat).is_some());
 }
+
+fn recorded_messages_of_kind(
+    client: &AppClient,
+    group_hex: &str,
+    kind: u64,
+) -> Vec<(String, MessageId)> {
+    devices_storage(client)
+        .device_group_messages()
+        .unwrap()
+        .into_iter()
+        .filter(|(g, _, _, k)| g == group_hex && *k == kind)
+        .filter_map(|(_, ev, mid, _)| mid.map(|m| (ev, MessageId::new(hex::decode(m).unwrap()))))
+        .collect()
+}
+
+/// mdk#5230: same-second `kind:459` requests across multiple ciphersuites keep
+/// the exact current wall-clock `created_at` without mutating wire timestamps
+/// into the future, match by exact `last_request_event_id` across reopen so
+/// withdrawing one suite leaves the other armed, and ignore stale withdrawals
+/// of a superseded event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_second_multi_suite_requests_match_exact_event_id_without_mutating_created_at() {
+    use cgka_traits::EpochId;
+    use cgka_traits::engine::{AppMessageInvalidationReason, GroupEvent};
+
+    const PQ_SUITE: u16 = 0x0020;
+
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, group) = settled_linked_devices_with_clock(Some(clock.clone())).await;
+    assert!(
+        devices
+            .laptop
+            .runtime
+            .supported_ciphersuite_ids()
+            .contains(&PQ_SUITE)
+    );
+    let phone_slot = slot_of(&devices.phone);
+    let phone_slot_hex = hex::encode(phone_slot);
+    let group_hex = hex::encode(group.as_slice());
+
+    // Drop laptop's received stock from phone and advance one second past
+    // setup so both 0x0001 and 0x0020 kind:459 requests are emitted fresh in
+    // the exact same pinned wall-clock second `t0`.
+    devices_storage(&devices.laptop)
+        .delete_received_private_key_packages_from(&phone_slot_hex)
+        .unwrap();
+    clock.advance_secs(1);
+    let t0 = clock.wall_secs();
+    let reqs_before = recorded_messages_of_kind(
+        &devices.laptop,
+        &group_hex,
+        KIND_PRIVATE_KEY_PACKAGE_REQUEST,
+    )
+    .len();
+    devices.laptop.sibling_key_package_upkeep(&[]).await;
+
+    let classical_need = devices_storage(&devices.laptop)
+        .private_key_package_need_for_ciphersuite(&phone_slot_hex, DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .expect("0x0001 need recorded");
+    let pq_need = devices_storage(&devices.laptop)
+        .private_key_package_need_for_ciphersuite(&phone_slot_hex, PQ_SUITE)
+        .unwrap()
+        .expect("0x0020 need recorded");
+    assert_eq!(
+        classical_need.requested_at,
+        Some(t0),
+        "0x0001 kind:459 must keep exact wall-clock timestamp"
+    );
+    assert_eq!(
+        pq_need.requested_at,
+        Some(t0),
+        "same-second 0x0020 kind:459 must not mutate wire created_at into the future"
+    );
+
+    let new_reqs: Vec<_> = recorded_messages_of_kind(
+        &devices.laptop,
+        &group_hex,
+        KIND_PRIVATE_KEY_PACKAGE_REQUEST,
+    )
+    .into_iter()
+    .skip(reqs_before)
+    .collect();
+    assert_eq!(new_reqs.len(), 2);
+    // `suites` is a BTreeSet, so 0x0001 is emitted first and 0x0020 second.
+    let (pq_ev_1, pq_msg_1) = new_reqs[1].clone();
+
+    // Reopen laptop from disk and withdraw ONLY the 0x0020 request.
+    let Devices {
+        _dirs,
+        relay,
+        phone_app: _phone_app,
+        laptop_app,
+        phone: _phone,
+        laptop,
+        ..
+    } = devices;
+    drop(laptop);
+    let mut laptop = laptop_app.client("alice").await.unwrap();
+    laptop.device_group_work_changed = false;
+    laptop.maintenance_due_dirty_from_client = false;
+
+    laptop
+        .observe_device_group_event(&GroupEvent::AppMessageInvalidated {
+            group_id: group.clone(),
+            message_id: pq_msg_1.clone(),
+            epoch: EpochId(0),
+            reason: AppMessageInvalidationReason::LosingBranch,
+            decrypted_payload_ref: None,
+        })
+        .unwrap();
+    assert!(laptop.device_group_work_changed);
+    assert!(laptop.maintenance_due_dirty_from_client);
+    assert_eq!(
+        devices_storage(&laptop)
+            .private_key_package_need_for_ciphersuite(&phone_slot_hex, PQ_SUITE)
+            .unwrap()
+            .unwrap()
+            .requested_at,
+        None,
+        "withdrawing 0x0020 kind:459 must clear 0x0020 requested_at"
+    );
+    assert_eq!(
+        devices_storage(&laptop)
+            .private_key_package_need_for_ciphersuite(&phone_slot_hex, DEFAULT_CIPHERSUITE_ID)
+            .unwrap()
+            .unwrap()
+            .requested_at,
+        Some(t0),
+        "withdrawing 0x0020 kind:459 must not clear same-second 0x0001 request"
+    );
+
+    // Upkeep resends ONLY 0x0020 with a fresh event id; a later stale
+    // invalidation of `pq_msg_1` must not clobber the newer 0x0020 request.
+    let before_retry = published_count(&relay);
+    laptop.sibling_key_package_upkeep(&[]).await;
+    assert_eq!(group_messages_since(&relay, before_retry), 1);
+    let pq_need_after_retry = devices_storage(&laptop)
+        .private_key_package_need_for_ciphersuite(&phone_slot_hex, PQ_SUITE)
+        .unwrap()
+        .unwrap();
+    assert!(pq_need_after_retry.requested_at.is_some());
+    let latest_ev =
+        recorded_messages_of_kind(&laptop, &group_hex, KIND_PRIVATE_KEY_PACKAGE_REQUEST)
+            .pop()
+            .unwrap()
+            .0;
+    assert_ne!(latest_ev, pq_ev_1);
+
+    laptop
+        .observe_device_group_event(&GroupEvent::AppMessageInvalidated {
+            group_id: group,
+            message_id: pq_msg_1,
+            epoch: EpochId(0),
+            reason: AppMessageInvalidationReason::BeyondAnchor,
+            decrypted_payload_ref: None,
+        })
+        .unwrap();
+    assert_eq!(
+        devices_storage(&laptop)
+            .private_key_package_need_for_ciphersuite(&phone_slot_hex, PQ_SUITE)
+            .unwrap()
+            .unwrap()
+            .requested_at,
+        pq_need_after_retry.requested_at,
+        "stale withdrawal of superseded 0x0020 request must not clobber newer send"
+    );
+}
+
+/// mdk#5230: `private_key_package_hand_off_events` tracks exact per-batch
+/// `kind:460` ownership across reopen so withdrawing or failing batch 1 clears
+/// only batch 1's still-counted `hand_off_queued` marks (never uncounted refs
+/// or batch 2), and delayed `failed_app_messages` settlement clears `kind:459`
+/// and `kind:460` lockouts promptly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_reopen_hand_off_withdrawal_and_delayed_failure_unqueue_only_matching_batch() {
+    use cgka_traits::EpochId;
+    use cgka_traits::engine::{AppMessageInvalidationReason, GroupEvent};
+    use cgka_traits::storage::PrivateKeyPackageStorage as _;
+    use std::collections::BTreeSet;
+
+    let (mut devices, group) = settled_linked_devices().await;
+    let phone_slot = slot_of(&devices.phone);
+    let phone_slot_hex = hex::encode(phone_slot);
+    let group_hex = hex::encode(group.as_slice());
+
+    // Request 30 classical KeyPackages so phone emits at least 2 distinct
+    // `kind:460` batches (each capped at `MAX_HAND_OFF_KEY_PACKAGES`).
+    let reqs_before = recorded_messages_of_kind(
+        &devices.laptop,
+        &group_hex,
+        KIND_PRIVATE_KEY_PACKAGE_REQUEST,
+    )
+    .len();
+    devices
+        .laptop
+        .want_private_key_packages_for_ciphersuite(&phone_slot, DEFAULT_CIPHERSUITE_ID, 30)
+        .unwrap();
+    devices.laptop.sibling_key_package_upkeep(&[]).await;
+    let new_reqs: Vec<_> = recorded_messages_of_kind(
+        &devices.laptop,
+        &group_hex,
+        KIND_PRIVATE_KEY_PACKAGE_REQUEST,
+    )
+    .into_iter()
+    .skip(reqs_before)
+    .collect();
+    assert_eq!(new_reqs.len(), 1);
+    let (req_ev_id, _) = new_reqs[0].clone();
+    assert!(
+        stock_need(&devices.laptop, &phone_slot)
+            .unwrap()
+            .requested_at
+            .is_some()
+    );
+
+    let hand_offs_before = recorded_messages_of_kind(
+        &devices.phone,
+        &group_hex,
+        KIND_PRIVATE_KEY_PACKAGE_HAND_OFF,
+    )
+    .len();
+    deliver_all(&mut devices.phone, &devices.relay).await;
+    devices.phone.sibling_key_package_upkeep(&[]).await;
+
+    let new_hand_offs: Vec<_> = recorded_messages_of_kind(
+        &devices.phone,
+        &group_hex,
+        KIND_PRIVATE_KEY_PACKAGE_HAND_OFF,
+    )
+    .into_iter()
+    .skip(hand_offs_before)
+    .collect();
+    assert!(
+        new_hand_offs.len() >= 2,
+        "30 KeyPackages must span at least 2 kind:460 batches, got {}",
+        new_hand_offs.len()
+    );
+    let (batch_1_ev, batch_1_msg) = new_hand_offs[0].clone();
+    let (batch_2_ev, _) = new_hand_offs[1].clone();
+    let batch_1_refs: BTreeSet<Vec<u8>> = devices_storage(&devices.phone)
+        .private_key_package_hand_off_refs_for_event(&group_hex, &batch_1_ev)
+        .unwrap()
+        .into_iter()
+        .map(|r| hex::decode(r).unwrap())
+        .collect();
+    let batch_2_refs: BTreeSet<Vec<u8>> = devices_storage(&devices.phone)
+        .private_key_package_hand_off_refs_for_event(&group_hex, &batch_2_ev)
+        .unwrap()
+        .into_iter()
+        .map(|r| hex::decode(r).unwrap())
+        .collect();
+    assert!(!batch_1_refs.is_empty());
+    assert!(!batch_2_refs.is_empty());
+    assert!(batch_1_refs.is_disjoint(&batch_2_refs));
+
+    // Mark one ref in batch 1 as uncounted: withdrawal must NEVER unqueue it.
+    let uncounted_ref = batch_1_refs.iter().next().unwrap().clone();
+    let uncounted_record = issued(&devices.phone)
+        .into_iter()
+        .find(|r| r.key_package_ref == uncounted_ref)
+        .unwrap();
+    devices
+        .phone
+        .engine_storage
+        .put_issued_private_key_package(&IssuedPrivateKeyPackage {
+            counted: false,
+            ..uncounted_record
+        })
+        .unwrap();
+    let expected_unqueued_batch_1: BTreeSet<Vec<u8>> = batch_1_refs
+        .iter()
+        .filter(|r| **r != uncounted_ref)
+        .cloned()
+        .collect();
+
+    // Reopen phone from disk and withdraw ONLY batch 1.
+    let Devices {
+        _dirs,
+        relay: _relay,
+        phone_app,
+        laptop_app: _laptop_app,
+        phone,
+        mut laptop,
+        ..
+    } = devices;
+    drop(phone);
+    let mut phone = phone_app.client("alice").await.unwrap();
+    phone.device_group_work_changed = false;
+    phone.maintenance_due_dirty_from_client = false;
+
+    phone
+        .observe_device_group_event(&GroupEvent::AppMessageInvalidated {
+            group_id: group.clone(),
+            message_id: batch_1_msg,
+            epoch: EpochId(0),
+            reason: AppMessageInvalidationReason::LosingBranch,
+            decrypted_payload_ref: None,
+        })
+        .unwrap();
+    assert!(phone.device_group_work_changed);
+    assert!(phone.maintenance_due_dirty_from_client);
+
+    let issued_after_b1 = issued(&phone);
+    let unqueued_after_b1: BTreeSet<Vec<u8>> = issued_after_b1
+        .iter()
+        .filter(|r| !r.hand_off_queued)
+        .map(|r| r.key_package_ref.clone())
+        .collect();
+    assert_eq!(
+        unqueued_after_b1, expected_unqueued_batch_1,
+        "post-reopen withdrawal of batch 1 must unqueue ONLY batch 1's counted refs"
+    );
+    assert!(
+        issued_after_b1
+            .iter()
+            .find(|r| r.key_package_ref == uncounted_ref)
+            .unwrap()
+            .hand_off_queued,
+        "uncounted KeyPackage must never be unqueued"
+    );
+    assert!(
+        issued_after_b1
+            .iter()
+            .filter(|r| batch_2_refs.contains(&r.key_package_ref))
+            .all(|r| r.hand_off_queued),
+        "batch 2 must stay queued when only batch 1 is withdrawn"
+    );
+
+    // Mark one ref in batch 2 as uncounted too: unlike branch withdrawal,
+    // delayed confirmed non-publication (`failed_app_messages`) MUST unqueue
+    // EVERY still-owned ref in batch 2 (including uncounted burst packages)
+    // without arming a 15 s relay-refusal retry loop, and delete the refused
+    // `device_group_messages` row.
+    let uncounted_batch_2_ref = batch_2_refs.iter().next().unwrap().clone();
+    let uncounted_batch_2_record = issued(&phone)
+        .into_iter()
+        .find(|r| r.key_package_ref == uncounted_batch_2_ref)
+        .unwrap();
+    phone
+        .engine_storage
+        .put_issued_private_key_package(&IssuedPrivateKeyPackage {
+            counted: false,
+            ..uncounted_batch_2_record
+        })
+        .unwrap();
+
+    // A stale failure replay carrying a different `message_id` must NOT touch
+    // batch 2's live row or hand-off ownership.
+    let stale_batch_2 = marmot_session::AccountDeviceEffects {
+        failed_app_messages: vec![marmot_session::FailedApplicationMessage {
+            group_id: group.clone(),
+            app_event_id: batch_2_ev.clone(),
+            message_id: MessageId::new(vec![0xDD; 32]),
+            reason: "stale attempt mismatch".to_owned(),
+        }],
+        ..Default::default()
+    };
+    let _ = phone.observe_drained_session_events(&stale_batch_2).await;
+    assert!(
+        issued(&phone)
+            .iter()
+            .filter(|r| batch_2_refs.contains(&r.key_package_ref))
+            .all(|r| r.hand_off_queued),
+        "stale failure with mismatched message_id must leave live batch 2 queued"
+    );
+
+    let batch_2_msg_id = devices_storage(&phone)
+        .device_group_message_info_by_event(&group_hex, &batch_2_ev)
+        .unwrap()
+        .and_then(|(mid, _)| mid)
+        .map(|hex_id| MessageId::new(hex::decode(hex_id).unwrap()))
+        .unwrap_or_else(|| MessageId::new(vec![0xBB; 32]));
+    phone.device_group_work_changed = false;
+    phone.maintenance_due_dirty_from_client = false;
+    let failed_batch_2 = marmot_session::AccountDeviceEffects {
+        failed_app_messages: vec![marmot_session::FailedApplicationMessage {
+            group_id: group.clone(),
+            app_event_id: batch_2_ev.clone(),
+            message_id: batch_2_msg_id,
+            reason: "relays refused hand-off".to_owned(),
+        }],
+        ..Default::default()
+    };
+    let _ = phone.observe_drained_session_events(&failed_batch_2).await;
+    assert!(
+        !phone.device_group_work_changed,
+        "delayed relay refusal of kind:460 must not arm a 15 s retry loop"
+    );
+    assert!(
+        !phone.device_group_due(&[]).unwrap().owed,
+        "delayed relay refusal of kind:460 must not mark device_group_due().owed"
+    );
+    assert!(
+        issued(&phone)
+            .iter()
+            .filter(|r| batch_2_refs.contains(&r.key_package_ref))
+            .all(|r| !r.hand_off_queued),
+        "delayed failure of batch 2 must unqueue ALL batch 2 refs, including uncounted burst packages"
+    );
+    assert!(
+        devices_storage(&phone)
+            .private_key_package_hand_off_refs_for_event(&group_hex, &batch_2_ev)
+            .unwrap()
+            .is_empty(),
+        "delayed failure of batch 2 must clean up private_key_package_hand_off_events rows"
+    );
+    assert_eq!(
+        devices_storage(&phone)
+            .device_group_message_kind_by_event(&group_hex, &batch_2_ev)
+            .unwrap(),
+        None,
+        "delayed failure of batch 2 must delete its device_group_messages row"
+    );
+
+    // Delayed `failed_app_messages` for kind:459 keeps `requested_at` base
+    // pacing armed (avoiding a `requested_at IS NULL` 15 s `device_group_work_owed`
+    // storm) and deletes its refused `device_group_messages` row.
+    let req_msg_id = devices_storage(&laptop)
+        .device_group_message_info_by_event(&group_hex, &req_ev_id)
+        .unwrap()
+        .and_then(|(mid, _)| mid)
+        .map(|hex_id| MessageId::new(hex::decode(hex_id).unwrap()))
+        .unwrap_or_else(|| MessageId::new(vec![0xCC; 32]));
+    laptop.device_group_work_changed = false;
+    laptop.maintenance_due_dirty_from_client = false;
+    let failed_req = marmot_session::AccountDeviceEffects {
+        failed_app_messages: vec![marmot_session::FailedApplicationMessage {
+            group_id: group.clone(),
+            app_event_id: req_ev_id.clone(),
+            message_id: req_msg_id,
+            reason: "relays refused request".to_owned(),
+        }],
+        ..Default::default()
+    };
+    let _ = laptop.observe_drained_session_events(&failed_req).await;
+    assert!(
+        !laptop.device_group_work_changed,
+        "delayed relay refusal of kind:459 must not arm a 15 s retry loop"
+    );
+    assert!(
+        !laptop.device_group_due(&[]).unwrap().owed,
+        "delayed relay refusal of kind:459 must not mark device_group_due().owed"
+    );
+    assert!(
+        !laptop.try_maintenance_due().unwrap().retry_while_owed,
+        "delayed relay refusal of kind:459 must not set retry_while_owed"
+    );
+    assert!(
+        devices_storage(&laptop)
+            .private_key_package_need_for_ciphersuite(&phone_slot_hex, DEFAULT_CIPHERSUITE_ID)
+            .unwrap()
+            .unwrap()
+            .requested_at
+            .is_some(),
+        "delayed relay refusal of kind:459 must keep base requested_at pacing armed"
+    );
+    assert_eq!(
+        devices_storage(&laptop)
+            .device_group_message_kind_by_event(&group_hex, &req_ev_id)
+            .unwrap(),
+        None,
+        "delayed failure of kind:459 must delete its device_group_messages row"
+    );
+
+    // Immediate `NotSent` on an ordinary low-stock kind:459 (where no prior
+    // `private_key_package_requests` row existed) must delete the newly created
+    // row so `device_group_due().owed` and `retry_while_owed` stay false.
+    devices_storage(&laptop)
+        .delete_private_key_package_need_for_ciphersuite(&phone_slot_hex, DEFAULT_CIPHERSUITE_ID)
+        .unwrap();
+    devices_storage(&laptop)
+        .delete_received_private_key_packages_from(&phone_slot_hex)
+        .unwrap();
+    _relay.reject_next_publish();
+    laptop.device_group_work_changed = false;
+    laptop.run_due_maintenance().await.unwrap();
+    assert!(
+        devices_storage(&laptop)
+            .private_key_package_need_for_ciphersuite(&phone_slot_hex, DEFAULT_CIPHERSUITE_ID)
+            .unwrap()
+            .is_none(),
+        "immediate NotSent on ordinary stock kind:459 must delete newly created need row"
+    );
+    assert!(
+        !laptop.device_group_due(&[]).unwrap().owed,
+        "immediate NotSent on ordinary stock kind:459 must not mark device_group_due().owed"
+    );
+    assert!(
+        !laptop.try_maintenance_due().unwrap().retry_while_owed,
+        "immediate NotSent on ordinary stock kind:459 must not set retry_while_owed"
+    );
+}
+
+/// mdk#5230: a real device-group fork (`GroupStateInvalidated` for
+/// `SupersededByBranchSelection`) that parks own `kind:459` and `kind:460`
+/// sends in `ConvergenceDeferred` clears ONLY the losing-branch lockouts,
+/// retries cleanly on the winning branch in the same pinned second, and
+/// ignores delayed `BeyondAnchor` invalidations of the losing-branch sends
+/// across reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_branch_switch_requeues_parked_key_package_request_and_hand_off() {
+    use cgka_traits::EpochId;
+    use cgka_traits::engine::{AppMessageInvalidationReason, GroupEvent};
+    use std::collections::BTreeSet;
+
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, group) = settled_linked_devices_with_clock(Some(clock.clone())).await;
+    let laptop_slot = slot_of(&devices.laptop);
+    let laptop_slot_hex = hex::encode(laptop_slot);
+    let group_hex = hex::encode(group.as_slice());
+
+    // Advance one shared epoch so the fork's source epoch keeps an anchor.
+    let effects = devices
+        .phone
+        .runtime
+        .send(SendIntent::SelfUpdate {
+            group_id: group.clone(),
+        })
+        .await
+        .unwrap();
+    devices
+        .phone
+        .observe_drained_session_events(&effects)
+        .await
+        .unwrap();
+    let mut phone_cursor = 0;
+    let mut laptop_cursor = 0;
+    converge_device_group(
+        &mut devices.phone,
+        &devices.relay,
+        &mut phone_cursor,
+        &group,
+        4,
+    )
+    .await;
+    converge_device_group(
+        &mut devices.laptop,
+        &devices.relay,
+        &mut laptop_cursor,
+        &group,
+        4,
+    )
+    .await;
+
+    let older_queued_refs: BTreeSet<Vec<u8>> = issued(&devices.phone)
+        .into_iter()
+        .filter(|r| r.counted && r.hand_off_queued)
+        .map(|r| r.key_package_ref)
+        .collect();
+    let reqs_before =
+        recorded_messages_of_kind(&devices.phone, &group_hex, KIND_PRIVATE_KEY_PACKAGE_REQUEST)
+            .len();
+    let hand_offs_before = recorded_messages_of_kind(
+        &devices.phone,
+        &group_hex,
+        KIND_PRIVATE_KEY_PACKAGE_HAND_OFF,
+    )
+    .len();
+
+    // Phone commits on a losing branch, issues fresh KPs for laptop, and sends
+    // both a kind:459 request and a kind:460 hand-off on that losing branch.
+    let effects = devices
+        .phone
+        .runtime
+        .send(SendIntent::SelfUpdate {
+            group_id: group.clone(),
+        })
+        .await
+        .unwrap();
+    devices
+        .phone
+        .observe_drained_session_events(&effects)
+        .await
+        .unwrap();
+    devices
+        .phone
+        .want_private_key_packages_for_ciphersuite(&laptop_slot, DEFAULT_CIPHERSUITE_ID, 25)
+        .unwrap();
+    let issued_fresh = devices
+        .phone
+        .runtime
+        .issue_private_key_packages_for_ciphersuite(
+            &laptop_slot,
+            4,
+            None,
+            clock.wall_secs(),
+            DEFAULT_CIPHERSUITE_ID,
+        )
+        .unwrap();
+    assert_eq!(issued_fresh, 4);
+    devices.phone.sibling_key_package_upkeep(&[]).await;
+
+    let losing_branch_refs: BTreeSet<Vec<u8>> = issued(&devices.phone)
+        .into_iter()
+        .filter(|r| {
+            r.counted && r.hand_off_queued && !older_queued_refs.contains(&r.key_package_ref)
+        })
+        .map(|r| r.key_package_ref)
+        .collect();
+    assert_eq!(losing_branch_refs.len(), 4);
+    assert!(
+        devices_storage(&devices.phone)
+            .private_key_package_need_for_ciphersuite(&laptop_slot_hex, DEFAULT_CIPHERSUITE_ID)
+            .unwrap()
+            .unwrap()
+            .requested_at
+            .is_some()
+    );
+    let lost_reqs: Vec<_> =
+        recorded_messages_of_kind(&devices.phone, &group_hex, KIND_PRIVATE_KEY_PACKAGE_REQUEST)
+            .into_iter()
+            .skip(reqs_before)
+            .collect();
+    let lost_hand_offs: Vec<_> = recorded_messages_of_kind(
+        &devices.phone,
+        &group_hex,
+        KIND_PRIVATE_KEY_PACKAGE_HAND_OFF,
+    )
+    .into_iter()
+    .skip(hand_offs_before)
+    .collect();
+    assert_eq!(lost_reqs.len(), 1);
+    assert_eq!(lost_hand_offs.len(), 1);
+
+    // Laptop builds a longer rival branch from the shared epoch.
+    for _ in 0..2 {
+        let effects = devices
+            .laptop
+            .runtime
+            .send(SendIntent::SelfUpdate {
+                group_id: group.clone(),
+            })
+            .await
+            .unwrap();
+        devices
+            .laptop
+            .observe_drained_session_events(&effects)
+            .await
+            .unwrap();
+    }
+
+    // Phone converges onto laptop's branch: parked 459 & 460 clear cleanly
+    // while older 460 batches stay queued.
+    converge_device_group(
+        &mut devices.phone,
+        &devices.relay,
+        &mut phone_cursor,
+        &group,
+        8,
+    )
+    .await;
+    assert_eq!(
+        devices_storage(&devices.phone)
+            .private_key_package_need_for_ciphersuite(&laptop_slot_hex, DEFAULT_CIPHERSUITE_ID)
+            .unwrap()
+            .unwrap()
+            .requested_at,
+        None,
+        "parked kind:459 must clear requested_at on real branch switch"
+    );
+    let unqueued_after_fork: BTreeSet<Vec<u8>> = issued(&devices.phone)
+        .into_iter()
+        .filter(|r| r.counted && !r.hand_off_queued)
+        .map(|r| r.key_package_ref)
+        .collect();
+    assert_eq!(
+        unqueued_after_fork, losing_branch_refs,
+        "only the parked losing-branch kind:460 batch must unqueue"
+    );
+
+    // Retry on the winning branch in the exact same pinned wall-clock second.
+    devices.phone.sibling_key_package_upkeep(&[]).await;
+    let winning_req_ts = devices_storage(&devices.phone)
+        .private_key_package_need_for_ciphersuite(&laptop_slot_hex, DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .unwrap()
+        .requested_at
+        .expect("winning-branch kind:459 armed");
+    assert!(
+        issued(&devices.phone)
+            .iter()
+            .filter(|r| r.counted)
+            .all(|r| r.hand_off_queued)
+    );
+
+    // Reopen phone and deliver delayed `BeyondAnchor` invalidations for the
+    // losing-branch sends: winning-branch request and hand-offs stay intact.
+    let Devices {
+        _dirs,
+        relay: _relay,
+        phone_app,
+        laptop_app: _laptop_app,
+        phone,
+        laptop: _laptop,
+        ..
+    } = devices;
+    drop(phone);
+    let mut phone = phone_app.client("alice").await.unwrap();
+    for (_, msg_id) in lost_reqs.into_iter().chain(lost_hand_offs) {
+        phone
+            .observe_device_group_event(&GroupEvent::AppMessageInvalidated {
+                group_id: group.clone(),
+                message_id: msg_id,
+                epoch: EpochId(0),
+                reason: AppMessageInvalidationReason::BeyondAnchor,
+                decrypted_payload_ref: None,
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        devices_storage(&phone)
+            .private_key_package_need_for_ciphersuite(&laptop_slot_hex, DEFAULT_CIPHERSUITE_ID)
+            .unwrap()
+            .unwrap()
+            .requested_at,
+        Some(winning_req_ts),
+        "post-reopen delayed invalidation must not clobber winning-branch kind:459"
+    );
+    assert!(
+        issued(&phone)
+            .iter()
+            .filter(|r| r.counted)
+            .all(|r| r.hand_off_queued),
+        "post-reopen delayed invalidation must not unqueue winning-branch kind:460"
+    );
+}
+
+/// mdk#5230: an inbound `kind:459` burst received while this device's own leaf
+/// is still untagged must issue nothing while untagged, persist across reopen
+/// in `private_key_package_deferred_requests`, and fulfill once the device tags
+/// its leaf.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_key_package_request_while_untagged_fulfills_once_tagged() {
+    let (mut devices, _) = siblings_with_suites(&[DEFAULT_CIPHERSUITE_ID], 0x6a, None).await;
+    let group = link_siblings(&mut devices).await;
+    let group_hex = hex::encode(group.as_slice());
+    let laptop_slot = slot_of(&devices.laptop);
+
+    // Phone tags its own leaf first; laptop remains untagged.
+    devices.phone.run_due_maintenance().await.unwrap();
+    deliver_all(&mut devices.laptop, &devices.relay).await;
+    assert!(
+        devices
+            .phone
+            .device_group_exchange()
+            .unwrap()
+            .unwrap()
+            .tagged
+    );
+    assert!(
+        !devices
+            .laptop
+            .device_group_exchange()
+            .unwrap()
+            .unwrap()
+            .tagged
+    );
+
+    // Phone sends a burst kind:459 (> STOCK_TARGET) to the untagged laptop.
+    let burst_want = 25u32;
+    devices
+        .phone
+        .want_private_key_packages_for_ciphersuite(&laptop_slot, DEFAULT_CIPHERSUITE_ID, burst_want)
+        .unwrap();
+    devices.phone.sibling_key_package_upkeep(&[]).await;
+    deliver_all(&mut devices.laptop, &devices.relay).await;
+
+    assert!(
+        issued(&devices.laptop).is_empty(),
+        "untagged device must not issue private KeyPackages"
+    );
+    assert_eq!(
+        devices_storage(&devices.laptop)
+            .list_deferred_private_key_package_requests(&group_hex)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Reopen laptop from disk while still untagged: deferred burst persists.
+    let Devices {
+        _dirs,
+        relay,
+        phone_app: _phone_app,
+        laptop_app,
+        mut phone,
+        laptop,
+        ..
+    } = devices;
+    drop(laptop);
+    let mut laptop = laptop_app.client("alice").await.unwrap();
+    assert_eq!(
+        devices_storage(&laptop)
+            .list_deferred_private_key_package_requests(&group_hex)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Laptop tags its leaf on maintenance, then upkeep fulfills the full burst.
+    laptop.run_due_maintenance().await.unwrap();
+    assert!(laptop.device_group_exchange().unwrap().unwrap().tagged);
+    laptop.sibling_key_package_upkeep(&[]).await;
+    assert!(
+        devices_storage(&laptop)
+            .list_deferred_private_key_package_requests(&group_hex)
+            .unwrap()
+            .is_empty()
+    );
+
+    deliver_all(&mut phone, &relay).await;
+    assert!(
+        received_in(&phone, &laptop_slot, DEFAULT_CIPHERSUITE_ID).len() >= burst_want as usize,
+        "deferred burst received while untagged must be fulfilled once tagged"
+    );
+}
+
+/// mdk#5230: if a larger `kind:459` burst (30) arrives before an older smaller
+/// request (10) prior to upkeep, the smaller request uncounts the earlier 30
+/// issued packages in `cgka-engine`, but `send_private_key_package_hand_offs`
+/// must still send all unqueued packages so the requester receives its full 30
+/// instead of stalling for an hour after getting only 10.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn out_of_order_key_package_requests_preserve_unsent_larger_burst() {
+    let (mut devices, group) = settled_linked_devices().await;
+    let phone_slot = slot_of(&devices.phone);
+    let laptop_slot = slot_of(&devices.laptop);
+
+    // Phone sends an initial 10-package request and then increases its burst
+    // to 30 packages; capture the two relay events and deliver them to laptop
+    // in reverse order (30 first, then 10) before laptop runs upkeep.
+    let smaller = PrivateKeyPackageRequest {
+        from: phone_slot,
+        to: laptop_slot,
+        want: 10,
+        ciphersuite: DEFAULT_CIPHERSUITE_ID,
+    };
+    let before_smaller = published_count(&devices.relay);
+    devices
+        .phone
+        .send_device_group_message(&group, KIND_PRIVATE_KEY_PACKAGE_REQUEST, smaller.encode())
+        .await
+        .unwrap();
+    let smaller_event = devices
+        .relay
+        .published_events
+        .lock()
+        .unwrap()
+        .get(before_smaller)
+        .expect("smaller request published")
+        .clone();
+
+    let larger = PrivateKeyPackageRequest {
+        from: phone_slot,
+        to: laptop_slot,
+        want: 30,
+        ciphersuite: DEFAULT_CIPHERSUITE_ID,
+    };
+    let before_larger = published_count(&devices.relay);
+    devices
+        .phone
+        .send_device_group_message(&group, KIND_PRIVATE_KEY_PACKAGE_REQUEST, larger.encode())
+        .await
+        .unwrap();
+    let larger_event = devices
+        .relay
+        .published_events
+        .lock()
+        .unwrap()
+        .get(before_larger)
+        .expect("larger request published")
+        .clone();
+
+    deliver_events(&mut devices.laptop, &[larger_event, smaller_event]).await;
+
+    // Verify the exact out-of-order state: the 10-package request uncounted
+    // the 30 unsent packages from the larger request, leaving >= 30 unqueued
+    // packages total across counted + uncounted rows.
+    let unqueued_before_upkeep: Vec<_> = issued_in(&devices.laptop, DEFAULT_CIPHERSUITE_ID)
+        .into_iter()
+        .filter(|r| !r.hand_off_queued)
+        .collect();
+    assert!(
+        unqueued_before_upkeep.iter().any(|r| !r.counted),
+        "smaller out-of-order request must have uncounted the earlier unsent burst"
+    );
+    assert!(unqueued_before_upkeep.len() >= 30);
+
+    // First upkeep pass encounters relay refusals for every hand-off batch:
+    // definite non-publication must unqueue ALL references in those batches
+    // (including the uncounted ones from the out-of-order burst) so the next
+    // upkeep delivers the full >= 30 packages.
+    devices
+        .relay
+        .reject_publishes_of_kind_as_too_large(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
+    devices.laptop.sibling_key_package_upkeep(&[]).await;
+    devices.relay.allow_all_publish_kinds();
+    let unqueued_after_refusal = issued_in(&devices.laptop, DEFAULT_CIPHERSUITE_ID)
+        .into_iter()
+        .filter(|r| !r.hand_off_queued)
+        .count();
+    assert!(
+        unqueued_after_refusal >= 30,
+        "confirmed non-publication must unqueue even uncounted burst refs (got {unqueued_after_refusal})"
+    );
+
+    devices.laptop.sibling_key_package_upkeep(&[]).await;
+    deliver_all(&mut devices.phone, &devices.relay).await;
+    assert!(
+        received_in(&devices.phone, &laptop_slot, DEFAULT_CIPHERSUITE_ID).len() >= 30,
+        "out-of-order smaller request must not drop unsent packages from the larger burst"
+    );
+}

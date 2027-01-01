@@ -24,13 +24,21 @@
 //!   every device-group message (`device_group/messages.rs`). Every KeyPackage in a hand-off must be this account's, single-use,
 //!   unexpired, and tagged as that slot's too. An untagged sender is refused
 //!   and not counted; it sends again once it has tagged its leaf. A request
-//!   that reaches this device before it has tagged its own issues nothing;
-//!   upkeep tops the sibling up afterwards.
+//!   that reaches this device before it has tagged its own, or while it waits
+//!   for its linker's account PQ seed (`account_pq_seed_hold`), issues nothing
+//!   while held and is persisted in `private_key_package_deferred_requests`
+//!   (scoped by device group, sender and ciphersuite) so upkeep fulfills the
+//!   full burst once tagged and past the hold, including across reopen.
 //! - A lost hand-off is repaired by the next request: a sibling with no usable
 //!   KeyPackage from a device asks again at most once an hour. There are no
-//!   receipts. An issuer at its cap answers with the newest KeyPackages it
-//!   already issued, handed over again, and this device never keeps one it
-//!   has used (mdk#2628 D42).
+//!   receipts, except that an own request (`459`) or hand-off (`460`) withdrawn
+//!   by device-group branch selection clears its request cooldown or exact
+//!   still-counted `hand_off_queued` marks immediately so upkeep re-sends
+//!   promptly (`460` ownership persists in `private_key_package_hand_off_events`
+//!   across reopen), and a confirmed failed `460` unqueues every still-owned
+//!   ref (including uncounted burst refs) without arming a 15 s loop. An issuer at its cap
+//!   answers with the newest KeyPackages it already issued, handed over again,
+//!   and this device never keeps one it has used (mdk#2628 D42).
 //! - Held KeyPackages meet that need only if they can serve the chats gap
 //!   filling left waiting on the sibling, while gap filling would add it now
 //!   (mdk#2883). A waiting chat that can use none of them keeps the request
@@ -87,11 +95,11 @@ use marmot_session::{
     private_key_package_ciphersuite_id, private_key_package_stock_for_ciphersuite,
     validate_received_private_key_package_for_ciphersuite,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use storage_sqlite::{ReceivedPrivateKeyPackage, StashedSiblingWelcome};
 
 use super::AppClient;
-use super::device_group::Exchange;
+use super::device_group::{Exchange, PreparedDeviceGroupSend};
 use crate::AppError;
 
 const TRACE_TARGET: &str = "marmot_app::client::private_key_packages";
@@ -233,8 +241,10 @@ pub(super) enum ChatStockSupport {
 
 impl AppClient {
     /// Answer a sibling's request by issuing what it wants. Upkeep sends the
-    /// hand-offs. A request answered before issues nothing, and so does one
-    /// that reaches this device before its own leaf is tagged.
+    /// hand-offs. A request answered before issues nothing; one that reaches
+    /// this device before its own leaf is tagged or during `account_pq_seed_hold`
+    /// issues nothing while held and is persisted in SQLite to fulfill once
+    /// tagged and past the hold.
     pub(super) fn receive_key_package_request(
         &mut self,
         group_id: &GroupId,
@@ -254,9 +264,6 @@ impl AppClient {
             return Err(AppError::DeviceGroupRefused("unknown_sibling"));
         }
         self.ensure_sent_by(&exchange.group_id, &exchange.roster, sender, &request.from)?;
-        if !exchange.tagged || self.account_pq_seed_hold(&exchange)? {
-            return Ok(());
-        }
         if !self
             .runtime
             .supported_ciphersuite_ids()
@@ -264,13 +271,54 @@ impl AppClient {
         {
             return Err(AppError::DeviceGroupRefused("unsupported_ciphersuite"));
         }
+        let storage = self.app_storage()?;
+        let group_id_hex = hex::encode(exchange.group_id.as_slice());
+        let from_slot_hex = hex::encode(request.from);
+        if !exchange.tagged || self.account_pq_seed_hold(&exchange)? {
+            // Preserve the formal `SeedHoldBlocksPrivateKp` invariant (never
+            // issue private KeyPackages while untagged or waiting for the
+            // linker's account PQ seed), but persist the requested burst so it
+            // is fulfilled promptly once the hold lifts (including across
+            // reopen) instead of stalling the requester for
+            // `REQUEST_INTERVAL_SECS` (mdk#5230).
+            storage.upsert_deferred_private_key_package_request(
+                &group_id_hex,
+                &from_slot_hex,
+                request.ciphersuite,
+                request.want.min(MAX_PRIVATE_KEY_PACKAGE_WANT),
+                &hex::encode(message_id.as_slice()),
+            )?;
+            return Ok(());
+        }
+        let deferred = storage.deferred_private_key_package_request(
+            &group_id_hex,
+            &from_slot_hex,
+            request.ciphersuite,
+        )?;
+        let want = deferred
+            .as_ref()
+            .map_or(request.want, |deferred| request.want.max(deferred.want));
         let issued = self.runtime.issue_private_key_packages_for_ciphersuite(
             &request.from,
-            request.want as usize,
+            want as usize,
             Some(message_id),
             self.wall_now_seconds(),
             request.ciphersuite,
         )?;
+        // Delete any merged deferred row even if `issued == 0` (for example on
+        // projection retry of `message_id` after a transient delete failure) so
+        // an older deferred request cannot later replay and uncount this burst.
+        if deferred.is_some() {
+            storage.delete_deferred_private_key_package_request(
+                &group_id_hex,
+                &from_slot_hex,
+                request.ciphersuite,
+            )?;
+        }
+        if issued > 0 || deferred.is_some() {
+            self.device_group_work_changed = true;
+            self.maintenance_due_dirty_from_client = true;
+        }
         tracing::debug!(
             target: TRACE_TARGET,
             method = "receive_key_package_request",
@@ -645,6 +693,7 @@ impl AppClient {
         }
         if let Err(error) = self.try_sibling_key_package_upkeep(held).await {
             self.device_group_work_changed = true;
+            self.maintenance_due_dirty_from_client = true;
             tracing::warn!(
                 target: TRACE_TARGET,
                 method = "sibling_key_package_upkeep",
@@ -682,9 +731,14 @@ impl AppClient {
 
     async fn try_sibling_key_package_upkeep(&mut self, held: &[GroupId]) -> Result<(), AppError> {
         let now = self.wall_now_seconds();
+        let storage = self.app_storage()?;
         let Some(exchange) = self.device_group_exchange()? else {
+            storage.clear_deferred_private_key_package_requests()?;
+            storage.clear_private_key_package_hand_off_events()?;
             return Ok(());
         };
+        let group_id_hex = hex::encode(exchange.group_id.as_slice());
+        storage.delete_deferred_private_key_package_requests_except_group(&group_id_hex)?;
         if held.contains(&exchange.group_id) || !exchange.tagged {
             return Ok(());
         }
@@ -699,6 +753,54 @@ impl AppClient {
             return Ok(());
         }
         self.runtime.uncount_outdated_private_key_packages()?;
+        let supported = self.runtime.supported_ciphersuite_ids();
+        for deferred in storage.list_deferred_private_key_package_requests(&group_id_hex)? {
+            let Ok(slot_bytes) = hex::decode(&deferred.from_slot_hex) else {
+                storage.delete_deferred_private_key_package_request(
+                    &group_id_hex,
+                    &deferred.from_slot_hex,
+                    deferred.ciphersuite,
+                )?;
+                continue;
+            };
+            let Ok(sibling) = DeviceSlotId::try_from(slot_bytes.as_slice()) else {
+                storage.delete_deferred_private_key_package_request(
+                    &group_id_hex,
+                    &deferred.from_slot_hex,
+                    deferred.ciphersuite,
+                )?;
+                continue;
+            };
+            if !exchange.is_sibling(&sibling) || !supported.contains(&deferred.ciphersuite) {
+                storage.delete_deferred_private_key_package_request(
+                    &group_id_hex,
+                    &deferred.from_slot_hex,
+                    deferred.ciphersuite,
+                )?;
+                continue;
+            }
+            let Ok(message_id_bytes) = hex::decode(&deferred.message_id_hex) else {
+                storage.delete_deferred_private_key_package_request(
+                    &group_id_hex,
+                    &deferred.from_slot_hex,
+                    deferred.ciphersuite,
+                )?;
+                continue;
+            };
+            let message_id = MessageId::new(message_id_bytes);
+            self.runtime.issue_private_key_packages_for_ciphersuite(
+                &sibling,
+                deferred.want as usize,
+                Some(&message_id),
+                now,
+                deferred.ciphersuite,
+            )?;
+            storage.delete_deferred_private_key_package_request(
+                &group_id_hex,
+                &deferred.from_slot_hex,
+                deferred.ciphersuite,
+            )?;
+        }
         let issued = self.runtime.issued_private_key_packages()?;
         for sibling in exchange.siblings() {
             for ciphersuite in self.private_stock_ciphersuites_for_sibling(&exchange, &sibling) {
@@ -735,8 +837,16 @@ impl AppClient {
         &mut self,
         exchange: &Exchange,
     ) -> Result<(), AppError> {
+        let storage = self.app_storage()?;
+        let group_id_hex = hex::encode(exchange.group_id.as_slice());
+        let issued = self.runtime.issued_private_key_packages()?;
+        let live_ref_hexes: HashSet<String> = issued
+            .iter()
+            .map(|record| hex::encode(&record.key_package_ref))
+            .collect();
+        storage.retain_private_key_package_hand_off_events(&live_ref_hexes)?;
         let mut unqueued = BTreeMap::<(DeviceSlotId, u16), Vec<IssuedPrivateKeyPackage>>::new();
-        for record in self.runtime.issued_private_key_packages()? {
+        for record in issued {
             if !record.hand_off_queued && exchange.is_sibling(&record.recipient_slot) {
                 let ciphersuite = private_key_package_ciphersuite_id(&record.key_package)
                     .unwrap_or(cgka_traits::DEFAULT_CIPHERSUITE_ID);
@@ -756,27 +866,83 @@ impl AppClient {
                         .map(|record| KeyPackage::new(record.key_package.clone()))
                         .collect(),
                 };
-                let content = base64::engine::general_purpose::STANDARD.encode(
-                    hand_off
-                        .encode()
-                        .map_err(|error| AppError::InvalidAppMessagePayload(error.to_string()))?,
-                );
+                let encoded = hand_off
+                    .encode()
+                    .map_err(|error| AppError::InvalidAppMessagePayload(error.to_string()))?;
+                let content = base64::engine::general_purpose::STANDARD.encode(encoded);
                 let references: Vec<_> = batch
                     .iter()
                     .map(|record| record.key_package_ref.clone())
                     .collect();
-                self.runtime
-                    .set_private_key_package_hand_offs_queued(&references, true)?;
-                if !self
-                    .send_device_group_message(
+                let ref_hexes: Vec<String> = references.iter().map(hex::encode).collect();
+                let event = self.unique_device_group_event(
+                    &exchange.group_id,
+                    KIND_PRIVATE_KEY_PACKAGE_HAND_OFF,
+                    content,
+                )?;
+                let prepared =
+                    self.prepare_device_group_event_at(&exchange.group_id, event, None)?;
+                let event_id = prepared.event.id.clone();
+                if let Err(error) = storage.record_private_key_package_hand_off_events(
+                    &group_id_hex,
+                    &event_id,
+                    &ref_hexes,
+                ) {
+                    let _ = self.delete_unidentified_device_group_message_by_event(
                         &exchange.group_id,
-                        KIND_PRIVATE_KEY_PACKAGE_HAND_OFF,
-                        content,
-                    )
-                    .await?
+                        &event_id,
+                    );
+                    return Err(error.into());
+                }
+                if let Err(error) = self
+                    .runtime
+                    .set_private_key_package_hand_offs_queued(&references, true)
                 {
-                    self.runtime
-                        .set_private_key_package_hand_offs_queued(&references, false)?;
+                    let _ = storage.delete_private_key_package_hand_off_events_for_event(
+                        &group_id_hex,
+                        &event_id,
+                    );
+                    let _ = self.delete_unidentified_device_group_message_by_event(
+                        &exchange.group_id,
+                        &event_id,
+                    );
+                    return Err(error.into());
+                }
+                match self
+                    .send_prepared_device_group_event_at(&exchange.group_id, prepared, None)
+                    .await
+                {
+                    PreparedDeviceGroupSend::Sent => {}
+                    PreparedDeviceGroupSend::NotSent => {
+                        // Confirmed non-publication: unqueue every reference
+                        // from this unsent batch (including uncounted burst
+                        // packages) and remove its tracking rows without
+                        // arming a 15 s retry loop on relay refusal.
+                        self.runtime
+                            .set_private_key_package_hand_offs_queued(&references, false)?;
+                        storage.delete_private_key_package_hand_off_events_for_event(
+                            &group_id_hex,
+                            &event_id,
+                        )?;
+                        self.warn_delete_device_group_message_by_event(
+                            &exchange.group_id,
+                            &event_id,
+                        );
+                    }
+                    PreparedDeviceGroupSend::RefusedBeforePublish(error) => {
+                        self.runtime
+                            .set_private_key_package_hand_offs_queued(&references, false)?;
+                        storage.delete_private_key_package_hand_off_events_for_event(
+                            &group_id_hex,
+                            &event_id,
+                        )?;
+                        self.device_group_work_changed = true;
+                        self.maintenance_due_dirty_from_client = true;
+                        return Err(*error);
+                    }
+                    PreparedDeviceGroupSend::AmbiguousOrPostPublishError(error) => {
+                        return Err(*error);
+                    }
                 }
             }
         }
@@ -789,7 +955,9 @@ impl AppClient {
     /// waits for one it can use ([`Self::compatible_stock_wanted_ciphersuites`]),
     /// at most once an hour per `(sibling, ciphersuite)` while that need lasts.
     /// A met need is cleared. The request time is recorded before the request
-    /// is sent, and put back only when its publication reaches no one.
+    /// is sent; when publication reaches no one or is refused before publish,
+    /// `requested_at` is cleared to `NULL` while preserving the `need` row so
+    /// maintenance retries promptly.
     async fn request_private_key_packages_when_needed(
         &mut self,
         exchange: &Exchange,
@@ -867,31 +1035,57 @@ impl AppClient {
                 want,
                 ciphersuite,
             };
-            storage.put_private_key_package_need_for_ciphersuite(
+            let event = self.unique_device_group_event(
+                &exchange.group_id,
+                KIND_PRIVATE_KEY_PACKAGE_REQUEST,
+                request.encode(),
+            )?;
+            let prepared = self.prepare_device_group_event_at(&exchange.group_id, event, None)?;
+            let event_id = prepared.event.id.clone();
+            if let Err(error) = storage.put_private_key_package_need_for_ciphersuite_with_event(
                 &issuer_slot_hex,
                 ciphersuite,
                 wanted,
                 Some(now),
-            )?;
-            if !self
-                .send_device_group_message(
+                Some(&event_id),
+            ) {
+                let _ = self.delete_unidentified_device_group_message_by_event(
                     &exchange.group_id,
-                    KIND_PRIVATE_KEY_PACKAGE_REQUEST,
-                    request.encode(),
-                )
-                .await?
+                    &event_id,
+                );
+                return Err(error.into());
+            }
+            match self
+                .send_prepared_device_group_event_at(&exchange.group_id, prepared, None)
+                .await
             {
-                match need {
-                    Some(old) => storage.put_private_key_package_need_for_ciphersuite(
-                        &issuer_slot_hex,
-                        ciphersuite,
-                        old.need,
-                        old.requested_at,
-                    )?,
-                    None => storage.delete_private_key_package_need_for_ciphersuite(
-                        &issuer_slot_hex,
-                        ciphersuite,
-                    )?,
+                PreparedDeviceGroupSend::Sent => {}
+                PreparedDeviceGroupSend::NotSent => {
+                    // Restore pre-send `private_key_package_requests` state
+                    // (deleting a newly created ordinary stock need row so
+                    // `device_group_work_owed` stays false, while preserving an
+                    // explicit caller-recorded need's prior `requested_at`),
+                    // and delete the refused send's `device_group_messages` row.
+                    match need {
+                        Some(old) => storage.put_private_key_package_need_for_ciphersuite(
+                            &issuer_slot_hex,
+                            ciphersuite,
+                            old.need,
+                            old.requested_at,
+                        )?,
+                        None => storage.delete_private_key_package_need_for_ciphersuite(
+                            &issuer_slot_hex,
+                            ciphersuite,
+                        )?,
+                    }
+                    self.warn_delete_device_group_message_by_event(&exchange.group_id, &event_id);
+                }
+                PreparedDeviceGroupSend::RefusedBeforePublish(error) => {
+                    self.private_key_package_request_withdrawn(&exchange.group_id, &event_id)?;
+                    return Err(*error);
+                }
+                PreparedDeviceGroupSend::AmbiguousOrPostPublishError(error) => {
+                    return Err(*error);
                 }
             }
         }
@@ -1881,10 +2075,137 @@ impl AppClient {
         &mut self,
         sibling: &DeviceSlotId,
     ) -> Result<(), AppError> {
+        let sibling_hex = hex::encode(sibling);
         self.runtime
             .discard_private_key_packages(self.wall_now_seconds(), Some(sibling))?;
-        self.app_storage()?
-            .delete_received_private_key_packages_from(&hex::encode(sibling))?;
+        let storage = self.app_storage()?;
+        if let Ok(issued) = self.runtime.issued_private_key_packages() {
+            let live_ref_hexes: HashSet<String> = issued
+                .iter()
+                .map(|record| hex::encode(&record.key_package_ref))
+                .collect();
+            let _ = storage.retain_private_key_package_hand_off_events(&live_ref_hexes);
+        }
+        storage.delete_received_private_key_packages_from(&sibling_hex)?;
+        Ok(())
+    }
+
+    /// Clear `requested_at` and `last_request_event_id` when an own kind `459`
+    /// request is withdrawn by device-group branch selection so unmet stock
+    /// needs re-request promptly instead of waiting `REQUEST_INTERVAL_SECS`
+    /// (mdk#5230).
+    ///
+    /// Matches by exact `last_request_event_id` across reopen, even when
+    /// multiple requests were sent in the same second or a 3-device fork
+    /// temporarily removes that sibling from `exchange.siblings()`.
+    pub(crate) fn private_key_package_request_withdrawn(
+        &mut self,
+        group_id: &GroupId,
+        app_event_id: &str,
+    ) -> Result<(), AppError> {
+        if self.trusted_device_group()?.as_ref() != Some(group_id) {
+            return Ok(());
+        }
+        if self
+            .app_storage()?
+            .clear_private_key_package_request_by_event(app_event_id)?
+        {
+            self.device_group_work_changed = true;
+            self.maintenance_due_dirty_from_client = true;
+        }
+        Ok(())
+    }
+
+    /// Unmark `hand_off_queued` for still-counted KeyPackages owned by an own
+    /// kind `460` hand-off that was withdrawn by device-group branch selection
+    /// so upkeep re-sends them promptly (mdk#5230).
+    ///
+    /// Ownership is persisted durably in `private_key_package_hand_off_events`,
+    /// so both in-process and post-reopen withdrawals unqueue only the exact
+    /// withdrawn batch's still-counted references.
+    pub(crate) fn private_key_package_hand_off_withdrawn(
+        &mut self,
+        group_id: &GroupId,
+        app_event_id: &str,
+    ) -> Result<(), AppError> {
+        if self.trusted_device_group()?.as_ref() != Some(group_id) {
+            return Ok(());
+        }
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let storage = self.app_storage()?;
+        let owned_hexes =
+            storage.private_key_package_hand_off_refs_for_event(&group_id_hex, app_event_id)?;
+        if owned_hexes.is_empty() {
+            return Ok(());
+        }
+        let owned_refs: HashSet<Vec<u8>> = owned_hexes
+            .into_iter()
+            .filter_map(|ref_hex| hex::decode(ref_hex).ok())
+            .collect();
+        let mut matching_refs = Vec::new();
+        let mut had_counted = false;
+        for record in self.runtime.issued_private_key_packages()? {
+            if record.counted && owned_refs.contains(&record.key_package_ref) {
+                had_counted = true;
+                if record.hand_off_queued {
+                    matching_refs.push(record.key_package_ref);
+                }
+            }
+        }
+        if !matching_refs.is_empty() {
+            self.runtime
+                .set_private_key_package_hand_offs_queued(&matching_refs, false)?;
+        }
+        storage
+            .delete_private_key_package_hand_off_events_for_event(&group_id_hex, app_event_id)?;
+        if had_counted {
+            self.device_group_work_changed = true;
+            self.maintenance_due_dirty_from_client = true;
+        }
+        Ok(())
+    }
+
+    /// Unmark `hand_off_queued` for every still-owned KeyPackage reference
+    /// belonging to a kind `460` hand-off that failed terminally with zero
+    /// relay acknowledgements (including uncounted packages from an
+    /// out-of-order burst), delete its ownership and `device_group_messages`
+    /// rows, and avoid arming a 15 s relay-refusal retry loop (mdk#5230).
+    pub(crate) fn private_key_package_hand_off_send_failed(
+        &mut self,
+        group_id: &GroupId,
+        app_event_id: &str,
+    ) -> Result<(), AppError> {
+        if self.trusted_device_group()?.as_ref() != Some(group_id) {
+            return Ok(());
+        }
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let storage = self.app_storage()?;
+        let owned_hexes =
+            storage.private_key_package_hand_off_refs_for_event(&group_id_hex, app_event_id)?;
+        if !owned_hexes.is_empty() {
+            let owned_refs: HashSet<Vec<u8>> = owned_hexes
+                .into_iter()
+                .filter_map(|ref_hex| hex::decode(ref_hex).ok())
+                .collect();
+            let matching_refs: Vec<Vec<u8>> = self
+                .runtime
+                .issued_private_key_packages()?
+                .into_iter()
+                .filter(|record| {
+                    record.hand_off_queued && owned_refs.contains(&record.key_package_ref)
+                })
+                .map(|record| record.key_package_ref)
+                .collect();
+            if !matching_refs.is_empty() {
+                self.runtime
+                    .set_private_key_package_hand_offs_queued(&matching_refs, false)?;
+            }
+            storage.delete_private_key_package_hand_off_events_for_event(
+                &group_id_hex,
+                app_event_id,
+            )?;
+        }
+        self.warn_delete_device_group_message_by_event(group_id, app_event_id);
         Ok(())
     }
 }

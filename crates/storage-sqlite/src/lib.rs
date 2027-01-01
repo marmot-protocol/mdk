@@ -146,7 +146,9 @@ pub use app::notification_settings::{
     AccountChatNotificationMode, AccountChatNotificationSettings, AccountNotificationSettings,
 };
 pub use app::pending_welcome_delivery::PendingWelcomeDeliveryRecord;
-pub use app::private_key_packages::{PrivateKeyPackageNeed, ReceivedPrivateKeyPackage};
+pub use app::private_key_packages::{
+    DeferredPrivateKeyPackageRequest, PrivateKeyPackageNeed, ReceivedPrivateKeyPackage,
+};
 pub use app::push::gossip::{
     AccountGroupPushGossipState, PushAnnounceRetryPlan, PushRepairClaimOutcome,
     StoredPushRepairAsk, StoredPushRepairReply,
