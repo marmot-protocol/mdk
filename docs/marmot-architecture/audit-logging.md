@@ -1,7 +1,7 @@
 ---
 title: "Forensic Audit Logging Inventory"
 created: 2026-06-10
-updated: 2026-12-30
+updated: 2027-01-01
 tags: [marmot, architecture, audit, forensics, jsonl, privacy]
 status: current
 ---
@@ -1013,10 +1013,10 @@ Metadata notes:
 
 Emitted when the app runtime's epoch-stall detector reads a group as stuck — traffic it cannot decrypt keeps arriving
 while the device's own epoch does not move — and arms one account-wide full-history transport replay to recover the
-commit it missed. Three triggers reach it: the group accumulated
-`threshold` distinct undecryptable messages while its own epoch did not move, the same threshold was crossed on a group
-whose stored commit graph is contested, or an inbound object was refused outright
-(direct proof that the fetched history was not fully retained).
+commit it missed. Four things reach it: the group accumulated `threshold` distinct undecryptable messages while its own
+epoch did not move; fewer stayed undecryptable for 15 minutes with nothing newer read at that epoch, as in a quiet group
+(recorded as `undecryptable_threshold` too); the same threshold was crossed on a group whose stored commit graph is
+contested; or an inbound object was refused outright (direct proof that the fetched history was not fully retained).
 
 | Field | Meaning |
 | --- | --- |

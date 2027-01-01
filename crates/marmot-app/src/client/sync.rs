@@ -10104,6 +10104,88 @@ mod tests {
         );
     }
 
+    /// A quiet chat that missed a commit holds a message or two it cannot read,
+    /// and never gets the threshold's worth. Once one is old enough it arms the
+    /// recovery, also when a previous process retained it. What came before the
+    /// newest message the chat read at its epoch arms nothing: the chat was not
+    /// behind then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_quiet_chat_recovers_from_one_message_that_stays_unreadable() {
+        use crate::client::history_recovery::epoch_stall::EPOCH_STALL_QUIET_ARM_DELAY_MS;
+        const DELAY: u64 = EPOCH_STALL_QUIET_ARM_DELAY_MS / 1_000;
+        // Seconds ago: each unreadable message, the message read between or
+        // after them, and the unreadable one the next look waits for.
+        for (case, unreadable, read, arms, waits_for) in [
+            ("old", &[DELAY + 60][..], None, 1, None),
+            ("recent", &[60], None, 0, Some(60)),
+            ("up to date", &[DELAY + 60], Some(DELAY + 30), 0, None),
+            (
+                "behind since",
+                &[DELAY + 120, DELAY + 60],
+                Some(DELAY + 90),
+                1,
+                None,
+            ),
+            (
+                "maybe behind since",
+                &[DELAY + 120, 60],
+                Some(DELAY + 90),
+                0,
+                Some(60),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let relay = Arc::new(ScriptedPushRelayClient::default());
+            let (app, mut client, route) = crate::tests::undecryptable_probe_route(
+                &dir,
+                &relay,
+                crate::MarmotAppConfig::white_noise(),
+            )
+            .await;
+            let now = crate::unix_now_seconds();
+            for age in unreadable {
+                client
+                    .ingest_received_delivery(route.probe(now - age, &format!("unreadable {age}")))
+                    .await
+                    .unwrap();
+            }
+            let epoch = client.group_mls_state(&route.group_id).unwrap().epoch;
+            let storage = app.account_storage("alice").unwrap().app_storage();
+            if let Some(age) = read {
+                storage
+                    .record_app_event(&storage_sqlite::StoredAppEvent {
+                        group_id_hex: hex::encode(route.group_id.as_slice()),
+                        message_id_hex: "51".repeat(32),
+                        source_message_id_hex: Some("52".repeat(32)),
+                        source_epoch: Some(epoch),
+                        direction: "received".into(),
+                        sender: "ee".repeat(32),
+                        plaintext: "readable".into(),
+                        kind: 9,
+                        tags: Vec::new(),
+                        // From a sender whose clock is a day fast.
+                        recorded_at: now - age + 86_400,
+                        received_at: now - age,
+                        origin_commit_id: None,
+                        moderation_grant: false,
+                    })
+                    .unwrap();
+            }
+            drop(client);
+
+            let mut client = client_on_app_relay_plane(&app, "alice").await;
+            client.refresh_pending_recovery().await.unwrap();
+            let pending = storage.pending_epoch_backfill_intents().unwrap();
+            assert_eq!(pending.len(), arms, "{case}");
+            assert!(pending.iter().all(|gap| gap.stalled_epoch == epoch));
+            assert_eq!(
+                client.next_quiet_stall_arm_seconds(),
+                waits_for.map(|age: u64| now - age + DELAY),
+                "{case}: when the worker looks again"
+            );
+        }
+    }
+
     /// A terminal transition while the gap is owed retires both demand and
     /// stall evidence, even without EOSE, and keeps what was admitted.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

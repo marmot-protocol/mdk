@@ -1939,6 +1939,33 @@ impl SqliteAppStorage {
             .storage()
     }
 
+    /// When the group last received a message of `source_epoch`, among those
+    /// dated `since_seconds` or later. A date ahead of the message's arrival,
+    /// from a sender whose clock is fast, counts as its arrival.
+    pub fn latest_received_app_event_since(
+        &self,
+        group_id_hex: &str,
+        source_epoch: u64,
+        since_seconds: u64,
+    ) -> StorageResult<Option<u64>> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let at: Option<i64> = self
+            .lock()?
+            .query_row_cached(
+                "SELECT MAX(MIN(recorded_at, received_at)) FROM app_events
+                 WHERE group_id_hex = ?1 AND recorded_at >= ?2
+                   AND source_epoch = ?3 AND direction = 'received'",
+                params![
+                    group_id_hex.as_ref(),
+                    u64_to_i64(since_seconds)?,
+                    u64_to_i64(source_epoch)?
+                ],
+                |row| row.get(0),
+            )
+            .storage()?;
+        at.map(i64_to_u64).transpose()
+    }
+
     pub fn app_message_count(&self) -> StorageResult<usize> {
         let count = self
             .lock()?

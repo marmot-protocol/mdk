@@ -5161,6 +5161,39 @@ mod maintenance_plan_tests {
         );
     }
 
+    /// A few unreadable messages arm the recovery once they are old enough, and
+    /// a quiet chat brings no delivery that would run the recovery seam then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreadable_message_schedules_the_recovery_seam_for_when_it_is_old_enough() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let relay = std::sync::Arc::new(crate::tests::ScriptedPushRelayClient::default());
+        let (_app, mut client, route) = crate::tests::undecryptable_probe_route(
+            &dir,
+            &relay,
+            crate::MarmotAppConfig::white_noise(),
+        )
+        .await;
+        let now = Instant::now();
+        let mut sched = schedule::Schedule::opened();
+        sched.ran(schedule::Job::Recovery, false, now);
+        client.recovery_seam_owed = None;
+        super::adopt_schedule_signals(&mut sched, &mut client, &mut false, now);
+        assert!(!sched.pending(schedule::Job::Recovery));
+
+        let received_at = crate::unix_now_seconds();
+        client
+            .ingest_received_delivery(route.probe(received_at, "unreadable"))
+            .await
+            .expect("the message is retained");
+        client.recovery_seam_owed = None;
+        super::adopt_schedule_signals(&mut sched, &mut client, &mut false, now);
+        let delay = crate::client::history_recovery::epoch_stall::EPOCH_STALL_QUIET_ARM_DELAY_MS;
+        let due_at = received_at + delay / 1_000;
+        assert!(!sched.due(schedule::Job::Recovery, now, due_at - 1));
+        // The message arrived here up to a little after it was sent.
+        assert!(sched.due(schedule::Job::Recovery, now, due_at + 60));
+    }
+
     /// Enabling backups while a failed Blossom history transfer is backing off
     /// on a future wall deadline must wake `Job::HistoryDispatch` immediately
     /// instead of waiting for the backoff deadline, while active 15 s retry
@@ -9323,6 +9356,9 @@ fn adopt_schedule_signals(
     }
     if let Some(owed) = client.recovery_seam_owed.take() {
         schedule.ran(schedule::Job::Recovery, owed, now);
+    }
+    if let Some(at) = client.next_quiet_stall_arm_seconds() {
+        schedule.arm_wall_earlier(schedule::Job::Recovery, at, client.wall_now_seconds(), now);
     }
     if std::mem::take(&mut client.post_join_advanced) {
         schedule.ran(schedule::Job::PostJoin, client.post_join_owed(), now);

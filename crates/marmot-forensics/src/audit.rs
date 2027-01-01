@@ -243,6 +243,8 @@ pub enum ConvergencePhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EpochStallBackfillTrigger {
+    /// Undecryptable messages accumulated at one epoch: the threshold's worth,
+    /// or fewer that stayed undecryptable for a while in a quiet group.
     UndecryptableThreshold,
     /// The undecryptable threshold was crossed on a group whose stored commit
     /// graph is contested, so the traffic driving the arm is sealed under a

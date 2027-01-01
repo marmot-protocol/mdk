@@ -8,7 +8,8 @@
 //! group moved on without me" decision *without ever decrypting the traffic*: it
 //! counts the distinct undecryptable messages a group accumulates while its
 //! epoch does not advance, and signals a backfill once that count crosses a
-//! threshold.
+//! threshold. A quiet group may never send that many, so fewer signal one too
+//! once they stayed unreadable for [`EPOCH_STALL_QUIET_ARM_DELAY_MS`].
 //!
 //! It also decides when that recovery is not working. A device can arm backfill
 //! after backfill and still trail the group — the replay recovers some backlog,
@@ -58,7 +59,9 @@
 //! the recovery action it triggers — an epoch-gap return visit — lives in
 //! the caller, which owns the runtime.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::HashSet;
 
 use cgka_traits::ingest::{DeferralLineage, IngestOutcome};
 use cgka_traits::{EpochId, GroupId};
@@ -80,6 +83,16 @@ use marmot_forensics::EpochStallBackfillTrigger;
 /// single-cohort, it should be firmed up against more cohorts before it is
 /// treated as general.
 pub(crate) const EPOCH_STALL_BACKFILL_THRESHOLD: usize = 8;
+
+/// How long fewer than [`EPOCH_STALL_BACKFILL_THRESHOLD`] messages may stay
+/// unreadable at one epoch before they arm a backfill too: in a quiet group
+/// that missed a commit, no more ever arrive.
+///
+/// Fifteen minutes is where being behind stops being ordinary catch-up: the low
+/// end of the plateau [`EPOCH_STALL_WEDGE_REARM_INTERVAL_MS`] cites. A healthy
+/// device also holds a few messages it can never read, a diverged peer's, so
+/// the caller arms only when it has read nothing newer at this epoch.
+pub(crate) const EPOCH_STALL_QUIET_ARM_DELAY_MS: u64 = 15 * 60 * 1_000;
 
 /// Backfills a group may arm in one unrecovered run before the runtime reports
 /// the full-history replay as insufficient and escalates to the app.
@@ -253,8 +266,9 @@ struct GroupStall {
     epoch: EpochId,
     /// Distinct undecryptable message ids seen at `epoch` (hex), capped at the
     /// threshold — the identity is attacker-mintable, so the set never needs to
-    /// grow past the point where it decides.
-    undecryptable: HashSet<String>,
+    /// grow past the point where it decides. Each with the wall-clock ms it has
+    /// been unreadable since.
+    undecryptable: HashMap<String, u64>,
     /// The epoch a backfill was last signalled for, so the detector signals at
     /// most once per stalled epoch.
     fired_at_epoch: Option<EpochId>,
@@ -282,7 +296,7 @@ impl GroupStall {
     fn new(epoch: EpochId) -> Self {
         Self {
             epoch,
-            undecryptable: HashSet::new(),
+            undecryptable: HashMap::new(),
             fired_at_epoch: None,
             armed_at_epoch: None,
             arms: 0,
@@ -369,6 +383,14 @@ impl GroupStall {
         self.epoch = epoch;
         self.undecryptable.clear();
         self.fired_at_epoch = None;
+    }
+
+    /// When the unreadable messages of a group that has not signalled at this
+    /// epoch arm a backfill by their age alone.
+    fn quiet_arm_at_ms(&self) -> Option<u64> {
+        let since = self.undecryptable.values().min()?;
+        (self.fired_at_epoch != Some(self.epoch))
+            .then(|| since.saturating_add(EPOCH_STALL_QUIET_ARM_DELAY_MS))
     }
 
     /// Start counting a fresh run.
@@ -795,7 +817,70 @@ impl EpochStallDetector {
         epoch: EpochId,
         now_ms: u64,
     ) -> BackfillDecision {
-        self.observe_stall(group, epoch, now_ms, Some(message))
+        self.observe_undecryptable_since(group, message, epoch, now_ms, now_ms)
+    }
+
+    /// [`Self::observe_undecryptable`] for a message that has been unreadable
+    /// since `since_ms`, such as one a previous process retained.
+    pub(crate) fn observe_undecryptable_since(
+        &mut self,
+        group: GroupId,
+        message: String,
+        epoch: EpochId,
+        since_ms: u64,
+        now_ms: u64,
+    ) -> BackfillDecision {
+        self.observe_stall(group, epoch, now_ms, Some((message, since_ms.min(now_ms))))
+    }
+
+    /// The earliest time a group's unreadable messages arm by their age.
+    pub(crate) fn next_quiet_arm_at_ms(&self) -> Option<u64> {
+        self.groups
+            .values()
+            .filter_map(GroupStall::quiet_arm_at_ms)
+            .min()
+    }
+
+    /// Every group whose unreadable messages are old enough to arm now, with
+    /// since when the oldest has been unreadable.
+    pub(crate) fn quiet_arms_due(&self, now_ms: u64) -> Vec<(GroupId, u64)> {
+        self.groups
+            .iter()
+            .filter(|(_, stall)| stall.quiet_arm_at_ms().is_some_and(|at| at <= now_ms))
+            .filter_map(|(group, stall)| {
+                Some((group.clone(), *stall.undecryptable.values().min()?))
+            })
+            .collect()
+    }
+
+    /// Arm `group` at `epoch` by the age of its unreadable messages. Like a
+    /// paced re-arm it does not count toward escalation: so little traffic is
+    /// reason to look for a missed commit, not to report a failed recovery.
+    pub(crate) fn arm_quiet(
+        &mut self,
+        group: &GroupId,
+        epoch: EpochId,
+        now_ms: u64,
+    ) -> BackfillDecision {
+        let Some(stall) = self.groups.get_mut(group) else {
+            return BackfillDecision::Skip;
+        };
+        stall.observe_epoch(epoch);
+        if stall.quiet_arm_at_ms().is_none_or(|at| at > now_ms) {
+            return BackfillDecision::Skip;
+        }
+        stall.expire_run_if_stale(now_ms);
+        stall.armed_at_epoch = Some(epoch);
+        stall.note_arm(now_ms);
+        BackfillDecision::Arm
+    }
+
+    /// Drop `group`'s messages that have been unreadable since `until_ms` or
+    /// longer as evidence: it was not behind then.
+    pub(crate) fn forget_undecryptable_until(&mut self, group: &GroupId, until_ms: u64) {
+        if let Some(stall) = self.groups.get_mut(group) {
+            stall.undecryptable.retain(|_, since| *since > until_ms);
+        }
     }
 
     fn observe_stall(
@@ -803,18 +888,18 @@ impl EpochStallDetector {
         group: GroupId,
         epoch: EpochId,
         now_ms: u64,
-        message: Option<String>,
+        message: Option<(String, u64)>,
     ) -> BackfillDecision {
         let stall = self
             .groups
             .entry(group)
             .or_insert_with(|| GroupStall::new(epoch));
         stall.observe_epoch(epoch);
-        if let Some(message) = message {
+        if let Some((message, since_ms)) = message {
             // The message identity is attacker-mintable (a fresh envelope is a fresh
             // id), so the set never needs to grow past the point where it decides.
             if stall.undecryptable.len() < self.threshold {
-                stall.undecryptable.insert(message);
+                stall.undecryptable.entry(message).or_insert(since_ms);
             }
             if stall.undecryptable.len() < self.threshold {
                 return BackfillDecision::Skip;
@@ -1288,6 +1373,44 @@ mod tests {
             detector.observe_undecryptable(g, "m3".into(), e, T0),
             BackfillDecision::Arm
         );
+    }
+
+    /// A quiet group never sends a threshold's worth of messages, so a few that
+    /// stay unreadable signal by their age: once per epoch, never for one that
+    /// was read since or whose epoch moved, and never toward an escalation.
+    #[test]
+    fn a_few_messages_that_stay_unreadable_signal_once_by_their_age() {
+        const DUE: u64 = T0 + EPOCH_STALL_QUIET_ARM_DELAY_MS;
+        let g = group(0x01);
+        let mut detector = stall_detector(8);
+        assert_eq!(detector.message_at("m1", 10, T0), Skip);
+        assert_eq!(detector.message_at("m2", 10, T0 + HOUR_MS), Skip);
+        assert_eq!(detector.next_quiet_arm_at_ms(), Some(DUE), "the oldest");
+
+        assert!(detector.quiet_arms_due(DUE - 1).is_empty());
+        assert_eq!(detector.arm_quiet(&g, EpochId(10), DUE - 1), Skip);
+        assert_eq!(detector.quiet_arms_due(DUE), [(g.clone(), T0)]);
+        assert_eq!(detector.arm_quiet(&g, EpochId(10), DUE), Arm);
+        assert!(detector.has_signalled_at(&g, EpochId(10)));
+        assert_eq!(detector.next_quiet_arm_at_ms(), None, "once per epoch");
+        assert_eq!(detector.arm_quiet(&g, EpochId(10), DUE), Skip);
+
+        // Every epoch ends in a quiet arm, and none is reported.
+        for epoch in 11..20 {
+            assert_eq!(detector.message_at("m", epoch, T0), Skip);
+            assert_eq!(detector.arm_quiet(&g, EpochId(epoch), DUE), Arm);
+        }
+
+        assert_eq!(detector.message_at("m3", 20, T0), Skip);
+        assert_eq!(detector.message_at("m4", 20, T0 + HOUR_MS), Skip);
+        detector.forget_undecryptable_until(&g, T0);
+        assert_eq!(
+            detector.next_quiet_arm_at_ms(),
+            Some(DUE + HOUR_MS),
+            "what came after the newest message it read still counts"
+        );
+        detector.observe_group_epoch(&g, EpochId(21));
+        assert_eq!(detector.next_quiet_arm_at_ms(), None, "the epoch moved");
     }
 
     #[test]

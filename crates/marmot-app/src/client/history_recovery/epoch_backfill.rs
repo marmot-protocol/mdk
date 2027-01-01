@@ -338,15 +338,79 @@ impl AppClient {
                 .history_recovery
                 .state
                 .epoch_stall
-                .observe_undecryptable(
+                .observe_undecryptable_since(
                     group_id.clone(),
                     hex::encode(row.message_id.as_slice()),
                     evidence.epoch,
+                    row.transport_timestamp.0.saturating_mul(1_000),
                     now,
                 );
             self.apply_backfill_decision(group_id, evidence.epoch.0, decision, trigger);
         }
         Ok(())
+    }
+
+    /// Arm every group that has held a few unreadable messages for
+    /// [`EPOCH_STALL_QUIET_ARM_DELAY_MS`](super::epoch_stall::EPOCH_STALL_QUIET_ARM_DELAY_MS).
+    /// Only what came after the newest message it read at its epoch counts:
+    /// until then the group was not behind, and what it could not read is a
+    /// diverged peer's.
+    fn arm_quiet_stalls(&mut self) -> Result<(), AppError> {
+        if self.app.cursor_persistence() != CursorPersistence::Advance {
+            return Ok(());
+        }
+        let now_ms = epoch_stall_now_ms();
+        for (group_id, since_ms) in self
+            .history_recovery
+            .state
+            .epoch_stall
+            .quiet_arms_due(now_ms)
+        {
+            // A group that cannot be read has its own recovery surface, and a
+            // terminal one has nothing to recover. Keeping their evidence would
+            // wake the seam for it again and again; the next open seeds it from
+            // the retained rows if it still counts then.
+            let record = self.runtime.group_record(&group_id).ok();
+            let Some(record) = record.filter(|record| !record.is_terminal()) else {
+                let stall = &mut self.history_recovery.state.epoch_stall;
+                stall.forget_undecryptable_until(&group_id, u64::MAX);
+                continue;
+            };
+            let read_at = self.app_storage()?.latest_received_app_event_since(
+                &hex::encode(group_id.as_slice()),
+                record.epoch.0,
+                since_ms / 1_000,
+            )?;
+            let stall = &mut self.history_recovery.state.epoch_stall;
+            if let Some(read_at) = read_at {
+                // To the end of that second: event times have no finer part.
+                let until_ms = read_at.saturating_mul(1_000).saturating_add(999);
+                stall.forget_undecryptable_until(&group_id, until_ms);
+            }
+            let decision = stall.arm_quiet(&group_id, record.epoch, now_ms);
+            self.apply_backfill_decision(
+                &group_id,
+                record.epoch.0,
+                decision,
+                EpochStallBackfillTrigger::UndecryptableThreshold,
+            );
+        }
+        Ok(())
+    }
+
+    /// The unix second the recovery seam must run at to arm the next quiet
+    /// group, when there is one. The account worker wakes for it; a client
+    /// without a worker arms at its next recovery seam.
+    pub(crate) fn next_quiet_stall_arm_seconds(&self) -> Option<u64> {
+        if self.app.cursor_persistence() != CursorPersistence::Advance {
+            return None;
+        }
+        let at_ms = self
+            .history_recovery
+            .state
+            .epoch_stall
+            .next_quiet_arm_at_ms()?;
+        Some(at_ms.div_ceil(1_000))
     }
 
     /// Apply an epoch-stall backfill decision: arm the replay, and record an
@@ -984,6 +1048,7 @@ impl AppClient {
     ) -> Result<EpochBackfillRunOutcome, AppError> {
         // Owed until it finishes: a seam that fails retries.
         self.recovery_seam_owed = Some(true);
+        self.arm_quiet_stalls()?;
         self.queue_epoch_gap_handoffs();
         self.refresh_account_recovery().await?;
         let demands = self
