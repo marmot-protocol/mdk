@@ -318,30 +318,40 @@ impl SqliteAppStorage {
 
     /// The delivery `app_event_id` reaches no one, because branch selection
     /// withdrew it or its publish failed for good: owe its history again, as
-    /// it was first owed, and return it as it now stands. A history going
-    /// through Blossom keeps its upload time and failed attempts, for the
-    /// caller to back off. `None` when this device sent no such delivery or
-    /// no longer owes that history.
+    /// it was first owed, return it as it now stands, and remove the consumed
+    /// `history_delivery_sends` row in the same transaction so a replayed
+    /// withdrawal after restart cannot clear `sent_at` on a replacement send.
+    /// A history going through Blossom keeps its upload time and failed
+    /// attempts, for the caller to back off. `None` when this device sent no
+    /// such delivery or no longer owes that history.
     pub fn owe_history_delivery_again(
         &self,
         app_event_id: &str,
     ) -> StorageResult<Option<OwedHistoryDelivery>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(&format!(
-                "UPDATE history_deliveries_owed SET sent_at = NULL, revision = revision + 1
-                 WHERE (group_id_hex, receiver_slot_hex) IN (
-                     SELECT group_id_hex, receiver_slot_hex FROM history_delivery_sends
-                     WHERE app_event_id = ?1
-                 )
-                 RETURNING {OWED_COLUMNS}"
-            ))
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "UPDATE history_deliveries_owed SET sent_at = NULL, revision = revision + 1
+                     WHERE (group_id_hex, receiver_slot_hex) IN (
+                         SELECT group_id_hex, receiver_slot_hex FROM history_delivery_sends
+                         WHERE app_event_id = ?1
+                     )
+                     RETURNING {OWED_COLUMNS}"
+                ))
+                .storage()?;
+            let row = stmt
+                .query_row(params![app_event_id], |row| row.try_into())
+                .optional()
+                .storage()?;
+            drop(stmt);
+            conn.execute_cached(
+                "DELETE FROM history_delivery_sends WHERE app_event_id = ?1",
+                params![app_event_id],
+            )
             .storage()?;
-        let row = stmt
-            .query_row(params![app_event_id], |row| row.try_into())
-            .optional()
-            .storage()?;
-        row.map(owed_delivery).transpose()
+            row.map(owed_delivery).transpose()
+        })
     }
 
     /// Every history still to be sent, oldest first.
@@ -754,9 +764,16 @@ mod tests {
             ("aa", 10),
             "owed again from the add"
         );
+        // Replaying the already-consumed send ID is a no-op and must not clear
+        // a replacement send's `sent_at` (e.g. after a restart).
+        assert!(store.owe_history_delivery_again("e1").unwrap().is_none());
+
         // Owed again while its deliveries went out, as a withdrawal or
         // failure drained mid-send does: the send's mark leaves it owed.
-        assert!(store.owe_history_delivery_again("e1").unwrap().is_some());
+        store
+            .record_history_delivery_send("e2", "aa", "s1", 41)
+            .unwrap();
+        assert!(store.owe_history_delivery_again("e2").unwrap().is_some());
         store.mark_history_delivery_sent(&again[0], 42).unwrap();
         let again = store.unsent_history_deliveries().unwrap();
         assert_eq!(again[0].group_id_hex, "aa");
@@ -766,7 +783,10 @@ mod tests {
 
         store.forget_history_delivery(&again[0]).unwrap();
         assert_eq!(store.unsent_history_deliveries().unwrap().len(), 1);
-        assert!(store.owe_history_delivery_again("e1").unwrap().is_none());
+        store
+            .record_history_delivery_send("e3", "aa", "s1", 43)
+            .unwrap();
+        assert!(store.owe_history_delivery_again("e3").unwrap().is_none());
     }
 
     #[test]

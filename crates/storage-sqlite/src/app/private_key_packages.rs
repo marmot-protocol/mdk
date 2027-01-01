@@ -1,10 +1,14 @@
 //! The private KeyPackages this device's siblings handed it, and what it still
 //! needs from each (mdk#2628 item 3.4b). See migration 0140.
 
-use crate::base::connection::CachedSql;
+use crate::base::connection::{CachedSql, canonical_group_id_hex};
 use crate::{SqliteAppStorage, SqliteResultExt, i64_to_u64, u64_to_i64};
-use cgka_traits::storage::{StorageResult, private_key_package_halfway};
+use cgka_traits::storage::{StorageError, StorageResult, private_key_package_halfway};
 use rusqlite::{OptionalExtension, params};
+use std::collections::HashSet;
+
+const MAX_DEFERRED_PRIVATE_KEY_PACKAGE_REQUESTS: i64 = 128;
+const MAX_DEFERRED_PRIVATE_KEY_PACKAGE_WANT: u32 = 100;
 
 /// A single-use KeyPackage a sibling handed this device, for adding that
 /// sibling to a chat.
@@ -36,6 +40,18 @@ pub struct PrivateKeyPackageNeed {
     pub need: u32,
     /// `None` until a request is sent for this need.
     pub requested_at: Option<u64>,
+}
+
+/// An inbound `kind:459` private KeyPackage request persisted while this
+/// device is untagged or waiting on `account_pq_seed_hold` (mdk#5230).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredPrivateKeyPackageRequest {
+    pub group_id_hex: String,
+    pub from_slot_hex: String,
+    pub ciphersuite: u16,
+    /// 1 to 100.
+    pub want: u32,
+    pub message_id_hex: String,
 }
 
 impl SqliteAppStorage {
@@ -223,6 +239,12 @@ impl SqliteAppStorage {
                 params![issuer_slot_hex],
             )
             .storage()?;
+            tx.execute_cached(
+                "DELETE FROM private_key_package_deferred_requests
+                 WHERE from_slot_hex = ?1",
+                params![issuer_slot_hex],
+            )
+            .storage()?;
             Ok(deleted)
         })
     }
@@ -272,13 +294,39 @@ impl SqliteAppStorage {
         need: u32,
         requested_at: Option<u64>,
     ) -> StorageResult<()> {
+        self.put_private_key_package_need_for_ciphersuite_with_event(
+            issuer_slot_hex,
+            ciphersuite,
+            need,
+            requested_at,
+            None,
+        )
+    }
+
+    /// Store a ciphersuite-scoped private KeyPackage need alongside the exact
+    /// `kind:459` `last_request_event_id` that armed `requested_at`, so
+    /// withdrawal or send failure clears only that exact request across reopen
+    /// instead of correlating by wall-clock timestamp (mdk#5230).
+    pub fn put_private_key_package_need_for_ciphersuite_with_event(
+        &self,
+        issuer_slot_hex: &str,
+        ciphersuite: u16,
+        need: u32,
+        requested_at: Option<u64>,
+        last_request_event_id: Option<&str>,
+    ) -> StorageResult<()> {
         let key = need_storage_key(issuer_slot_hex, ciphersuite);
         self.lock()?
             .execute_cached(
                 "INSERT OR REPLACE INTO private_key_package_requests
-                     (issuer_slot_hex, need, requested_at)
-                 VALUES (?1, ?2, ?3)",
-                params![key, need, requested_at.map(u64_to_i64).transpose()?],
+                     (issuer_slot_hex, need, requested_at, last_request_event_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    key,
+                    need,
+                    requested_at.map(u64_to_i64).transpose()?,
+                    last_request_event_id,
+                ],
             )
             .storage()?;
         Ok(())
@@ -329,6 +377,334 @@ impl SqliteAppStorage {
             })
             .collect()
     }
+
+    /// Clear `requested_at` and `last_request_event_id` on any stored private
+    /// KeyPackage request row whose `last_request_event_id` matches
+    /// `app_event_id`, returning whether at least one row was updated.
+    pub fn clear_private_key_package_request_by_event(
+        &self,
+        app_event_id: &str,
+    ) -> StorageResult<bool> {
+        let updated = self
+            .lock()?
+            .execute_cached(
+                "UPDATE private_key_package_requests
+                 SET requested_at = NULL,
+                     last_request_event_id = NULL
+                 WHERE last_request_event_id = ?1",
+                params![app_event_id],
+            )
+            .storage()?;
+        Ok(updated > 0)
+    }
+
+    /// Persist or merge an inbound deferred `kind:459` request scoped by
+    /// `(group_id_hex, from_slot_hex, ciphersuite)`, keeping the maximum `want`
+    /// (clamped to `1..=100`) and newest `message_id_hex`. Bounded to 128
+    /// distinct keys so untrusted bursts cannot grow storage unboundedly.
+    pub fn upsert_deferred_private_key_package_request(
+        &self,
+        group_id_hex: &str,
+        from_slot_hex: &str,
+        ciphersuite: u16,
+        want: u32,
+        message_id_hex: &str,
+    ) -> StorageResult<()> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let clamped = i64::from(want.clamp(1, MAX_DEFERRED_PRIVATE_KEY_PACKAGE_WANT));
+        let ciphersuite_i64 = i64::from(ciphersuite);
+        self.with_write_tx(|tx| {
+            let updated = tx
+                .execute_cached(
+                    "UPDATE private_key_package_deferred_requests
+                     SET want = MAX(want, ?4),
+                         message_id_hex = ?5
+                     WHERE group_id_hex = ?1
+                       AND from_slot_hex = ?2
+                       AND ciphersuite = ?3",
+                    params![
+                        group_id_hex.as_ref(),
+                        from_slot_hex,
+                        ciphersuite_i64,
+                        clamped,
+                        message_id_hex,
+                    ],
+                )
+                .storage()?;
+            if updated > 0 {
+                return Ok(());
+            }
+            let count: i64 = tx
+                .query_row_cached(
+                    "SELECT COUNT(*) FROM private_key_package_deferred_requests",
+                    [],
+                    |row| row.get(0),
+                )
+                .storage()?;
+            if count >= MAX_DEFERRED_PRIVATE_KEY_PACKAGE_REQUESTS {
+                return Ok(());
+            }
+            tx.execute_cached(
+                "INSERT INTO private_key_package_deferred_requests
+                     (group_id_hex, from_slot_hex, ciphersuite, want, message_id_hex)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    group_id_hex.as_ref(),
+                    from_slot_hex,
+                    ciphersuite_i64,
+                    clamped,
+                    message_id_hex,
+                ],
+            )
+            .storage()?;
+            Ok(())
+        })
+    }
+
+    /// Read one persisted deferred `kind:459` request for `(group_id_hex,
+    /// from_slot_hex, ciphersuite)`.
+    pub fn deferred_private_key_package_request(
+        &self,
+        group_id_hex: &str,
+        from_slot_hex: &str,
+        ciphersuite: u16,
+    ) -> StorageResult<Option<DeferredPrivateKeyPackageRequest>> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        self.lock()?
+            .query_row_cached(
+                "SELECT group_id_hex, from_slot_hex, ciphersuite, want, message_id_hex
+                 FROM private_key_package_deferred_requests
+                 WHERE group_id_hex = ?1 AND from_slot_hex = ?2 AND ciphersuite = ?3",
+                params![group_id_hex.as_ref(), from_slot_hex, i64::from(ciphersuite)],
+                |row| DeferredRequestRow::try_from(row),
+            )
+            .optional()
+            .storage()?
+            .map(deferred_request_record)
+            .transpose()
+    }
+
+    /// List every persisted deferred `kind:459` request for `group_id_hex`,
+    /// ordered deterministically by `(from_slot_hex, ciphersuite)`.
+    pub fn list_deferred_private_key_package_requests(
+        &self,
+        group_id_hex: &str,
+    ) -> StorageResult<Vec<DeferredPrivateKeyPackageRequest>> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let conn = self.lock()?;
+        let rows = crate::app::query_rows(
+            &conn,
+            "SELECT group_id_hex, from_slot_hex, ciphersuite, want, message_id_hex
+             FROM private_key_package_deferred_requests
+             WHERE group_id_hex = ?1
+             ORDER BY from_slot_hex, ciphersuite",
+            params![group_id_hex.as_ref()],
+            |row| DeferredRequestRow::try_from(row),
+        )?;
+        rows.into_iter().map(deferred_request_record).collect()
+    }
+
+    /// Remove one persisted deferred `kind:459` request.
+    pub fn delete_deferred_private_key_package_request(
+        &self,
+        group_id_hex: &str,
+        from_slot_hex: &str,
+        ciphersuite: u16,
+    ) -> StorageResult<bool> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let deleted = self
+            .lock()?
+            .execute_cached(
+                "DELETE FROM private_key_package_deferred_requests
+                 WHERE group_id_hex = ?1 AND from_slot_hex = ?2 AND ciphersuite = ?3",
+                params![group_id_hex.as_ref(), from_slot_hex, i64::from(ciphersuite)],
+            )
+            .storage()?;
+        Ok(deleted > 0)
+    }
+
+    /// Remove any persisted deferred `kind:459` requests belonging to other
+    /// device groups. Read-only when none exist.
+    pub fn delete_deferred_private_key_package_requests_except_group(
+        &self,
+        group_id_hex: &str,
+    ) -> StorageResult<usize> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let conn = self.lock()?;
+        let has_other: bool = conn
+            .query_row_cached(
+                "SELECT EXISTS(
+                     SELECT 1 FROM private_key_package_deferred_requests
+                     WHERE group_id_hex != ?1
+                 )",
+                params![group_id_hex.as_ref()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if !has_other {
+            return Ok(0);
+        }
+        conn.execute_cached(
+            "DELETE FROM private_key_package_deferred_requests WHERE group_id_hex != ?1",
+            params![group_id_hex.as_ref()],
+        )
+        .storage()
+    }
+
+    /// Clear all persisted deferred `kind:459` requests. Read-only when empty.
+    pub fn clear_deferred_private_key_package_requests(&self) -> StorageResult<usize> {
+        let conn = self.lock()?;
+        let has_any: bool = conn
+            .query_row_cached(
+                "SELECT EXISTS(SELECT 1 FROM private_key_package_deferred_requests)",
+                [],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if !has_any {
+            return Ok(0);
+        }
+        conn.execute_cached("DELETE FROM private_key_package_deferred_requests", [])
+            .storage()
+    }
+
+    /// Persist ownership mapping each issued KeyPackage ref in
+    /// `key_package_ref_hexes` to the `kind:460` hand-off `(group_id_hex,
+    /// app_event_id)` that queued it.
+    pub fn record_private_key_package_hand_off_events(
+        &self,
+        group_id_hex: &str,
+        app_event_id: &str,
+        key_package_ref_hexes: &[String],
+    ) -> StorageResult<()> {
+        if key_package_ref_hexes.is_empty() {
+            return Ok(());
+        }
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        self.with_write_tx(|tx| {
+            for ref_hex in key_package_ref_hexes {
+                tx.execute_cached(
+                    "INSERT OR REPLACE INTO private_key_package_hand_off_events
+                         (key_package_ref_hex, group_id_hex, app_event_id)
+                     VALUES (?1, ?2, ?3)",
+                    params![ref_hex, group_id_hex.as_ref(), app_event_id],
+                )
+                .storage()?;
+            }
+            Ok(())
+        })
+    }
+
+    /// List every issued KeyPackage ref hex currently owned by the `kind:460`
+    /// hand-off `(group_id_hex, app_event_id)`.
+    pub fn private_key_package_hand_off_refs_for_event(
+        &self,
+        group_id_hex: &str,
+        app_event_id: &str,
+    ) -> StorageResult<Vec<String>> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let conn = self.lock()?;
+        crate::app::query_rows(
+            &conn,
+            "SELECT key_package_ref_hex
+             FROM private_key_package_hand_off_events
+             WHERE group_id_hex = ?1 AND app_event_id = ?2
+             ORDER BY key_package_ref_hex",
+            params![group_id_hex.as_ref(), app_event_id],
+            |row| row.get::<_, String>(0),
+        )
+    }
+
+    /// Delete every hand-off ownership row belonging to `(group_id_hex,
+    /// app_event_id)`.
+    pub fn delete_private_key_package_hand_off_events_for_event(
+        &self,
+        group_id_hex: &str,
+        app_event_id: &str,
+    ) -> StorageResult<usize> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        self.lock()?
+            .execute_cached(
+                "DELETE FROM private_key_package_hand_off_events
+                 WHERE group_id_hex = ?1 AND app_event_id = ?2",
+                params![group_id_hex.as_ref(), app_event_id],
+            )
+            .storage()
+    }
+
+    /// Prune hand-off ownership rows whose `key_package_ref_hex` is no longer
+    /// in `live_ref_hexes`. Takes no write transaction when already clean.
+    pub fn retain_private_key_package_hand_off_events(
+        &self,
+        live_ref_hexes: &HashSet<String>,
+    ) -> StorageResult<usize> {
+        let stale: Vec<String> = {
+            let conn = self.lock()?;
+            let stored = crate::app::query_rows(
+                &conn,
+                "SELECT key_package_ref_hex FROM private_key_package_hand_off_events",
+                [],
+                |row| row.get::<_, String>(0),
+            )?;
+            stored
+                .into_iter()
+                .filter(|ref_hex| !live_ref_hexes.contains(ref_hex))
+                .collect()
+        };
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        self.with_write_tx(|tx| {
+            let mut deleted = 0usize;
+            for ref_hex in &stale {
+                deleted += tx
+                    .execute_cached(
+                        "DELETE FROM private_key_package_hand_off_events
+                         WHERE key_package_ref_hex = ?1",
+                        params![ref_hex],
+                    )
+                    .storage()?;
+            }
+            Ok(deleted)
+        })
+    }
+
+    /// Clear all persisted `kind:460` hand-off ownership rows. Read-only when
+    /// empty.
+    pub fn clear_private_key_package_hand_off_events(&self) -> StorageResult<usize> {
+        let conn = self.lock()?;
+        let has_any: bool = conn
+            .query_row_cached(
+                "SELECT EXISTS(SELECT 1 FROM private_key_package_hand_off_events)",
+                [],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if !has_any {
+            return Ok(0);
+        }
+        conn.execute_cached("DELETE FROM private_key_package_hand_off_events", [])
+            .storage()
+    }
+}
+
+type DeferredRequestRow = (String, String, i64, i64, String);
+
+fn deferred_request_record(
+    (group_id_hex, from_slot_hex, ciphersuite, want, message_id_hex): DeferredRequestRow,
+) -> StorageResult<DeferredPrivateKeyPackageRequest> {
+    let ciphersuite = u16::try_from(ciphersuite).map_err(|_| {
+        StorageError::Corruption("deferred request ciphersuite out of range".into())
+    })?;
+    let want = u32::try_from(want)
+        .map_err(|_| StorageError::Corruption("deferred request want out of range".into()))?;
+    Ok(DeferredPrivateKeyPackageRequest {
+        group_id_hex,
+        from_slot_hex,
+        ciphersuite,
+        want,
+        message_id_hex,
+    })
 }
 
 fn need_storage_key(issuer_slot_hex: &str, ciphersuite: u16) -> String {
@@ -861,5 +1237,343 @@ mod tests {
             None
         );
         assert!(store.received_private_key_packages().unwrap().is_empty());
+    }
+
+    #[test]
+    fn clear_request_by_event_matches_exact_event_id_even_with_same_timestamp() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        store
+            .put_private_key_package_need_for_ciphersuite_with_event(
+                "aa",
+                0x0001,
+                10,
+                Some(100),
+                Some("ev-aa-0001"),
+            )
+            .unwrap();
+        store
+            .put_private_key_package_need_for_ciphersuite_with_event(
+                "aa",
+                0x0020,
+                25,
+                Some(100),
+                Some("ev-aa-0020"),
+            )
+            .unwrap();
+        store
+            .put_private_key_package_need_for_ciphersuite_with_event(
+                "bb",
+                0x0020,
+                15,
+                Some(100),
+                Some("ev-bb-0020"),
+            )
+            .unwrap();
+        store
+            .put_private_key_package_need_for_ciphersuite("cc", 0x0001, 5, None)
+            .unwrap();
+
+        // Clearing `ev-aa-0020` updates only ("aa", 0x0020) despite matching
+        // `requested_at = 100` on other rows, and preserves its need count.
+        assert!(
+            store
+                .clear_private_key_package_request_by_event("ev-aa-0020")
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .private_key_package_need_for_ciphersuite("aa", 0x0020)
+                .unwrap(),
+            Some(need("aa", 25, None))
+        );
+        assert_eq!(
+            store
+                .private_key_package_need_for_ciphersuite("aa", 0x0001)
+                .unwrap(),
+            Some(need("aa", 10, Some(100)))
+        );
+        assert_eq!(
+            store
+                .private_key_package_need_for_ciphersuite("bb", 0x0020)
+                .unwrap(),
+            Some(need("bb", 15, Some(100)))
+        );
+        assert_eq!(
+            store
+                .private_key_package_need_for_ciphersuite("cc", 0x0001)
+                .unwrap(),
+            Some(need("cc", 5, None))
+        );
+
+        // Superseding `ev-aa-0001` with a newer event means a stale withdrawal
+        // of `ev-aa-0001` leaves the newer request intact.
+        store
+            .put_private_key_package_need_for_ciphersuite_with_event(
+                "aa",
+                0x0001,
+                10,
+                Some(200),
+                Some("ev-aa-0001-new"),
+            )
+            .unwrap();
+        assert!(
+            !store
+                .clear_private_key_package_request_by_event("ev-aa-0001")
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .private_key_package_need_for_ciphersuite("aa", 0x0001)
+                .unwrap(),
+            Some(need("aa", 10, Some(200)))
+        );
+
+        // Idempotent when already cleared or absent.
+        assert!(
+            !store
+                .clear_private_key_package_request_by_event("ev-aa-0020")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .clear_private_key_package_request_by_event("missing")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn deferred_requests_persist_merge_cap_and_prune_by_group_and_sibling() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        assert!(
+            store
+                .list_deferred_private_key_package_requests("aa")
+                .unwrap()
+                .is_empty()
+        );
+
+        store
+            .upsert_deferred_private_key_package_request("AA", "slot1", 0x0020, 10, "msg1")
+            .unwrap();
+        // Merging a larger burst upgrades `want` and records the newest message id.
+        store
+            .upsert_deferred_private_key_package_request("aa", "slot1", 0x0020, 35, "msg2")
+            .unwrap();
+        // Merging a smaller burst preserves the larger `want` while advancing message id.
+        store
+            .upsert_deferred_private_key_package_request("aa", "slot1", 0x0020, 15, "msg3")
+            .unwrap();
+        store
+            .upsert_deferred_private_key_package_request("aa", "slot2", 0x0001, 200, "msg4")
+            .unwrap();
+        store
+            .upsert_deferred_private_key_package_request("bb", "slot1", 0x0001, 5, "msg5")
+            .unwrap();
+
+        assert_eq!(
+            store
+                .deferred_private_key_package_request("aa", "slot1", 0x0020)
+                .unwrap(),
+            Some(DeferredPrivateKeyPackageRequest {
+                group_id_hex: "aa".into(),
+                from_slot_hex: "slot1".into(),
+                ciphersuite: 0x0020,
+                want: 35,
+                message_id_hex: "msg3".into(),
+            })
+        );
+        assert_eq!(
+            store
+                .list_deferred_private_key_package_requests("aa")
+                .unwrap(),
+            vec![
+                DeferredPrivateKeyPackageRequest {
+                    group_id_hex: "aa".into(),
+                    from_slot_hex: "slot1".into(),
+                    ciphersuite: 0x0020,
+                    want: 35,
+                    message_id_hex: "msg3".into(),
+                },
+                DeferredPrivateKeyPackageRequest {
+                    group_id_hex: "aa".into(),
+                    from_slot_hex: "slot2".into(),
+                    ciphersuite: 0x0001,
+                    want: 100,
+                    message_id_hex: "msg4".into(),
+                },
+            ]
+        );
+
+        // Removing sibling `slot2` clears its deferred requests too.
+        store
+            .delete_received_private_key_packages_from("slot2")
+            .unwrap();
+        assert_eq!(
+            store
+                .deferred_private_key_package_request("aa", "slot2", 0x0001)
+                .unwrap(),
+            None
+        );
+
+        // Pruning other device groups removes `bb` while preserving `aa`.
+        assert_eq!(
+            store
+                .delete_deferred_private_key_package_requests_except_group("aa")
+                .unwrap(),
+            1
+        );
+        assert!(
+            store
+                .list_deferred_private_key_package_requests("bb")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .list_deferred_private_key_package_requests("aa")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        assert!(
+            store
+                .delete_deferred_private_key_package_request("aa", "slot1", 0x0020)
+                .unwrap()
+        );
+        assert!(
+            store
+                .list_deferred_private_key_package_requests("aa")
+                .unwrap()
+                .is_empty()
+        );
+
+        // Cap enforcement: 128 distinct keys stored; 129th ignored, existing still merges.
+        for idx in 0..130u16 {
+            store
+                .upsert_deferred_private_key_package_request(
+                    "aa",
+                    "slot-cap",
+                    idx,
+                    5,
+                    &format!("m{idx}"),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .list_deferred_private_key_package_requests("aa")
+                .unwrap()
+                .len(),
+            128
+        );
+        store
+            .upsert_deferred_private_key_package_request("aa", "slot-cap", 0, 42, "m-merged")
+            .unwrap();
+        assert_eq!(
+            store
+                .deferred_private_key_package_request("aa", "slot-cap", 0)
+                .unwrap()
+                .unwrap()
+                .want,
+            42
+        );
+        assert_eq!(
+            store.clear_deferred_private_key_package_requests().unwrap(),
+            128
+        );
+        assert_eq!(
+            store.clear_deferred_private_key_package_requests().unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn hand_off_event_ownership_tracks_exact_batch_reassigns_and_prunes() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        store
+            .record_private_key_package_hand_off_events("AA", "ev1", &["r1".into(), "r2".into()])
+            .unwrap();
+        store
+            .record_private_key_package_hand_off_events("aa", "ev2", &["r3".into()])
+            .unwrap();
+
+        assert_eq!(
+            store
+                .private_key_package_hand_off_refs_for_event("aa", "ev1")
+                .unwrap(),
+            vec!["r1".to_owned(), "r2".to_owned()]
+        );
+        assert_eq!(
+            store
+                .private_key_package_hand_off_refs_for_event("aa", "ev2")
+                .unwrap(),
+            vec!["r3".to_owned()]
+        );
+
+        // Re-queueing `r2` under a newer `ev3` transfers ownership away from `ev1`.
+        store
+            .record_private_key_package_hand_off_events("aa", "ev3", &["r2".into()])
+            .unwrap();
+        assert_eq!(
+            store
+                .private_key_package_hand_off_refs_for_event("aa", "ev1")
+                .unwrap(),
+            vec!["r1".to_owned()]
+        );
+        assert_eq!(
+            store
+                .private_key_package_hand_off_refs_for_event("aa", "ev3")
+                .unwrap(),
+            vec!["r2".to_owned()]
+        );
+
+        // Deleting `ev1` removes only `r1`, preserving `ev2` and `ev3`.
+        assert_eq!(
+            store
+                .delete_private_key_package_hand_off_events_for_event("aa", "ev1")
+                .unwrap(),
+            1
+        );
+        assert!(
+            store
+                .private_key_package_hand_off_refs_for_event("aa", "ev1")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .private_key_package_hand_off_refs_for_event("aa", "ev2")
+                .unwrap(),
+            vec!["r3".to_owned()]
+        );
+
+        // Retaining against live issued refs drops only stale refs.
+        let live: HashSet<String> = ["r2".to_owned()].into_iter().collect();
+        assert_eq!(
+            store
+                .retain_private_key_package_hand_off_events(&live)
+                .unwrap(),
+            1
+        );
+        assert!(
+            store
+                .private_key_package_hand_off_refs_for_event("aa", "ev2")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .private_key_package_hand_off_refs_for_event("aa", "ev3")
+                .unwrap(),
+            vec!["r2".to_owned()]
+        );
+        assert_eq!(
+            store.clear_private_key_package_hand_off_events().unwrap(),
+            1
+        );
+        assert_eq!(
+            store.clear_private_key_package_hand_off_events().unwrap(),
+            0
+        );
     }
 }

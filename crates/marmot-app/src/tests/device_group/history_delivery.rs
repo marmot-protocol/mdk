@@ -1122,6 +1122,86 @@ async fn a_history_stays_owed_until_it_reaches_a_relay_and_again_once_withdrawn_
     );
 }
 
+/// Regression (mdk#5230): once a parked device-group history delivery has been
+/// re-owed and its replacement sent, restarting (which clears the in-memory
+/// handled-parked set) and receiving another branch switch while the original
+/// delivery is still parked must NOT clear `sent_at` or resend the history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_history_delivery_does_not_resend_replacement_after_restart_and_branch_switch() {
+    use cgka_traits::engine::GroupStateInvalidationReason;
+    use cgka_traits::storage::MessageStorage as _;
+    use cgka_traits::{EpochId, MessageState};
+
+    let (mut devices, group, chat, _first) = history_devices().await;
+    add_laptop(&mut devices, &chat).await;
+    let phone_storage = alice_storage(&devices.phone_app);
+
+    // 1. Send the original history delivery (`sent_at` set, `unsent` empty).
+    devices.phone.drive_history_deliveries().await;
+    assert!(unsent(&phone_storage).is_empty());
+
+    let (_, _, message_id_hex, _) = phone_storage
+        .device_group_messages()
+        .unwrap()
+        .into_iter()
+        .rfind(|(.., kind)| *kind == KIND_HISTORY_DELIVERY)
+        .expect("original history delivery recorded");
+    let first_msg_id = MessageId::new(hex::decode(message_id_hex.unwrap()).unwrap());
+
+    // 2. Park the original delivery on a losing fork and fire branch selection:
+    //    the delivery is owed again and its `history_delivery_sends` row is
+    //    consumed in the same transaction.
+    devices
+        .phone
+        .engine_storage
+        .update_message_state(&first_msg_id, MessageState::ConvergenceDeferred)
+        .unwrap();
+    let branch_switch = GroupEvent::GroupStateInvalidated {
+        group_id: group.clone(),
+        epoch: EpochId(0),
+        invalidated_commit_id: MessageId::new(vec![0xAB; 32]),
+        reason: GroupStateInvalidationReason::SupersededByBranchSelection,
+    };
+    devices
+        .phone
+        .observe_device_group_event(&branch_switch)
+        .unwrap();
+    assert_eq!(unsent(&phone_storage).len(), 1);
+
+    // 3. Send the replacement delivery (`sent_at` set again).
+    let before_reopen = published_count(&devices.relay);
+    devices.phone.drive_history_deliveries().await;
+    assert!(published_count(&devices.relay) > before_reopen);
+    assert!(unsent(&phone_storage).is_empty());
+
+    // 4. Reopen `phone` (clearing in-memory `handled_parked_device_group_withdrawals`)
+    //    while the original delivery is still `ConvergenceDeferred`, and fire
+    //    another branch switch: `sent_at` must stay set and nothing may resend.
+    let Devices {
+        _dirs,
+        relay,
+        phone_app,
+        phone,
+        ..
+    } = devices;
+    drop(phone);
+    let mut reopened_phone = phone_app.client("alice").await.unwrap();
+    let after_reopen_published = published_count(&relay);
+    reopened_phone
+        .observe_device_group_event(&branch_switch)
+        .unwrap();
+    assert!(
+        unsent(&phone_storage).is_empty(),
+        "replaying branch switch after restart must not clear sent_at on replacement history delivery"
+    );
+    reopened_phone.drive_history_deliveries().await;
+    assert_eq!(
+        published_count(&relay),
+        after_reopen_published,
+        "replacement history delivery must not be resent after restart"
+    );
+}
+
 /// A history that fills the inline bundles a link may send goes out, one
 /// delivery per bundle. One that needs more goes through the chat's Blossom
 /// server: the phone uploads its one bundle, then sends one delivery naming

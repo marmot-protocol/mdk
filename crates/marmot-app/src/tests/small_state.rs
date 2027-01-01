@@ -473,7 +473,13 @@ fn recorded(client: &AppClient, group: &GroupId) -> BTreeMap<String, (MessageId,
         .device_group_messages()
         .unwrap()
         .into_iter()
-        .filter(|(group_hex, ..)| *group_hex == hex::encode(group.as_slice()))
+        .filter(|(group_hex, _, _, kind)| {
+            *group_hex == hex::encode(group.as_slice())
+                && matches!(
+                    *kind,
+                    KIND_SMALL_STATE_UPDATE | KIND_SMALL_STATE_BROADCAST_REQUEST
+                )
+        })
         .map(|(_, event, message, kind)| {
             let message = MessageId::new(hex::decode(message.expect("message id known")).unwrap());
             (event, (message, kind))

@@ -3103,6 +3103,7 @@ impl MarmotApp {
             link_chat_add_due_at: None,
             sibling_add_retries: Default::default(),
             account_pq_seed: Box::default(),
+            handled_parked_device_group_withdrawals: Box::default(),
             chat_history_imports_changed: true,
             history_imports_inputs: None,
             listed_history_imports: Vec::new(),

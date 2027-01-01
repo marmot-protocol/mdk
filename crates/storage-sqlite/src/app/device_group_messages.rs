@@ -115,6 +115,119 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Whether `app_event_id` is already recorded for `group_id_hex`.
+    pub fn has_device_group_message_event(
+        &self,
+        group_id_hex: &str,
+        app_event_id: &str,
+    ) -> StorageResult<bool> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        self.lock()?
+            .query_row_cached(
+                "SELECT EXISTS(
+                     SELECT 1 FROM device_group_messages
+                     WHERE group_id_hex = ?1 AND app_event_id = ?2
+                 )",
+                params![group_id_hex.as_ref(), app_event_id],
+                |row| row.get(0),
+            )
+            .storage()
+    }
+
+    /// Remove a pending (unidentified, `message_id_hex IS NULL`) device-group
+    /// message row for `(group_id_hex, app_event_id)`, leaving any already
+    /// published row (`message_id_hex IS NOT NULL`) intact.
+    pub fn delete_unidentified_device_group_message_by_event(
+        &self,
+        group_id_hex: &str,
+        app_event_id: &str,
+    ) -> StorageResult<()> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        self.lock()?
+            .execute_cached(
+                "DELETE FROM device_group_messages
+                 WHERE group_id_hex = ?1 AND app_event_id = ?2
+                   AND message_id_hex IS NULL",
+                params![group_id_hex.as_ref(), app_event_id],
+            )
+            .storage()?;
+        Ok(())
+    }
+
+    /// Remove the device-group message row for `(group_id_hex, app_event_id)`
+    /// once the send is confirmed to have reached no relay, so repeated relay
+    /// refusals do not accumulate rows and evict live records.
+    pub fn delete_device_group_message_by_event(
+        &self,
+        group_id_hex: &str,
+        app_event_id: &str,
+    ) -> StorageResult<()> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        self.lock()?
+            .execute_cached(
+                "DELETE FROM device_group_messages
+                 WHERE group_id_hex = ?1 AND app_event_id = ?2",
+                params![group_id_hex.as_ref(), app_event_id],
+            )
+            .storage()?;
+        Ok(())
+    }
+
+    /// The `kind` of the device-group message `(group_id_hex, app_event_id)`,
+    /// when this device recorded it.
+    pub fn device_group_message_kind_by_event(
+        &self,
+        group_id_hex: &str,
+        app_event_id: &str,
+    ) -> StorageResult<Option<u64>> {
+        Ok(self
+            .device_group_message_info_by_event(group_id_hex, app_event_id)?
+            .map(|(_, kind)| kind))
+    }
+
+    /// The recorded `(message_id_hex, kind)` of `(group_id_hex, app_event_id)`,
+    /// when this device recorded it.
+    pub fn device_group_message_info_by_event(
+        &self,
+        group_id_hex: &str,
+        app_event_id: &str,
+    ) -> StorageResult<Option<(Option<String>, u64)>> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let row: Option<(Option<String>, i64)> = self
+            .lock()?
+            .query_row_cached(
+                "SELECT message_id_hex, kind FROM device_group_messages
+                 WHERE group_id_hex = ?1 AND app_event_id = ?2",
+                params![group_id_hex.as_ref(), app_event_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .storage()?;
+        row.map(|(mid, kind)| Ok((mid, i64_to_u64(kind)?)))
+            .transpose()
+    }
+
+    /// The `(app_event_id, kind)` of the device-group message `message_id_hex`
+    /// in `group_id_hex`, when this device recorded it.
+    pub fn device_group_message_info(
+        &self,
+        group_id_hex: &str,
+        message_id_hex: &str,
+    ) -> StorageResult<Option<(String, u64)>> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        self.lock()?
+            .query_row_cached(
+                "SELECT app_event_id, kind FROM device_group_messages
+                 WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+                params![group_id_hex.as_ref(), message_id_hex],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .storage()?
+            .map(|(app_event_id, kind)| Ok((app_event_id, i64_to_u64(kind)?)))
+            .transpose()
+    }
+
     /// The kind of the device-group message `message_id_hex` in
     /// `group_id_hex`, when this device recorded it.
     pub fn device_group_message_kind(
@@ -206,6 +319,24 @@ mod tests {
             store.device_group_message_event_id("aa", "m1").unwrap(),
             Some("e1".into())
         );
+        assert_eq!(
+            store.device_group_message_info("aa", "m1").unwrap(),
+            Some(("e1".into(), 475))
+        );
+        assert_eq!(
+            store
+                .device_group_message_kind_by_event("aa", "e1")
+                .unwrap(),
+            Some(475)
+        );
+        assert_eq!(
+            store
+                .device_group_message_kind_by_event("bb", "e1")
+                .unwrap(),
+            None
+        );
+        assert!(store.has_device_group_message_event("aa", "e1").unwrap());
+        assert!(!store.has_device_group_message_event("bb", "e1").unwrap());
         assert_eq!(store.device_group_message_kind("bb", "m9").unwrap(), None);
         assert_eq!(
             store.device_group_message_event_id("bb", "m9").unwrap(),
@@ -232,6 +363,43 @@ mod tests {
             Some(476)
         );
         assert_eq!(store.device_group_message_kind("bb", "m3").unwrap(), None);
+
+        // `delete_unidentified_device_group_message_by_event` removes only
+        // pending `message_id_hex IS NULL` rows, preserving already-published
+        // rows that share `(group_id_hex, app_event_id)`.
+        store
+            .record_device_group_message("aa", "pending-only", None, 478, 300)
+            .unwrap();
+        assert!(
+            store
+                .device_group_messages()
+                .unwrap()
+                .iter()
+                .any(|(group, _, message_id, _)| group == "aa" && message_id.is_none())
+        );
+        store
+            .delete_unidentified_device_group_message_by_event("aa", "e2")
+            .unwrap();
+        assert_eq!(
+            store.device_group_message_kind("aa", "m3").unwrap(),
+            Some(476),
+            "identified row must not be deleted by unidentified pre-publish cleanup"
+        );
+        store
+            .delete_unidentified_device_group_message_by_event("aa", "pending-only")
+            .unwrap();
+        assert!(
+            !store
+                .device_group_messages()
+                .unwrap()
+                .iter()
+                .any(|(group, _, message_id, _)| group == "aa" && message_id.is_none())
+        );
+        assert!(
+            !store
+                .has_device_group_message_event("aa", "pending-only")
+                .unwrap()
+        );
     }
 
     #[test]
@@ -276,5 +444,46 @@ mod tests {
                 Some(476)
             );
         }
+    }
+
+    #[test]
+    fn delete_and_lookup_device_group_message_by_event_are_scoped_to_group_and_event() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        store
+            .record_device_group_message("aa", "ev-1", Some("m1"), 459, 100)
+            .unwrap();
+        store
+            .record_device_group_message("aa", "ev-2", Some("m2"), 460, 101)
+            .unwrap();
+        store
+            .record_device_group_message("bb", "ev-1", Some("m3"), 459, 102)
+            .unwrap();
+        assert_eq!(
+            store
+                .device_group_message_info_by_event("aa", "ev-1")
+                .unwrap(),
+            Some((Some("m1".to_owned()), 459))
+        );
+        store
+            .delete_device_group_message_by_event("aa", "ev-1")
+            .unwrap();
+        assert_eq!(
+            store
+                .device_group_message_info_by_event("aa", "ev-1")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .device_group_message_info_by_event("aa", "ev-2")
+                .unwrap(),
+            Some((Some("m2".to_owned()), 460))
+        );
+        assert_eq!(
+            store
+                .device_group_message_info_by_event("bb", "ev-1")
+                .unwrap(),
+            Some((Some("m3".to_owned()), 459))
+        );
     }
 }

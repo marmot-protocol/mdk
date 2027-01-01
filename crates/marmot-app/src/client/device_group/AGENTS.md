@@ -232,24 +232,55 @@ gates, and verification see [`../../../AGENTS.md`](../../../AGENTS.md) and [`../
   461, 473, 475, 476, 477, 478, 479), the one list: `observe_event` drops one received in any other group before the host summary and the
   stored projection, the notification preview refuses it, and the custom path rejects it as reserved. The engine
   withdraws a message by message id alone (an own send's transport id, a received message's content id), so a kind
-  whose withdrawal a feature acts on is listed in `withdrawal_handled`. Kind 477 additionally records an incoming
-  carrier atomically with its page. Invalidate a matching page before acknowledging withdrawal, including when the
-  bounded kind index has expired. Other withdrawals, including outgoing kind 477, are dispatched in
-  `device_group_message_withdrawn`. Each such message is recorded with its kind in `device_group_messages` when sent
-  (before the send; its message id is filled in from whichever drain's effects publish it, in
-  `retain_effect_projection`) and when read. Records go after a week or past 4,096, so a feature also acts on a
-  withdrawn message with no record, which may be of any kind.
+  whose withdrawal a feature acts on is listed in `send_withdrawal_handled` (and `receive_withdrawal_handled` when
+  inbound withdrawals matter; 478, 459, and 460 are recorded on send only so inbound or unrecorded withdrawals never
+  clear local outbound lockouts, and their withdrawal dispatch also verifies the stored `cgka_messages` own-send stamp).
+  Kind 477 additionally records an incoming carrier atomically with its page. Invalidate a matching page before
+  acknowledging withdrawal, including when the bounded kind index has expired. Other withdrawals, including outgoing
+  kind 477, are dispatched in `device_group_message_withdrawn`; `GroupStateInvalidated` (`SupersededByBranchSelection`)
+  also inspects `ConvergenceDeferred` own sends in `cgka_messages` and dispatches each recorded send of a
+  consumed-ownership kind (`473`/`478`/`459`/`460`) once (inserting into the bounded in-memory
+  `handled_parked_device_group_withdrawals` dedup only on `Ok(true)`; `475`/`476`/`477` return `Ok(false)` while parked
+  so their `AppMessageInvalidated` withdrawal path stays intact). Storage errors reading
+  `device_group_messages` / `cgka_messages` or settling `478`/`459`/`460`, history-delivery, or small-state withdrawals
+  propagate out of `observe_device_group_event` so projection retries instead of advancing with a stale lockout or
+  recording an unhandled parked withdrawal. Confirmed send failures (`NotSent` / `failed_app_messages` in `sync.rs`)
+  settle recorded `478`/`459`/`460` rows through `device_group_message_send_failed` (verifying `message_id` when
+  recorded) and delete the refused row from `device_group_messages` so repeated refusals do not accumulate toward the
+  4,096-row cap: `478` keeps its exponential `Repeat` backoff (60 s -> 4× -> 24 h), `459` restores its pre-send need
+  row on immediate `NotSent` (deleting a newly created ordinary stock row so `device_group_work_owed` stays false) and
+  keeps base `requested_at` pacing on delayed failure, and `460` unqueues every still-owned reference (including
+  uncounted burst references) without arming a 15 s retry loop. Withdrawn rows stay until normal retention. Each
+  lockout names the send that owns it, so handling a withdrawal or failure twice changes nothing. A `459` is owned
+  across restart via `private_key_package_requests.last_request_event_id` (migration 0281), matching exact
+  `app_event_id` instead of correlating by wall-clock timestamp. A `460` is owned across restart via
+  `private_key_package_hand_off_events` (migration 0281), so withdrawing one after reopen clears only its exact
+  still-counted references, while failing one unqueues every still-owned reference in that batch.
+  `prepare_device_group_event_at` records the event before the durable lockout is written, so a failure there leaves
+  none. `send_prepared_device_group_event_at` distinguishes `NotSent` and `RefusedBeforePublish`
+  (`AppMessageEpochMismatch`, `AppMessageEpochUnsettled`, `QueuedOutboundAtCapacity` — safe to roll back and remove any
+  unidentified `device_group_messages` row) from `AmbiguousOrPostPublishError` (publication succeeded or remains
+  unresolved, e.g. post-publish projection error: keep the lockout/repeat state armed and return the error). Each such message is recorded with its
+  kind in `device_group_messages` when sent (before the send; its message id is filled in from whichever drain's effects
+  publish it, in `retain_effect_projection`) and, for `receive_withdrawal_handled`, when read. Records go after a week
+  or past 4,096, so small state also acts on a withdrawn message with no record.
 - Share the account's `ML-DSA-44` seed with linked devices as kind 478 only through `src/client/account_pq_seed.rs`
   (mdk#4174, marmot#556), only in a post-quantum device group (`marmot_session::is_post_quantum_ciphersuite_id`); a classical one never carries it.
   A device sends it, pinned to the epoch whose tags it read, only to the active devices it linked whose leaf carries
   another `0x8011` key, only while its own leaf carries the key the seed derives and it holds the account's key itself,
-  and repeats it after an hour, backing off to a day. Accept one only from the slot the own entry names in `linked_by`,
+  and repeats it starting after 60 seconds, backing off 4× to a day (mdk#5230); withdrawing an own 478 clears
+  that recipient's repeat backoff immediately, while relay refusals (`NotSent` / `failed_app_messages`) and
+  post-publish projection errors keep the exponential repeat deadline armed (deleting confirmed refused rows from
+  `device_group_messages`).
+  Accept one only from the slot the own entry names in `linked_by`,
   only when the seed derives that sender's current leaf key; the founder accepts none, and a refused or failed one is
   dropped, since the sender repeats it. Adopting writes the seed through `AccountHome::replace_pq_identity_seed` before
   the engine re-signs its `0x8011` proofs, which stales the old key's KeyPackages and leaves for the existing
   replacement and leaf-refresh upkeep. While the linker's leaf carries another key, for up to an hour after
-  `linked_at`, issue and hand over no private KeyPackages. The seed never reaches a log, error, audit record or
-  backup.
+  `linked_at`, issue and hand over no private KeyPackages; inbound kind 459 requests received while untagged or held
+  are persisted in `private_key_package_deferred_requests` (migration 0281, scoped by device group, sender, and
+  ciphersuite) and fulfilled once tagged and past the hold, including across reopen. The seed never reaches a log,
+  error, audit record or backup.
 - Hand private KeyPackages only inside the trusted device group (mdk#2628 item 3.4b, `src/client/private_key_packages.rs`).
   Read a request (459) or hand-off (460) only from that group, addressed to this device's slot, from another slot its
   roster lists, sent by a leaf whose device tag reads as that slot's, and keep a hand-off only if every KeyPackage is

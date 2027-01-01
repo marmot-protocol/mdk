@@ -87,6 +87,8 @@ impl SqliteAccountStorage {
                 conn.execute_batch("DELETE FROM device_renames;
                     DELETE FROM private_key_packages_received WHERE taken_at IS NULL;
                     DELETE FROM private_key_package_requests;
+                    DELETE FROM private_key_package_deferred_requests;
+                    DELETE FROM private_key_package_hand_off_events;
                     DELETE FROM sibling_welcomes_received;
                     DELETE FROM held_ratchet_tree_welcomes WHERE kind = 'sibling';
                     DELETE FROM expired_ratchet_tree_invites WHERE kind = 'sibling';
@@ -233,6 +235,20 @@ mod tests {
             requested_at: Some(4),
         };
         app.put_private_key_package_need(&need).unwrap();
+        app.upsert_deferred_private_key_package_request(
+            &original_hex,
+            &need.issuer_slot_hex,
+            1,
+            12,
+            "msg-deferred",
+        )
+        .unwrap();
+        app.record_private_key_package_hand_off_events(
+            &original_hex,
+            "ev-handoff",
+            &["ref-move".to_string()],
+        )
+        .unwrap();
         app.owe_history_delivery("ab", &need.issuer_slot_hex, 4)
             .unwrap();
         let owed = app.unsent_history_deliveries().unwrap();
@@ -251,6 +267,17 @@ mod tests {
                 .as_ref(),
             Some(&need)
         );
+        assert_eq!(
+            app.list_deferred_private_key_package_requests(&original_hex)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            app.private_key_package_hand_off_refs_for_event(&original_hex, "ev-handoff")
+                .unwrap(),
+            vec!["ref-move".to_string()]
+        );
         assert_eq!(app.unsent_history_deliveries().unwrap(), owed);
         assert_eq!(
             app.device_group_move(&expected.group_id).unwrap().as_ref(),
@@ -268,6 +295,16 @@ mod tests {
             app.private_key_package_need(&need.issuer_slot_hex)
                 .unwrap()
                 .is_none()
+        );
+        assert!(
+            app.list_deferred_private_key_package_requests(&original_hex)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            app.private_key_package_hand_off_refs_for_event(&original_hex, "ev-handoff")
+                .unwrap()
+                .is_empty()
         );
         assert!(app.unsent_history_deliveries().unwrap().is_empty());
         assert!(app.small_state_schedule().unwrap().unwrap().request_owed);

@@ -5310,7 +5310,9 @@ fn forget_group_local_is_atomic_and_prevents_protocol_resurrection() {
         "INSERT INTO private_key_packages_received VALUES ('unused','old-slot',1,999,x'01',1,NULL);
          INSERT INTO private_key_packages_received VALUES ('taken','old-slot',1,999,x'',1,2);
          INSERT INTO cgka_private_key_packages VALUES (x'ff',1,x'01');
-         INSERT INTO private_key_package_requests VALUES ('old-slot',1,1);
+         INSERT INTO private_key_package_requests (issuer_slot_hex, need, requested_at, last_request_event_id) VALUES ('old-slot',1,1,'ev-old');
+         INSERT INTO private_key_package_deferred_requests (group_id_hex, from_slot_hex, ciphersuite, want, message_id_hex) VALUES ('dd','old-slot',1,10,'msg-deferred');
+         INSERT INTO private_key_package_hand_off_events (group_id_hex, app_event_id, key_package_ref_hex) VALUES ('dd','ev-handoff','ref-1');
          INSERT INTO device_heartbeat_sent VALUES (1,'cc',1);
          INSERT INTO sibling_welcomes_received VALUES ('welcome',x'01',1,1,'bb');
          INSERT INTO held_ratchet_tree_welcomes VALUES
@@ -5348,6 +5350,14 @@ fn forget_group_local_is_atomic_and_prevents_protocol_resurrection() {
     assert!(store.get_group(&repair).is_ok());
     assert_eq!(app.device_renames().unwrap().len(), 1);
     assert_eq!(all_row_count(&store, "private_key_packages_received"), 2);
+    assert_eq!(
+        all_row_count(&store, "private_key_package_deferred_requests"),
+        1
+    );
+    assert_eq!(
+        all_row_count(&store, "private_key_package_hand_off_events"),
+        1
+    );
     assert_eq!(app.small_state_items().unwrap(), kept_items);
     assert_eq!(app.small_state_schedule().unwrap(), kept_schedule);
     assert!(app.unsent_small_state_items().unwrap().is_empty());
@@ -5370,6 +5380,8 @@ fn forget_group_local_is_atomic_and_prevents_protocol_resurrection() {
     for (table, expected) in [
         ("private_key_packages_received", 1),
         ("private_key_package_requests", 0),
+        ("private_key_package_deferred_requests", 0),
+        ("private_key_package_hand_off_events", 0),
         ("cgka_private_key_packages", 1),
         ("device_heartbeat_sent", 0),
         ("sibling_welcomes_received", 0),

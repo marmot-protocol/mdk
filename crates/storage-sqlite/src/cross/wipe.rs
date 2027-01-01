@@ -503,6 +503,8 @@ fn retire_device_sync_preparations(
         "DELETE FROM device_renames;
         DELETE FROM private_key_packages_received WHERE taken_at IS NULL;
         DELETE FROM private_key_package_requests;
+        DELETE FROM private_key_package_deferred_requests;
+        DELETE FROM private_key_package_hand_off_events;
         DELETE FROM sibling_welcomes_received;
         DELETE FROM sibling_recovery_auto_state;
         DELETE FROM sibling_recovery_episodes;
@@ -732,6 +734,8 @@ fn forget_single_hop_tx(
         "device_removals",
         "device_group_joins",
         "device_group_messages",
+        "private_key_package_deferred_requests",
+        "private_key_package_hand_off_events",
         "history_deliveries_owed",
         "history_deliveries_parked",
         "history_delivery_sends",
