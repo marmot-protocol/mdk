@@ -56,7 +56,7 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
   - **Owns:** Public app interaction journeys that the serialized generated families do not reach: two groups on
     one device with a removal and reopen, two admins editing different profile fields at the same instant, a
     concurrent invite plus rename, a member removed while its device is closed, a voluntary leave with three
-    remaining auto-committers, and the explicit slow manual self-update. Same harness and evidence layout as `app_runtime_journeys.rs`; see `../APP_PATH_COVERAGE.md`.
+    remaining auto-committers, and the explicit slow manual self-update. Same harness and evidence layout as `app_runtime_journeys/main.rs`; see `../APP_PATH_COVERAGE.md`.
 
 - **File:** `app_runtime_journeys/app_reinit_auto_upgrade.rs`
   - **Owns:** The public automatic `ReInit` upgrade journey (mdk#3976): a direct message with only the direct-message
