@@ -946,8 +946,12 @@ impl InboxSealer for RejoinRecordingSealer {
     }
 }
 
+/// Bob removes and re-adds Alice's phone twice while it is offline, so both
+/// Welcomes arrive before either removal. Each removal installs one offer and
+/// unseals no other: the first join keeps the newer offer, which the second
+/// removal then needs.
 #[tokio::test]
-async fn automatic_rejoin_unseals_only_the_first_successful_offer_for_a_group() {
+async fn each_removal_rejoins_through_one_offer_and_keeps_the_newer_one() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("automatic rejoin offers");
     let clock = Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
@@ -979,7 +983,7 @@ async fn automatic_rejoin_unseals_only_the_first_successful_offer_for_a_group() 
         cgka_traits::IngestOutcome::Processed
     );
 
-    let mut first_removal = None;
+    let mut removals = Vec::new();
     let mut offers = Vec::new();
     for _ in 0..2 {
         let removal = bob
@@ -992,7 +996,7 @@ async fn automatic_rejoin_unseals_only_the_first_successful_offer_for_a_group() 
         let [PublishWork::GroupEvolution { msg, pending, .. }] = removal.publish.as_slice() else {
             panic!("expected removal commit");
         };
-        first_removal.get_or_insert_with(|| msg.clone());
+        removals.push(msg.clone());
         bob.confirm_published(*pending).await.unwrap();
 
         phone.publish().await;
@@ -1031,20 +1035,26 @@ async fn automatic_rejoin_unseals_only_the_first_successful_offer_for_a_group() 
     ));
     assert!(sealer.unseals.lock().unwrap().is_empty());
 
-    let session = phone.runtime.session_mut();
-    session.ingest(first_removal.unwrap()).await.unwrap();
-    if let Some(delay) = session
-        .prepare_convergence_cutoff_delay_ms(&group_id)
-        .unwrap()
-    {
-        clock.advance_ms(delay.saturating_add(1));
-        session.advance_convergence(&group_id).await.unwrap();
+    for (round, removal) in removals.into_iter().enumerate() {
+        let session = phone.runtime.session_mut();
+        session.ingest(removal).await.unwrap();
+        if let Some(delay) = session
+            .prepare_convergence_cutoff_delay_ms(&group_id)
+            .unwrap()
+        {
+            clock.advance_ms(delay.saturating_add(1));
+            session.advance_convergence(&group_id).await.unwrap();
+        }
+        assert!(session.group_record(&group_id).unwrap().removed);
+        assert!(session.retry_rejoins_after_trusted_removal().await.unwrap());
+        assert!(!session.group_record(&group_id).unwrap().removed);
+        assert_eq!(phone.rejoin_offers(&group_id), offers[round + 1..]);
+        assert_eq!(*sealer.unseals.lock().unwrap(), offers[..=round]);
     }
-    assert!(session.group_record(&group_id).unwrap().removed);
-    assert!(session.retry_rejoins_after_trusted_removal().await.unwrap());
-    assert!(!session.group_record(&group_id).unwrap().removed);
-    assert!(phone.rejoin_offers(&group_id).is_empty());
-    assert_eq!(*sealer.unseals.lock().unwrap(), offers[..1]);
+    assert_eq!(
+        phone.runtime.session().epoch(&group_id).unwrap(),
+        bob.epoch(&group_id).unwrap()
+    );
 }
 
 #[tokio::test]

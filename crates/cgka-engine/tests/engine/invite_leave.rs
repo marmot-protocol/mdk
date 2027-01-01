@@ -5512,6 +5512,87 @@ fn selfremove_leave_request_reproposes_when_later_epoch_keeps_member() {
     );
 }
 
+/// Bob asks to leave, misses his removal and is invited again. Confirming that
+/// invitation is the newer decision, so the leave goes with the old copy,
+/// whether it was already sent or still waited in the queue: Bob can send at
+/// once, and no later drain takes him out again. A message he had queued stays.
+#[test]
+fn a_confirmed_rejoin_drops_the_old_copys_leave() {
+    for queued in [false, true] {
+        let mut alice = build_client(b"alice");
+        let (mut bob, bob_storage) = build_with_storage(b"bob");
+        let group_id = joined_group(&mut alice, "left, then confirmed", &mut [&mut bob]);
+        if queued {
+            // A commit Bob has not settled yet holds his leave back.
+            let commit = publish_rename(&mut alice, &group_id, "unsettled");
+            bob.ingest(route_group_message(commit, &group_id)).unwrap();
+        }
+        let leave = bob
+            .send(SendIntent::Leave {
+                group_id: group_id.clone(),
+            })
+            .unwrap();
+        assert_eq!(matches!(leave, SendResult::Queued { .. }), queued);
+        let message = queue_app_message_intent(&bob_storage, &bob, &group_id, 0x42);
+        publish_removal(&mut alice, &group_id, vec![bob.self_id()]);
+        let welcome = invite_welcome(&mut alice, &group_id, &mut bob);
+        assert!(join_raw(&mut bob, welcome).is_err());
+        let offer = bob
+            .pending_group_rejoins_for(Some(&group_id))
+            .unwrap()
+            .remove(0);
+
+        let token = offer.rejoin.unwrap().local_state_token;
+        let sealed = bob.stored_welcome(&offer.message_id, &token).unwrap();
+        bob.confirm_group_rejoin(&offer.message_id, &token, raw_unseal(&sealed))
+            .unwrap();
+
+        assert!(!bob.leave_in_progress(&group_id).unwrap());
+        assert_eq!(bob_storage.leave_request(&group_id).unwrap(), None);
+        let waiting = bob_storage.list_queued_outbound_intents(&group_id).unwrap();
+        assert_eq!(
+            waiting.iter().map(|record| &record.id).collect::<Vec<_>>(),
+            [&message],
+            "queued: {queued}"
+        );
+        bob.send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: app_payload_for(&bob, b"back again"),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .unwrap();
+    }
+}
+
+/// Confirming an offer picks one copy, possibly of another branch than the
+/// offers left over, where a later epoch proves nothing. So it settles those
+/// too, and a later removal installs none of them unasked.
+#[test]
+fn a_confirmed_rejoin_leaves_no_offer_for_a_later_epoch() {
+    let mut alice = build_client(b"alice");
+    let mut bob = build_client(b"bob");
+    let group_id = joined_group(&mut alice, "offered twice", &mut [&mut bob]);
+    for _ in 0..2 {
+        publish_removal(&mut alice, &group_id, vec![bob.self_id()]);
+        let welcome = invite_welcome(&mut alice, &group_id, &mut bob);
+        assert!(join_raw(&mut bob, welcome).is_err());
+    }
+    let offers = bob.pending_group_rejoins_for(Some(&group_id)).unwrap();
+    let [first, later] = offers.as_slice() else {
+        panic!("expected both offers");
+    };
+    let rejoin = first.rejoin.as_ref().unwrap();
+    assert!(rejoin.epoch < later.rejoin.as_ref().unwrap().epoch);
+
+    let token = &rejoin.local_state_token;
+    let sealed = bob.stored_welcome(&first.message_id, token).unwrap();
+    bob.confirm_group_rejoin(&first.message_id, token, raw_unseal(&sealed))
+        .unwrap();
+
+    assert_eq!(bob.pending_group_rejoins_for(Some(&group_id)).unwrap(), []);
+}
+
 /// The already-requested verdict is decided inside the engine, under the same
 /// lock as the durable read and write, so it cannot be raced past.
 ///

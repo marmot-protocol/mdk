@@ -7,7 +7,7 @@
 //! those bytes a duplicate.
 //!
 //! Only what settles a Welcome marks its content: a completed join, which
-//! also settles every older rejoin offer for its group, and an explicit
+//! also settles its group's other rejoin offers, and an explicit
 //! decline of a rejoin offer. A refusal marks only its delivery's wrapper.
 //! Some refusals depend on the delivery: across a local forget, its
 //! authenticated time and its sender. Others depend on local state that can
@@ -79,18 +79,25 @@ impl WelcomeContentId {
 
 /// Record a completed join of `content` through `welcome` into `group_id`,
 /// inside the join's transaction: the delivery's processed row and both its
-/// markers. The join settles every older rejoin offer for the group too, so
-/// each is retired with its wrapper and its content marked.
+/// markers. The join settles the group's rejoin offers too, so each is retired
+/// with its wrapper and its content marked. With `keep_later_offers`, one for
+/// a later epoch stays: the group removed this device and added it again after
+/// the joined state, so once that removal arrives only this offer leads back
+/// in. Only an automatic rejoin asks for that. A confirmed one may have chosen
+/// another branch than the offers it leaves, where a later epoch proves
+/// nothing, and the next removal would install such an offer unasked.
 pub(crate) fn record_join<S: StorageProvider>(
     storage: &S,
     welcome: TransportMessage,
     content: WelcomeContentId,
     group_id: &GroupId,
     epoch: EpochId,
+    keep_later_offers: bool,
 ) -> Result<(), EngineError> {
     for offer in storage.list_welcomes()? {
         if &offer.group_id == group_id
             && let Some(rejoin) = offer.rejoin
+            && (rejoin.epoch <= epoch || !keep_later_offers)
         {
             storage.take_welcome(&offer.message_id)?;
             settle_offer(storage, &offer.message_id, &rejoin)?;

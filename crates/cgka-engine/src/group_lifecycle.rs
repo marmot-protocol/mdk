@@ -29,8 +29,8 @@ use cgka_traits::app_components::{
 };
 use cgka_traits::capabilities::GroupCapabilities;
 use cgka_traits::engine::{
-    ChosenGroup, CreateGroupOptions, CreateGroupRequest, KeyPackage, OutboundWelcome, SendResult,
-    WelcomeMetadata,
+    ChosenGroup, CreateGroupOptions, CreateGroupRequest, KeyPackage, OutboundWelcome, SendIntent,
+    SendResult, WelcomeMetadata,
 };
 use cgka_traits::error::EngineError;
 use cgka_traits::group::{
@@ -4809,6 +4809,7 @@ impl<S: StorageProvider> Engine<S> {
                 content_id,
                 &group_id,
                 EpochId(mls_group.epoch().as_u64()),
+                consent.is_none() && !matches!(route, WelcomeRoute::SiblingRecovery { .. }),
             )?;
             let group_joined_event = cgka_traits::engine::GroupEvent::GroupJoined {
                 group_id: group_id.clone(),
@@ -4876,6 +4877,19 @@ impl<S: StorageProvider> Engine<S> {
                 // below resets `reinit_request` and `reinit_candidates`).
                 crate::reinit::delete_local_reinit_offers_for_group(storage, &group_id)?;
                 cleared_reinit_gate = true;
+            } else if consent.is_some() {
+                // The user confirmed this invitation after asking to leave the
+                // copy it replaces, so the leave goes with that copy, also one
+                // that still waits in the queue.
+                storage.clear_leave_request(&group_id)?;
+                for queued in storage.list_queued_outbound_intents(&group_id)? {
+                    if matches!(
+                        queued.intent,
+                        SendIntent::Leave { .. } | SendIntent::StepDownAndLeave { .. }
+                    ) {
+                        storage.delete_queued_outbound_intent(&queued.id)?;
+                    }
+                }
             }
 
             let own_leaf_baseline_hash = mls_group
@@ -5083,6 +5097,9 @@ impl<S: StorageProvider> Engine<S> {
         if let Some(leave_request) = restored_leave_request {
             self.leave_requests.insert(group_id.clone(), leave_request);
             self.leaving_groups.insert(group_id.clone());
+        } else if consent.is_some() {
+            self.leave_requests.remove(&group_id);
+            self.leaving_groups.remove(&group_id);
         }
         for old_gid in &settled_predecessors {
             if let Some(guards) = self.reinit_guard_groups.as_mut() {
