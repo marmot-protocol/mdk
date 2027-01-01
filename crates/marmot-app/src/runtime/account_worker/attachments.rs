@@ -28,10 +28,11 @@ const COMPACTION_RETRY_SPACING: [Duration; 2] =
 /// Rows, then file names, per media sweep batch.
 const MEDIA_SWEEP_BATCH: usize = 256;
 /// How often the "Keep media" sweep runs after worker start. Its windows are
-/// measured in days, so a sweep every tick would only rescan.
+/// measured in days, so running a sweep on every scheduled housekeeping pass
+/// would only rescan.
 const KEEP_MEDIA_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How long one "Keep media" pass removes before leaving the rest to the
-/// next tick.
+/// next 15 s retry.
 const KEEP_MEDIA_SWEEP_BUDGET: Duration = Duration::from_millis(250);
 /// How often deferred housekeeping is checked again once nothing else is
 /// owed: free-page reclaim, an owed WAL truncate, and a compaction that was
@@ -73,13 +74,13 @@ pub(super) struct Admission {
     /// attempted again until the next worker ownership.
     compaction_attempted: bool,
     /// The maintenance task found the one-time compaction due. Only then
-    /// does the worker wait on the blocking pool for it; a tick with nothing
-    /// due costs the worker nothing.
+    /// does the worker wait on the blocking pool for it; a housekeeping pass
+    /// with nothing due costs the worker nothing.
     compaction_due: Arc<std::sync::atomic::AtomicBool>,
     /// Compactions that rolled back under this worker. After
     /// [`MAX_COMPACTION_ROLLBACKS`] it is not attempted again until the next
     /// worker ownership, so a failure that repeats cannot rebuild the
-    /// in-memory copy every tick.
+    /// in-memory copy on every retry.
     compaction_rollbacks: u32,
     /// A rolled-back compaction is not attempted again before this.
     compaction_retry_at: Option<TokioInstant>,
@@ -91,7 +92,7 @@ pub(super) struct Admission {
     /// worker start, then hourly.
     keep_media_due: Option<TokioInstant>,
     /// A sweep stopped at its time budget with attachments still past the
-    /// window, or failed: the next tick runs it again.
+    /// window, or failed: the next 15 s retry runs it again.
     keep_media_more: Arc<std::sync::atomic::AtomicBool>,
     /// What idle housekeeping has derived from the opened database's data
     /// (mdk#2923 §4): finished one-time work stops, and the media sweep runs
@@ -418,9 +419,8 @@ fn spawn_media_sweep(
                     break TelemetryOutcome::Success;
                 }
                 Err(_) => {
-                    // Not again next tick: a failure that persists would
-                    // repeat every 15 s. A full rescan is owed instead, on
-                    // the next recheck.
+                    // Do not retry every 15 s on a persistent error; a full
+                    // rescan is owed instead, on the next hourly recheck.
                     unfinished.store(false, Ordering::Release);
                     sweep_again.store(false, Ordering::Release);
                     rescan.store(true, Ordering::Release);
@@ -504,7 +504,7 @@ fn spawn_upload_promotion(
 ///   incremental.
 ///
 /// Finished work latches for the life of the opened database; a deferred
-/// outcome never does. Keep-media more runs again on the next tick. An owed
+/// outcome never does. Keep-media more retries after 15 s. An owed
 /// WAL truncate is retried hourly or after a deletion. The compaction check
 /// (not worthwhile, too large or too tight) runs on every batch while a
 /// migration is owed, otherwise hourly or after a deletion. The startup
@@ -803,7 +803,7 @@ pub(super) fn spawn_legacy_migration(
 /// task found it due and this worker has not attempted it, awaited on the
 /// blocking pool. The worker makes no storage calls while it waits, so the
 /// `VACUUM` holding the account connection never parks an async thread.
-/// Skipped while a migration batch still runs; the next tick checks again.
+/// Skipped while a migration batch still runs; the next housekeeping run checks again.
 /// When nothing is due the worker does not wait at all.
 pub(super) async fn compact_if_due(
     client: &AppClient,
@@ -1177,9 +1177,9 @@ fn retry_at(storage: &SqliteAppStorage, job: &AttachmentAcquisition, now: u64) -
     )
 }
 
-/// What the attachment pass next owes (mdk#2923 step B): the earliest timed
-/// row and whether some work has to be polled for. A failed read counts as
-/// work to poll for.
+/// What the attachment pass next owes (mdk#2923): the earliest timed row and
+/// whether some work has to be polled for. A failed read counts as work to
+/// poll for.
 fn pass_work(client: &AppClient, admission: &Admission) -> PassWork {
     use std::sync::atomic::Ordering;
     let frozen = client.app.cursor_persistence() == crate::CursorPersistence::Frozen;
@@ -1245,8 +1245,8 @@ struct PassWork {
 /// left nothing to repeat at once. A timed row is due at its second; one
 /// already due that the pass could not take (no permit or slot free) waits
 /// for the completion that frees one, or 15 s; polled work also runs every
-/// 15 s, as the tick ran it; and the pass runs at least hourly, for what only
-/// it notices, such as another connection's commits for the media sweep.
+/// 15 s; and the pass runs at least hourly, for what only it notices, such as
+/// another connection's commits for the media sweep.
 pub(super) fn next_pass_at(
     client: &AppClient,
     admission: &Admission,
@@ -1276,19 +1276,10 @@ pub(super) fn next_pass_at(
     (by_clock, wall)
 }
 
-/// The watchdog's read: whether the attachment pass has work due now.
-pub(super) fn pass_owed_now(client: &AppClient, admission: &Admission) -> bool {
-    let work = pass_work(client, admission);
-    work.polling
-        || work.next_at.is_some_and(|at| at <= work.now)
-        || work.rescan_at.is_some_and(|at| at <= TokioInstant::now())
-}
-
 /// What the housekeeping job (the compaction and the housekeeping batch)
-/// owes (mdk#2923 step B), which both its schedule and the watchdog read:
-/// `poll` while a migration, the startup truncate, keep-media `more`, a
-/// flagged compaction or a running batch needs the next look in 15 s, as the
-/// tick gave it; `at` for the earliest deadline (the keep-media sweep, the
+/// owes (mdk#2923): `poll` while a migration, the startup truncate,
+/// keep-media `more`, a flagged compaction or a running batch needs the next
+/// look in 15 s; `at` for the earliest deadline (the keep-media sweep, the
 /// hourly recheck, a compaction retry), due now when not yet set (a fresh
 /// worker); and `cleanup_changed` when this connection (`media_cleanup_epoch`)
 /// or any account connection (`storage_work_media_cleanup`) deleted media rows
@@ -1332,12 +1323,16 @@ fn housekeeping_work(
         });
     };
     let latches = &admission.latches;
-    let compaction_flagged =
-        !admission.compaction_attempted && admission.compaction_due.load(Ordering::Acquire);
-    let poll = admission
+    // Check task liveness before reading atomic completion flags so a task that
+    // stores `compaction_due` and exits concurrently is observed either as
+    // still running or via its published flag.
+    let migration_running = admission
         .legacy_migration
         .as_ref()
-        .is_some_and(|task| !task.is_finished())
+        .is_some_and(|task| !task.is_finished());
+    let compaction_flagged =
+        !admission.compaction_attempted && admission.compaction_due.load(Ordering::Acquire);
+    let poll = migration_running
         || admission.keep_media_more.load(Ordering::Acquire)
         || latches.paused_interrupted.load(Ordering::Acquire)
         || !HousekeepingLatches::done(&latches.legacy_bodies_done)
@@ -1439,18 +1434,6 @@ pub(super) fn next_housekeeping_at(
     .into_iter()
     .flatten()
     .min()
-}
-
-/// The watchdog's read, from the same [`housekeeping_work`] its schedule
-/// reads: whether the housekeeping job has work due now.
-pub(super) fn housekeeping_owed_now(
-    client: &AppClient,
-    admission: &Admission,
-    maintenance_paused: bool,
-) -> bool {
-    housekeeping_work(client, admission, maintenance_paused).is_some_and(|work| {
-        work.poll || work.cleanup_changed || work.at.is_some_and(|at| at <= TokioInstant::now())
-    })
 }
 
 /// The scheduler's clock. Tests may pin it per account directory to cross

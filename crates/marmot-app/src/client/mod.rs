@@ -2800,6 +2800,7 @@ impl AppClient {
         Ok(maintenance_run_summary_from_account(summary))
     }
 
+    #[cfg(test)]
     pub(crate) fn key_package_maintenance_requires_catch_up(&self) -> bool {
         matches!(self.maintenance_passes(), Ok(MaintenancePasses::Run))
             && self

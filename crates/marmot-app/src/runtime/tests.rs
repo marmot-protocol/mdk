@@ -6106,14 +6106,23 @@ async fn a_maintenance_tick_records_one_span_per_phase() {
     runtime.shutdown().await;
 }
 
-/// Step the test's held clock by `by`, then let the worker run.
+/// Advance the paused Tokio clock by `by`, then park on strictly later paused
+/// timer barriers before resuming so every worker timer due at or before `by`
+/// (including timers rounded up by Tokio's 1 ms timer wheel) fires and drains
+/// on the current-thread scheduler before the caller inspects counters or sends
+/// commands to the worker's biased `select!`.
 async fn advance_held_clock(by: Duration) {
     tokio::time::pause();
-    tokio::time::advance(by).await;
-    tokio::time::resume();
-    for _ in 0..200 {
-        tokio::task::yield_now().await;
+    if !by.is_zero() {
+        tokio::time::advance(by).await;
     }
+    // First 1 ms barrier crosses Tokio's timer-wheel rounding boundary and
+    // forces all tasks woken at `<= T + by` to run until parked before virtual
+    // time advances; the second 1 ms barrier drains any task woken on the
+    // `+1 ms` boundary itself.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    tokio::time::resume();
 }
 
 /// Wait for startup session maintenance, its guaranteed post-run
@@ -6157,12 +6166,10 @@ async fn settle_startup_maintenance_reads(runtime: &MarmotAppRuntime, account_re
 }
 
 /// On an idle account the account worker samples the push fetch clock only
-/// while push timing is owed (mdk#2923 step B). A token change on an
-/// unsettled clock goes out at once as a plain self-update and owes an
-/// announce; that wakes the worker's Push job, which re-arms every 15 s
-/// while it is owed, and the announce follows within 30 s, with no missed
-/// wake and no busy loop. Owed timing that appears with no worker turn to
-/// see it is the watchdog's to find, which runs the job.
+/// while push timing is owed (mdk#2923). A token change on an unsettled clock
+/// goes out at once as a plain self-update and owes an announce; that wakes
+/// the worker's Push job, which re-arms every 15 s while it is owed, and the
+/// announce follows within 30 s, with no busy loop.
 // Holds the clock, which needs the current-thread runtime.
 #[tokio::test(flavor = "current_thread")]
 async fn the_worker_samples_push_timing_only_while_owed() {
@@ -6189,17 +6196,14 @@ async fn the_worker_samples_push_timing_only_while_owed() {
         crate::client::TestPushOverride {
             now_ms: push_now_ms,
             can_fetch: true,
-            turn_wake: true,
         },
     );
     let set_push_clock = |now_ms: i64| push_override.update(|over| over.now_ms = now_ms);
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.accounts().reconcile().await.expect("alice starts");
-    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
     let push_runs = || startup_stage_snapshot(&runtime, RuntimeOp::WorkerMaintenancePush).started;
-    let missed = || count(RuntimeOp::WatchdogMissedWakePush);
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-        while count(RuntimeOp::WorkerMaintenance) == 0 {
+        while push_runs() == 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -6283,13 +6287,6 @@ async fn the_worker_samples_push_timing_only_while_owed() {
         1,
         "the token change woke the Push job once"
     );
-    // The wait above would also end at the next 15 s tick, through the
-    // watchdog: the worker must have woken the job first.
-    assert_eq!(
-        missed(),
-        0,
-        "the worker woke its Push job on the token change"
-    );
     let mut samples = 0;
     while gossip().is_some_and(|state| state.announce_owed_at_ms.is_some()) && samples < 4 {
         step(&mut push_now_ms).await;
@@ -6307,34 +6304,20 @@ async fn the_worker_samples_push_timing_only_while_owed() {
         "the Push job runs once per 15 s sample, not in a loop: {}",
         push_runs() - rested
     );
-    assert_eq!(missed(), 0, "the worker woke its Push job itself");
-
-    // Owed timing that appears with no worker turn to see it: the tick's
-    // watchdog counts the miss and runs the Push job. The run that sent the
-    // announce may have re-armed its 15 s retry, which would run the job
-    // before the watchdog looks, so first let that fire. With the worker's
-    // own per-turn wake off, only the watchdog can then find the debt.
     assert_eq!(
         rest(&mut push_now_ms, 2).await,
         2,
-        "the Push job holds no deadline"
+        "the Push job holds no deadline once the announce settles"
     );
-    push_override.update(|over| over.turn_wake = false);
-    let before_missed = push_runs();
-    app.record_group_push_announce_owed(&account.label, &group_hex, push_now_ms)
-        .expect("owed");
-    step(&mut push_now_ms).await;
-    assert_eq!(missed(), 1, "the watchdog found owed push timing");
-    push_ran_since(before_missed, "and ran the Push job").await;
     runtime.shutdown().await;
 }
 
 /// Regression for #4666 worker invariants:
 /// 1. When `Job::Push` is awaiting relay EOSE catch-up, `replay_changes` wakes
-///    it right away instead of waiting for the 15 s fallback tick.
+///    it right away instead of waiting for the 15 s fallback timer.
 /// 2. When a group only has a future bounded announce retry
 ///    (`announce_retry_after_ms > now_ms`), `Job::Push` rests on its wall-clock
-///    deadline with zero 15 s polling and zero `WatchdogMissedWakePush`.
+///    deadline with zero 15 s polling.
 #[tokio::test(flavor = "current_thread")]
 async fn the_worker_wakes_push_on_eose_and_rests_on_future_announce_retry() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -6362,9 +6345,7 @@ async fn the_worker_wakes_push_on_eose_and_rests_on_future_announce_retry() {
     relay.hold_replies(Some(|_, _| true));
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.accounts().reconcile().await.expect("alice starts");
-    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
-    let push_runs = || startup_stage_snapshot(&runtime, RuntimeOp::WorkerMaintenancePush).started;
-    let missed = || count(RuntimeOp::WatchdogMissedWakePush);
+    let push_runs = || startup_stage_snapshot(&runtime, RuntimeOp::WorkerMaintenancePush).completed;
 
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
         while push_runs() == 0 {
@@ -6372,20 +6353,23 @@ async fn the_worker_wakes_push_on_eose_and_rests_on_future_announce_retry() {
         }
     })
     .await
-    .expect("initial Job::Push ran before EOSE");
+    .expect("initial Job::Push completed before EOSE");
     let runs_before_eose = push_runs();
 
     // Pause the Tokio clock so the 15 s fallback timer cannot fire, then
-    // release EOSE: replay_changes must wake Job::Push with zero clock advance.
+    // release EOSE: replay_changes must wake Job::Push without waiting for the
+    // fallback deadline. Park on 1 ms paused timer steps so Tokio's timer wheel
+    // drains `sleep_until_scheduled(Some(now))` after `replay_changes` wakes
+    // `Job::Push`.
     tokio::time::pause();
     let eose_released_at = tokio::time::Instant::now();
     relay.hold_replies(None);
     relay.release_held_replies(|_, _| true).await;
-    for _ in 0..200 {
+    for _ in 0..20 {
         if push_runs() > runs_before_eose {
             break;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
     let elapsed_on_paused_clock =
         tokio::time::Instant::now().saturating_duration_since(eose_released_at);
@@ -6398,11 +6382,9 @@ async fn the_worker_wakes_push_on_eose_and_rests_on_future_announce_retry() {
         elapsed_on_paused_clock < Duration::from_secs(1),
         "EOSE wake must happen before any fallback deadline; virtual elapsed={elapsed_on_paused_clock:?}"
     );
-    assert_eq!(missed(), 0, "EOSE wake must not count as a watchdog miss");
 
     // Now clear the owed announce and arm only a far-future announce retry
-    // (+300 s): Job::Push must rest across two 15 s ticks without polling or
-    // tripping the watchdog.
+    // (+300 s): Job::Push must rest across two 15 s steps without polling.
     let retry_after_ms = crate::notifications::unix_now_ms() + 300_000;
     app.record_group_push_gossip_announce_with_retry(
         &account.label,
@@ -6432,11 +6414,6 @@ async fn the_worker_wakes_push_on_eose_and_rests_on_future_announce_retry() {
         quiet, 2,
         "Job::Push must rest on its future wall deadline instead of polling every 15 s"
     );
-    assert_eq!(
-        missed(),
-        0,
-        "future announce retry resting on wall deadline must not trip WatchdogMissedWakePush"
-    );
     runtime.shutdown().await;
 }
 
@@ -6445,7 +6422,7 @@ async fn the_worker_wakes_push_on_eose_and_rests_on_future_announce_retry() {
 /// false`) and a new kind 447 repair ask arrives for already caught-up group B,
 /// the worker immediately samples group B and pulls `Job::Push` forward to
 /// group B's 3 s settle deadline so group B's ask is decided well before group
-/// A's 15 s fallback, with zero `WatchdogMissedWakePush` and bounded runs.
+/// A's 15 s fallback, with bounded runs.
 #[tokio::test(flavor = "current_thread")]
 async fn the_worker_wakes_push_for_new_group_repair_while_another_group_holds_fallback() {
     const RELAY: &str = "wss://relay.example";
@@ -6556,10 +6533,8 @@ async fn the_worker_wakes_push_for_new_group_repair_while_another_group_holds_fa
     crate::worker_fences::worker_startup_finished(&alice_runtime, "alice")
         .await
         .expect("alice startup finished");
-    let count = |operation| startup_stage_snapshot(&alice_runtime, operation).completed;
     let push_runs =
         || startup_stage_snapshot(&alice_runtime, RuntimeOp::WorkerMaintenancePush).started;
-    let missed = || count(RuntimeOp::WatchdogMissedWakePush);
 
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
         while push_runs() == 0 {
@@ -6682,11 +6657,6 @@ async fn the_worker_wakes_push_for_new_group_repair_while_another_group_holds_fa
     assert!(
         (2..=5).contains(&runs_delta),
         "Job::Push must run a bounded number of times for group B's sample + settle decision, ran {runs_delta} times"
-    );
-    assert_eq!(
-        missed(),
-        0,
-        "multi-group Job::Push wake must not trip WatchdogMissedWakePush"
     );
 
     tokio::time::resume();
@@ -6873,16 +6843,13 @@ async fn session_maintenance_rereads_its_due_time_after_changes_only() {
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.accounts().reconcile().await.expect("alice starts");
     let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
-    // Change-driven reads only: the watchdog's tick times its own read
-    // apart, as `WatchdogMaintenanceNextDue`, so a tick in any window below
-    // adds nothing here.
     let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
     // A re-read can wait on the read spacing's timer, which tokio rounds up
     // to its next millisecond, so it lands once real time crosses that
     // boundary, after however many yields (mdk#3462). Wait for it under the
     // deadline rather than a fixed number of yields. A maintenance run is
-    // followed by a re-read of its own (the watchdog's real-time tick can
-    // start one), so the change's re-read must come before any run.
+    // followed by a re-read of its own, so the change's re-read must come
+    // before any run.
     let reread_since = async |before: u64, what: &str| {
         let runs = count(RuntimeOp::WorkerMaintenanceDue);
         timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
@@ -6945,10 +6912,10 @@ async fn session_maintenance_rereads_its_due_time_after_changes_only() {
     runtime.shutdown().await;
 }
 
-/// Staging and binding an outgoing attachment upload wakes the account
-/// worker's attachment pass immediately so the pass arms its polling cadence
-/// instead of letting the watchdog report `WatchdogMissedWakeAttachmentPass`
-/// while the upload is in flight or awaiting promotion (mdk#2923, mdk#3265).
+/// Staging an outgoing attachment upload wakes the account worker's
+/// attachment pass immediately, and both in-flight and bound staged uploads
+/// keep the pass polling on its 15 s cadence while awaiting completion or
+/// promotion (mdk#2923, mdk#3265).
 #[tokio::test(flavor = "current_thread")]
 async fn staged_upload_wakes_attachment_pass_without_watchdog_missed_wake() {
     use crate::client::upload_cleanup_tests::{EndpointReplies, UploadGate, gated_upload_endpoint};
@@ -6984,32 +6951,25 @@ async fn staged_upload_wakes_attachment_pass_without_watchdog_missed_wake() {
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.accounts().reconcile().await.expect("alice starts");
     let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
-    let tick = async || {
-        let ticks = count(RuntimeOp::WorkerMaintenance);
+    let step_15s = async || {
         advance_held_clock(Duration::from_secs(15)).await;
-        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-            while count(RuntimeOp::WorkerMaintenance) == ticks {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("watchdog tick completed");
+        crate::worker_fences::worker_round_trip(&runtime, "alice")
+            .await
+            .expect("worker round trip after 15 s advance");
     };
-    // Settle startup passes until two consecutive 15 s ticks run no attachment
-    // pass (so AttachmentPass is resting on its hourly floor).
+    // Settle startup passes until two consecutive 15 s intervals run no
+    // attachment pass (so AttachmentPass is resting on its hourly floor).
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-        while count(RuntimeOp::WorkerMaintenance) == 0
-            || count(RuntimeOp::WorkerAttachmentPass) == 0
-        {
+        while count(RuntimeOp::WorkerAttachmentPass) == 0 {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("startup passes completed");
+    .expect("startup attachment pass completed");
     let mut quiet = 0;
     for _ in 0..10 {
         let before = count(RuntimeOp::WorkerAttachmentPass);
-        tick().await;
+        step_15s().await;
         quiet = if count(RuntimeOp::WorkerAttachmentPass) == before {
             quiet + 1
         } else {
@@ -7020,11 +6980,6 @@ async fn staged_upload_wakes_attachment_pass_without_watchdog_missed_wake() {
         }
     }
     assert_eq!(quiet, 2, "attachment pass settled onto its hourly floor");
-    assert_eq!(
-        count(RuntimeOp::WatchdogMissedWakeAttachmentPass),
-        0,
-        "no missed wake during startup settle"
-    );
 
     let passes_before_upload = count(RuntimeOp::WorkerAttachmentPass);
     let entered = gate.entered.notified();
@@ -7055,28 +7010,26 @@ async fn staged_upload_wakes_attachment_pass_without_watchdog_missed_wake() {
         .await
         .expect("upload staged its row and reached the PUT gate");
 
-    // SendStaging::stage must have woken AttachmentPass immediately, before
-    // any watchdog tick fires.
+    // SendStaging::stage must have woken AttachmentPass immediately.
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
         while count(RuntimeOp::WorkerAttachmentPass) == passes_before_upload {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("SendStaging::stage woke AttachmentPass without waiting for the watchdog");
+    .expect("SendStaging::stage woke AttachmentPass immediately");
 
-    // Advance across a watchdog tick while the upload row is still staged in
-    // flight: AttachmentPass must have armed its 15 s polling cadence and
-    // record zero missed wakes.
-    tick().await;
-    assert_eq!(
-        count(RuntimeOp::WatchdogMissedWakeAttachmentPass),
-        0,
-        "in-flight staged upload must not trigger WatchdogMissedWakeAttachmentPass"
+    // Advance 15 s while the upload row is still staged in flight:
+    // AttachmentPass must have armed its 15 s polling cadence and run again.
+    let passes_in_flight = count(RuntimeOp::WorkerAttachmentPass);
+    step_15s().await;
+    assert!(
+        count(RuntimeOp::WorkerAttachmentPass) > passes_in_flight,
+        "in-flight staged upload must keep AttachmentPass polling every 15 s"
     );
 
-    // Release the upload so SendStaging::bind runs, then tick again while the
-    // bound send=false upload remains staged awaiting promotion or expiry.
+    // Release the upload so SendStaging::bind runs, then advance 15 s while
+    // the bound send=false upload remains staged awaiting promotion or expiry.
     gate.release.add_permits(1);
     let uploaded = timeout(ACCOUNT_OPEN_TEST_DEADLINE, upload_task)
         .await
@@ -7084,11 +7037,11 @@ async fn staged_upload_wakes_attachment_pass_without_watchdog_missed_wake() {
         .expect("upload task joined")
         .expect("upload succeeded");
     assert_eq!(uploaded.attachments.len(), 1);
-    tick().await;
-    assert_eq!(
-        count(RuntimeOp::WatchdogMissedWakeAttachmentPass),
-        0,
-        "bound staged upload must not trigger WatchdogMissedWakeAttachmentPass"
+    let passes_after_bind = count(RuntimeOp::WorkerAttachmentPass);
+    step_15s().await;
+    assert!(
+        count(RuntimeOp::WorkerAttachmentPass) > passes_after_bind,
+        "bound staged upload must keep AttachmentPass polling every 15 s"
     );
 
     server.abort();
@@ -7097,7 +7050,7 @@ async fn staged_upload_wakes_attachment_pass_without_watchdog_missed_wake() {
 
 /// Admitting a live group frame through the native replay path marks session
 /// maintenance due-time dirty so the worker re-reads `maintenance_due()`
-/// without waiting for the 15 s watchdog tick (mdk#2923, mdk#3265).
+/// promptly after the 1 s read spacing (mdk#2923, mdk#3265).
 #[tokio::test(flavor = "current_thread")]
 async fn native_admission_rereads_session_maintenance_due_without_watchdog() {
     let relay = Arc::new(ScriptedPushRelayClient::default());
@@ -7165,7 +7118,6 @@ async fn native_admission_rereads_session_maintenance_due_without_watchdog() {
     // Alice sends a live group message; Bob's worker admits it through the
     // native replay ingress (`LiveDeliveryOutcome::Skipped` -> `admit_native_turn`).
     let mut bob_events = bob_runtime.subscribe();
-    let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
     alice_client
         .send(&group, b"hello through native ingress")
         .await
@@ -7186,9 +7138,8 @@ async fn native_admission_rereads_session_maintenance_due_without_watchdog() {
     .await
     .expect("bob admitted alice's message via native ingress");
 
-    // Advance just past the 1 s due-read spacing (well short of the 15 s
-    // watchdog tick): native admission must trigger `WorkerMaintenanceNextDue`
-    // without waiting for the watchdog.
+    // Advance just past the 1 s due-read spacing: native admission must trigger
+    // `WorkerMaintenanceNextDue` on its own schedule.
     advance_held_clock(Duration::from_secs(2)).await;
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
         while reads() == settled {
@@ -7197,34 +7148,26 @@ async fn native_admission_rereads_session_maintenance_due_without_watchdog() {
     })
     .await
     .expect("native admission triggered WorkerMaintenanceNextDue");
-    assert_eq!(
-        count(RuntimeOp::WatchdogMaintenanceNextDue),
-        watchdog_before,
-        "re-read happened via native admission, not the 15 s watchdog"
-    );
-    assert_eq!(
-        count(RuntimeOp::WatchdogMissedWakeSessionMaintenance),
-        0,
-        "native admission must not miss a session-maintenance wake"
-    );
 
     drop(alice_client);
     bob_runtime.shutdown_and_close().await.unwrap();
 }
 
-/// A local submission whose relay publish fails leaves a timed fanout retry in
-/// `marmot-session`; the worker marks session maintenance due-time dirty so it
-/// re-reads `try_maintenance_due()` without waiting for the 15 s watchdog
-/// (mdk#2923, mdk#3265).
+/// A local submission whose relay publish fails marks session maintenance
+/// due-time dirty so the worker re-reads `try_maintenance_due()` immediately
+/// after the 1 s read spacing without relying on a periodic tick (mdk#2923,
+/// mdk#3265).
 // Uses `advance_held_clock` (paused tokio clock), which requires current_thread.
 #[tokio::test(flavor = "current_thread")]
 async fn local_submission_relay_retry_rereads_maintenance_due_without_watchdog() {
     let relay = Arc::new(ScriptedPushRelayClient::default());
+    let clock = crate::ManualSessionClock::from_system_now();
     let alice_dir = tempfile::tempdir().expect("alice tempdir");
     let config = crate::MarmotAppConfig::default().with_device_groups(false);
     let alice_app =
         MarmotApp::with_relay_and_config(alice_dir.path(), "wss://relay.example", config)
-            .with_test_relay_client(relay.clone());
+            .with_test_relay_client(relay.clone())
+            .with_session_clock_for_test(clock.clone());
     alice_app
         .account_home()
         .create_account("alice")
@@ -7254,18 +7197,33 @@ async fn local_submission_relay_retry_rereads_maintenance_due_without_watchdog()
         .expect("alice startup finished");
     let count = |operation| startup_stage_snapshot(&alice_runtime, operation).completed;
     let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
+    let storage = alice_app.account_storage("alice").expect("alice storage");
     let settled = settle_startup_maintenance_reads(&alice_runtime, "alice").await;
+    let successes_before =
+        startup_stage_snapshot(&alice_runtime, RuntimeOp::WorkerMaintenanceNextDue).successes;
 
-    let alice_account_id = alice_app
-        .account_home()
-        .account("alice")
-        .expect("alice account")
-        .account_id_hex;
+    // Seed a received private KeyPackage expiring at +60 s directly in storage
+    // (no worker wake), well ahead of the 10-minute group component recheck.
+    // Only a `WorkerMaintenanceNextDue` re-read followed by
+    // `schedule.reschedule(SessionMaintenance, ...)` can observe and arm this
+    // +60 s deadline.
+    let now_wall = clock.wall_secs();
+    storage
+        .app_storage()
+        .insert_received_private_key_packages(&[storage_sqlite::ReceivedPrivateKeyPackage {
+            key_package_ref_hex: "aa".repeat(32),
+            issuer_slot_hex: "bb".repeat(32),
+            not_before: now_wall,
+            not_after: now_wall.saturating_add(60),
+            key_package: vec![1, 2, 3],
+            received_at: now_wall,
+        }])
+        .expect("seed received private key package expiry");
+
     // Fail the publish as possibly exposed (`pre_send: false`) so
     // `publish_next_local_submission` attempts the row, commits the send, and
     // marks `maintenance_due_dirty_from_client` for an immediate due re-read.
     relay.fail_publishes_as_possibly_exposed();
-    let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
     alice_runtime
         .submit_text(
             "alice",
@@ -7284,34 +7242,43 @@ async fn local_submission_relay_retry_rereads_maintenance_due_without_watchdog()
     })
     .await
     .expect("local submission triggered WorkerMaintenanceNextDue");
-    assert_eq!(
-        count(RuntimeOp::WatchdogMaintenanceNextDue),
-        watchdog_before,
-        "re-read happened via local submission, not the 15 s watchdog"
-    );
     assert!(
-        super::account_worker::session_maintenance_planned_wall(&alice_account_id)
-            .flatten()
-            .is_some(),
-        "re-read must leave SessionMaintenance armed with a valid planned deadline"
+        startup_stage_snapshot(&alice_runtime, RuntimeOp::WorkerMaintenanceNextDue).successes
+            > successes_before,
+        "local submission due re-read must succeed"
     );
 
-    // Step across a full 15 s watchdog interval to confirm no missed wake is
-    // recorded after the local-submission re-read.
-    advance_held_clock(Duration::from_secs(16)).await;
-    assert_eq!(
-        count(RuntimeOp::WatchdogMissedWakeSessionMaintenance),
-        0,
-        "local submission retry backoff must not miss a session-maintenance wake"
+    // Prove the re-read actually armed `SessionMaintenance` via
+    // `schedule.reschedule`: advancing wall and monotonic time to +65 s (well
+    // before the 10-minute group recheck) must execute `WorkerMaintenanceDue`
+    // and prune the expired row.
+    let due_runs_before = count(RuntimeOp::WorkerMaintenanceDue);
+    clock.advance_secs(65);
+    advance_held_clock(Duration::from_secs(65)).await;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenanceDue) == due_runs_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("rescheduled SessionMaintenance must execute at the newly armed +60 s deadline");
+    assert!(
+        storage
+            .app_storage()
+            .received_private_key_packages()
+            .expect("read received private key packages")
+            .is_empty(),
+        "rescheduled SessionMaintenance pruned the expired private key package"
     );
 
+    drop(storage);
     alice_runtime.shutdown_and_close().await.unwrap();
 }
 
 /// Off-worker maintenance state changes (onboarding completion, relay-list
 /// replication) wake only the targeted account's worker to re-read session
-/// maintenance due-time and check KeyPackage catch-up without waiting for the
-/// 15 s watchdog (mdk#2923, mdk#3265).
+/// maintenance due-time and check KeyPackage catch-up promptly (mdk#2923,
+/// mdk#3265).
 // Uses `advance_held_clock` (paused tokio clock), which requires current_thread.
 #[tokio::test(flavor = "current_thread")]
 async fn maintenance_state_changed_wake_rereads_maintenance_and_wakes_key_package_catch_up() {
@@ -7403,7 +7370,6 @@ async fn maintenance_state_changed_wake_rereads_maintenance_and_wakes_key_packag
         "KeyPackage catch-up stays deferred while onboarding is incomplete"
     );
 
-    let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
     // Another account's maintenance-state wake does not re-read or catch up alice.
     app.inner
         .device_group_wakes
@@ -7419,7 +7385,7 @@ async fn maintenance_state_changed_wake_rereads_maintenance_and_wakes_key_packag
     // Completing onboarding through `save_onboarding` flips
     // `MaintenancePasses::Run` and emits `DeviceGroupWake::MaintenanceStateChanged`
     // (keyed by `account_id_hex`), triggering BOTH a due re-read AND KeyPackage
-    // catch-up before the 15 s watchdog tick fires.
+    // catch-up immediately.
     super::onboarding::tests::mark_onboarding_ready(&runtime, &alice.account_id_hex);
     advance_held_clock(Duration::from_secs(2)).await;
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
@@ -7431,14 +7397,6 @@ async fn maintenance_state_changed_wake_rereads_maintenance_and_wakes_key_packag
     .expect(
         "onboarding completion wake triggered both WorkerMaintenanceNextDue and WorkerMaintenanceKeyPackageCatchUp",
     );
-
-    assert_eq!(
-        count(RuntimeOp::WatchdogMaintenanceNextDue),
-        watchdog_before,
-        "external maintenance wakes ran before the 15 s watchdog"
-    );
-    assert_eq!(count(RuntimeOp::WatchdogMissedWakeSessionMaintenance), 0);
-    assert_eq!(count(RuntimeOp::WatchdogMissedWakeKeyPackageCatchUp), 0);
 
     runtime.shutdown_and_close().await.unwrap();
 }
@@ -7471,7 +7429,6 @@ async fn begin_relay_list_replication_resolves_non_hex_label_to_account_id_wake(
     let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
     let settled = settle_startup_maintenance_reads(&runtime, "alice").await;
 
-    let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
     // Raw label does not match the `account_id_hex`-only wake filter.
     app.inner
         .device_group_wakes
@@ -7487,7 +7444,7 @@ async fn begin_relay_list_replication_resolves_non_hex_label_to_account_id_wake(
     );
 
     // `begin_relay_list_replication` accepts the label, resolves it to
-    // `account_id_hex`, and wakes alice's worker before the 15 s watchdog.
+    // `account_id_hex`, and wakes alice's worker immediately.
     app.begin_relay_list_replication("alice", Vec::new(), &[], &[])
         .expect("begin relay list replication");
     advance_held_clock(Duration::from_secs(2)).await;
@@ -7498,12 +7455,6 @@ async fn begin_relay_list_replication_resolves_non_hex_label_to_account_id_wake(
     })
     .await
     .expect("begin_relay_list_replication triggered WorkerMaintenanceNextDue via account_id_hex");
-    assert_eq!(
-        count(RuntimeOp::WatchdogMaintenanceNextDue),
-        watchdog_before,
-        "relay-list replication wake ran before the 15 s watchdog"
-    );
-    assert_eq!(count(RuntimeOp::WatchdogMissedWakeSessionMaintenance), 0);
 
     runtime.shutdown_and_close().await.unwrap();
 }
@@ -7574,7 +7525,6 @@ async fn publish_key_package_after_pending_replacement_marks_lifecycle_and_rearm
         "worker must disarm Job::KeyPackageCatchUp when pending_replacement yields (false, None)"
     );
 
-    let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
     // Re-allow publishes and promote the pending replacement via the host
     // `PublishKeyPackage` command (`publish_key_package_from_lifecycle`).
     relay.allow_all_publish_kinds();
@@ -7585,7 +7535,7 @@ async fn publish_key_package_after_pending_replacement_marks_lifecycle_and_rearm
 
     // `publish_key_package_from_lifecycle` sets `key_package_lifecycle_changed`,
     // waking `Job::KeyPackageCatchUp` to re-arm its wall-clock deadline for the
-    // newly promoted KeyPackage immediately before the 15 s watchdog tick.
+    // newly promoted KeyPackage immediately.
     let rearmed_wall = timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
         loop {
             if let Some(Some(wall)) =
@@ -7602,23 +7552,13 @@ async fn publish_key_package_after_pending_replacement_marks_lifecycle_and_rearm
         rearmed_wall > crate::unix_now_seconds(),
         "re-armed KeyPackageCatchUp deadline must point to the promoted package's future refresh_at"
     );
-    assert_eq!(
-        count(RuntimeOp::WatchdogMaintenanceNextDue),
-        watchdog_before,
-        "KeyPackageCatchUp re-armed via key_package_lifecycle_changed, not the 15 s watchdog"
-    );
-
-    advance_held_clock(Duration::from_secs(16)).await;
-    assert_eq!(count(RuntimeOp::WatchdogMissedWakeKeyPackageCatchUp), 0);
-    assert_eq!(count(RuntimeOp::WatchdogMissedWakeSessionMaintenance), 0);
 
     runtime.shutdown_and_close().await.unwrap();
 }
 
 /// Admitting a Welcome on a live running worker arms `Job::PostJoin` and
-/// re-reads session maintenance before the watchdog tick fires, so neither
-/// `WatchdogMissedWakePostJoin` nor `WatchdogMissedWakeSessionMaintenance`
-/// triggers (mdk#2923, mdk#3265).
+/// re-reads session maintenance on its own schedule without any 15 s tick
+/// (mdk#2923, mdk#3265).
 // Uses `advance_held_clock` (paused tokio clock), which requires current_thread.
 #[tokio::test(flavor = "current_thread")]
 async fn live_welcome_admission_arms_post_join_without_watchdog() {
@@ -7672,6 +7612,7 @@ async fn live_welcome_admission_arms_post_join_without_watchdog() {
     let _ = settle_startup_maintenance_reads(&bob_runtime, "bob").await;
 
     let post_join_before = count(RuntimeOp::WorkerMaintenancePostJoin);
+    let due_reads_before = count(RuntimeOp::WorkerMaintenanceNextDue);
     let mut bob_events = bob_runtime.subscribe();
     let group = alice_client
         .create_group(
@@ -7697,10 +7638,26 @@ async fn live_welcome_admission_arms_post_join_without_watchdog() {
     .await
     .expect("bob admitted live Welcome");
 
-    // Step across a full watchdog interval: `Job::PostJoin` must run on its
-    // armed schedule without tripping `WatchdogMissedWakePostJoin` or
-    // `WatchdogMissedWakeSessionMaintenance`.
-    advance_held_clock(Duration::from_secs(16)).await;
+    // Step across the 1 s `MAINTENANCE_DUE_READ_SPACING` BEFORE the 15 s
+    // `Job::PostJoin` fires: admitting the Welcome itself must trigger a
+    // `WorkerMaintenanceNextDue` re-read ahead of `Job::PostJoin`.
+    advance_held_clock(Duration::from_secs(2)).await;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenanceNextDue) == due_reads_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("live Welcome admission must re-read maintenance due before Job::PostJoin");
+    assert_eq!(
+        count(RuntimeOp::WorkerMaintenancePostJoin),
+        post_join_before,
+        "maintenance due re-read must happen before Job::PostJoin runs"
+    );
+
+    // Now step across the armed post-join schedule: `Job::PostJoin` must run
+    // on its own schedule without any 15 s tick.
+    advance_held_clock(Duration::from_secs(15)).await;
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
         while count(RuntimeOp::WorkerMaintenancePostJoin) == post_join_before {
             tokio::task::yield_now().await;
@@ -7708,16 +7665,6 @@ async fn live_welcome_admission_arms_post_join_without_watchdog() {
     })
     .await
     .expect("live Welcome admission ran Job::PostJoin on its armed schedule");
-    assert_eq!(
-        count(RuntimeOp::WatchdogMissedWakePostJoin),
-        0,
-        "live Welcome admission must arm Job::PostJoin before the watchdog"
-    );
-    assert_eq!(
-        count(RuntimeOp::WatchdogMissedWakeSessionMaintenance),
-        0,
-        "live Welcome admission must not miss a session-maintenance wake"
-    );
 
     drop(alice_client);
     bob_runtime.shutdown_and_close().await.unwrap();
@@ -7746,11 +7693,11 @@ async fn another_accounts_wake_runs_no_pass_here() {
         )
     };
     // A paused timer advances only once runnable work and spawn_blocking jobs
-    // have drained. Get past the first maintenance tick and its 1 s due-time
-    // re-read, then measure both wakes before the next 15 s tick or retry.
+    // have drained. Get past the first session maintenance run and its 1 s
+    // due-time re-read, then measure both wakes before any 15 s retry.
     tokio::time::sleep(Duration::from_secs(2)).await;
     let before = passes();
-    assert!(count(RuntimeOp::WorkerMaintenance) > 0 && count(RuntimeOp::WorkerMaintenanceDue) > 0);
+    assert!(count(RuntimeOp::WorkerMaintenanceDue) > 0);
     assert!(before.0 > 0 && before.1 > 0, "both startup passes ran");
 
     app.inner.presentation_signals.wake_account("bob");
@@ -7767,80 +7714,12 @@ async fn another_accounts_wake_runs_no_pass_here() {
     runtime.shutdown().await;
 }
 
-/// Work created without a wake is a missed wake: the next tick's watchdog
-/// counts it and runs the pass, so it waits at most one tick (mdk#2923 step
-/// B). Here an avatar request goes straight to storage, which wakes nothing.
-#[tokio::test(start_paused = true)]
-async fn work_created_without_a_wake_is_counted_and_run_by_the_watchdog() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    app.account_home()
-        .create_account("alice")
-        .expect("create alice");
-    let runtime = MarmotAppRuntime::new(app.clone());
-    runtime.accounts().reconcile().await.expect("alice starts");
-    crate::worker_fences::worker_startup_finished(&runtime, "alice")
-        .await
-        .expect("alice finishes startup");
-
-    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
-    // A paused timer advances only once runnable work and spawn_blocking jobs
-    // have drained, so each sleep returns with the worker idle. Two ticks run
-    // out what startup left due: a local-submission deadline wakes the
-    // account, and its presentation pass sets the avatar pass due.
-    tokio::time::sleep(Duration::from_secs(31)).await;
-    let passes = count(RuntimeOp::WorkerAvatarPass);
-    assert!(count(RuntimeOp::WorkerMaintenance) >= 2 && passes > 0);
-    assert_eq!(count(RuntimeOp::WatchdogMissedWakeAvatarPass), 0);
-
-    let alice_storage = app.account_storage("alice").expect("alice's storage");
-    alice_storage
-        .app_storage()
-        .set_automatic_fetch_policy(
-            &storage_sqlite::AutomaticFetchPolicy {
-                host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
-                ..Default::default()
-            },
-            crate::unix_now_seconds(),
-        )
-        .expect("policy");
-    alice_storage
-        .app_storage()
-        .request_avatar_acquisition(
-            "owner",
-            &crate::SelectedAvatar::RemoteImage {
-                url: "https://example.com/a.png".into(),
-                cache_key: "a".into(),
-            },
-            false,
-        )
-        .expect("request");
-    tokio::time::sleep(Duration::from_millis(1)).await;
-    assert_eq!(
-        count(RuntimeOp::WorkerAvatarPass),
-        passes,
-        "nothing woke it"
-    );
-
-    tokio::time::sleep(Duration::from_secs(15)).await;
-    assert_eq!(
-        count(RuntimeOp::WatchdogMissedWakeAvatarPass),
-        1,
-        "the next tick's watchdog counts the miss"
-    );
-    assert!(
-        count(RuntimeOp::WorkerAvatarPass) > passes,
-        "and runs the pass"
-    );
-    runtime.shutdown().await;
-}
-
-/// What idle ticks do once a worker's startup housekeeping has settled
-/// (mdk#2923 §4): no writer transaction on the app or session database, no blocking-pool housekeeping
-/// batch, media sweep or upload promotion, and no attachment or
-/// presentation pass, while every tick still runs its phases. That includes
-/// an offline account's replay flush, which repeated its writes every tick
-/// until mdk#3238.
+/// What idle intervals do once a worker's startup housekeeping has settled
+/// (mdk#2923 §4): no writer transaction on the app or session database, no
+/// blocking-pool housekeeping batch, media sweep or upload promotion, and no
+/// attachment or presentation pass across idle 15 s steps. That includes an
+/// offline account's replay flush, which repeated its writes every 15 s until
+/// mdk#3238.
 // Pauses the clock, which needs the current-thread runtime.
 #[tokio::test(flavor = "current_thread")]
 async fn idle_ticks_take_no_writer_and_spawn_no_housekeeping() {
@@ -7897,31 +7776,25 @@ async fn idle_ticks_with_device_groups_and_no_backups_stop_history_dispatch() {
         .app_storage()
         .keep_recovery_key(&[7; 32])
         .expect("keep key");
-    let ticks = count(RuntimeOp::WorkerMaintenance);
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(15)).await;
-    tokio::time::resume();
+    // Give the worker a real turn without explicitly waking history dispatch:
+    // the loop top detects `backup_eligibility_changed()`.
+    crate::worker_fences::worker_round_trip(&idle.runtime, "alice")
+        .await
+        .expect("worker round trip");
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-        while count(RuntimeOp::WorkerMaintenance) == ticks
-            || count(RuntimeOp::WorkerMaintenanceHistoryDispatch) == dispatched
-        {
+        while count(RuntimeOp::WorkerMaintenanceHistoryDispatch) == dispatched {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("a kept recovery key wakes history dispatch");
-    assert_eq!(
-        count(RuntimeOp::WatchdogMissedWakeHistoryDispatch),
-        0,
-        "the worker woke it, not the watchdog"
-    );
     idle.runtime.shutdown().await;
 }
 
 /// Enabling backups while a failed Blossom history transfer is backing off
 /// (arming a 1-hour future wall deadline on `Job::HistoryDispatch`) must pull
 /// `HistoryDispatch` forward immediately on the next worker turn rather than
-/// waiting for the backoff deadline or tripping the watchdog (mdk#2923, mdk#3265).
+/// waiting for the backoff deadline (mdk#2923, mdk#3265).
 #[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "current_thread")]
 async fn enabling_backups_during_blossom_backoff_wakes_history_dispatch() {
@@ -7983,7 +7856,7 @@ async fn enabling_backups_during_blossom_backoff_wakes_history_dispatch() {
 
     // Enable backups without advancing wall time: the next worker turn must
     // see `backup_eligibility_changed()` despite the 1h wall deadline and wake
-    // `HistoryDispatch` immediately without waiting for any watchdog tick.
+    // `HistoryDispatch` immediately.
     let dispatched = count(RuntimeOp::WorkerMaintenanceHistoryDispatch);
     app_storage
         .keep_recovery_key(&[7; 32])
@@ -7991,18 +7864,13 @@ async fn enabling_backups_during_blossom_backoff_wakes_history_dispatch() {
     crate::worker_fences::worker_round_trip(&runtime, "alice")
         .await
         .expect("worker round trip after keeping key");
-    timeout(Duration::from_secs(5), async {
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
         while count(RuntimeOp::WorkerMaintenanceHistoryDispatch) == dispatched {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("enabling backups during Blossom backoff must wake HistoryDispatch immediately");
-    assert_eq!(
-        count(RuntimeOp::WatchdogMissedWakeHistoryDispatch),
-        0,
-        "enabling backups during Blossom backoff must wake HistoryDispatch without tripping watchdog"
-    );
     runtime.shutdown().await;
 }
 
@@ -8037,7 +7905,7 @@ fn relayless_app_without_device_groups(root: &std::path::Path) -> MarmotApp {
 }
 
 /// Runs a fresh account's worker until its startup work settles, then checks
-/// three idle ticks run no job, spawn no housekeeping and miss no wake.
+/// three idle intervals run no resting job and spawn no housekeeping.
 async fn idle_ticks_run_nothing(app: MarmotApp) -> IdleTicks {
     app.account_home()
         .create_account("alice")
@@ -8053,13 +7921,16 @@ async fn idle_ticks_run_nothing(app: MarmotApp) -> IdleTicks {
         )
     };
     // Waits, without a fixed real-time window, until the passes the last
-    // tick set due have run (`target`) and no pass or blocking-pool
-    // housekeeping is still in flight. A timeout fails the test.
+    // step set due have run (`target`) and no pass, maintenance run, or
+    // blocking-pool housekeeping is still in flight. A timeout fails the test.
     let settle = |target: (u64, u64)| async move {
         timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
             loop {
                 let (attachment, presentation) = passes();
                 let in_flight = [
+                    RuntimeOp::WorkerMaintenanceDue,
+                    RuntimeOp::WorkerMaintenanceRecovery,
+                    RuntimeOp::WorkerMaintenancePostJoin,
                     RuntimeOp::WorkerAttachmentPass,
                     RuntimeOp::WorkerPresentationPass,
                     RuntimeOp::WorkerMaintenanceHousekeepingBatch,
@@ -8075,40 +7946,32 @@ async fn idle_ticks_run_nothing(app: MarmotApp) -> IdleTicks {
             }
         })
         .await
-        .expect("the tick's passes and housekeeping finish");
+        .expect("the step's passes and housekeeping finish");
     };
     let tick = async move || {
-        let ticks = count(RuntimeOp::WorkerMaintenance);
         let (attachment, presentation) = passes();
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(15)).await;
-        tokio::time::resume();
-        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-            while count(RuntimeOp::WorkerMaintenance) == ticks {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("an idle tick completes");
-        // Idle ticks set no pass due (mdk#2923 step B): wait only for
-        // whatever is in flight.
+        // Drain ready timers through the paused clock barrier before fencing on
+        // the worker so the biased `select!` cannot preempt a due timer with
+        // the round-trip command, then wait for any in-flight scheduled turn
+        // and blocking-pool work to finish.
+        advance_held_clock(Duration::from_secs(15)).await;
+        crate::worker_fences::worker_round_trip(runtime, "alice")
+            .await
+            .expect("worker round trip after 15 s advance");
         settle((attachment, presentation)).await;
     };
-    // The first tick fires on entry, and the worker runs every scheduled job
-    // once as it opens, session maintenance included (mdk#3265): let them,
-    // their passes and the blocking work they spawn all finish.
+    // The worker runs every scheduled job once as it opens, session
+    // maintenance included (mdk#3265): let them, their passes and the blocking
+    // work they spawn all finish.
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-        while count(RuntimeOp::WorkerMaintenance) == 0
-            || count(RuntimeOp::WorkerMaintenanceDue) == 0
-        {
+        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the first maintenance tick and session maintenance complete");
+    .expect("startup session maintenance completes");
     settle((1, 1)).await;
-    const COUNTED: [RuntimeOp; 15] = [
-        RuntimeOp::WorkerMaintenance,
+    const COUNTED: [RuntimeOp; 9] = [
         RuntimeOp::StorageWriteBegin,
         RuntimeOp::WorkerMaintenanceHousekeepingBatch,
         RuntimeOp::WorkerMediaSweep,
@@ -8116,19 +7979,14 @@ async fn idle_ticks_run_nothing(app: MarmotApp) -> IdleTicks {
         RuntimeOp::WorkerAttachmentPass,
         RuntimeOp::WorkerPresentationPass,
         RuntimeOp::StorageSessionWriteBegin,
-        RuntimeOp::WatchdogMissedWakeRecovery,
-        RuntimeOp::WatchdogMissedWakePostJoin,
         RuntimeOp::WorkerMaintenancePostJoin,
         RuntimeOp::WorkerMaintenanceRecovery,
-        RuntimeOp::WatchdogMissedWakeAttachmentPass,
-        RuntimeOp::WatchdogMissedWakeAvatarPass,
-        RuntimeOp::WatchdogMissedWakePresentationPass,
     ];
     let snapshot = || COUNTED.map(count);
-    // Settle ticks until four in a row run no pass and no housekeeping:
+    // Settle intervals until four in a row run no pass and no housekeeping:
     // startup work can still be finishing. The attachment pass polls while
     // its startup sweep or promotion runs, and those finish in real time, so
-    // under load the last poll can come a tick after them; session
+    // under load the last poll can come a step after them; session
     // maintenance's first run wakes the passes too (mdk#3265); and each
     // attachment pass wakes housekeeping.
     let activity = || (passes(), count(RuntimeOp::WorkerMaintenanceCompaction));
@@ -8143,26 +8001,18 @@ async fn idle_ticks_run_nothing(app: MarmotApp) -> IdleTicks {
     }
     assert_eq!(quiet, 4, "startup passes settle");
     let before = snapshot();
-    // Every job the tick used to run, and every watchdog counter. Session
-    // maintenance is checked on its own below: this account has no relays,
-    // so it owes a KeyPackage it cannot publish (mdk#3265).
+    // Every scheduled job that rests on an idle account. Session maintenance
+    // is checked on its own below: this account has no relays, so it owes a
+    // KeyPackage it cannot publish (mdk#3265).
     let maintenance_before = count(RuntimeOp::WorkerMaintenanceDue);
-    let moved: Vec<RuntimeOp> = [
+    let moved: [RuntimeOp; 6] = [
         RuntimeOp::WorkerMaintenanceContentBackfill,
         RuntimeOp::WorkerMaintenanceLegacyPromotion,
         RuntimeOp::WorkerMaintenanceCompaction,
         RuntimeOp::WorkerMaintenanceKeyPackageCatchUp,
         RuntimeOp::WorkerMaintenancePush,
         RuntimeOp::WorkerMaintenanceHistoryDispatch,
-    ]
-    .into_iter()
-    .chain(
-        RuntimeOp::ALL
-            .iter()
-            .copied()
-            .filter(|operation| operation.as_str().starts_with("watchdog_missed_wake_")),
-    )
-    .collect();
+    ];
     let account_id_hex = app
         .account_home()
         .account("alice")
@@ -8193,57 +8043,296 @@ async fn idle_ticks_run_nothing(app: MarmotApp) -> IdleTicks {
     assert_eq!(
         moved_ran,
         Vec::<(&str, u64)>::new(),
-        "an idle tick runs none of the jobs it used to, and misses no wake; \
+        "an idle interval runs none of the resting jobs; \
          housekeeping runs in the window (trigger, held and real times): {:#?}",
         &housekeeping_runs()[runs_before..]
     );
-    assert_eq!(delta(0), 3, "three idle ticks ran");
-    // From the first tick on, warm-up included: no job missed a wake.
-    let missed_from_start: Vec<(&str, u64)> = RuntimeOp::ALL
-        .iter()
-        .copied()
-        .filter(|operation| operation.as_str().starts_with("watchdog_missed_wake_"))
-        .map(|operation| (operation.as_str(), count(operation)))
-        .filter(|(_, missed)| *missed > 0)
-        .collect();
-    assert_eq!(
-        missed_from_start,
-        Vec::<(&str, u64)>::new(),
-        "no missed wake from the first tick"
-    );
-    // Owed work with no stored time retries once per 15 s, as the tick did,
-    // never back to back (mdk#3265).
+    // Owed work with no stored time retries once per 15 s, never back to back
+    // (mdk#3265).
     assert!(
         count(RuntimeOp::WorkerMaintenanceDue) - maintenance_before <= 3,
         "session maintenance retries at most once per 15 s"
     );
-    assert_eq!(delta(2), 0, "nothing owed spawns no housekeeping batch");
-    assert_eq!(
-        (delta(8), delta(9)),
-        (0, 0),
-        "the watchdog found no missed wake"
-    );
-    assert_eq!(
-        [12, 13, 14].map(delta),
-        [0, 0, 0],
-        "the watchdog found no missed pass"
-    );
-    assert_eq!(delta(10), 0, "no post-join work, so post-join rests");
+    assert_eq!(delta(1), 0, "nothing owed spawns no housekeeping batch");
+    assert_eq!(delta(7), 0, "no post-join work, so post-join rests");
     // With no relays the replay generation never authorizes, so recovery
     // keeps its 15 s cadence; since mdk#3238 a repeat pass writes nothing.
-    assert_eq!(delta(11), 3, "recovery still runs once per tick offline");
-    assert_eq!(delta(3), 0, "nothing deleted spawns no media sweep");
-    assert_eq!(delta(4), 0, "no staged upload spawns no promotion");
+    assert_eq!(delta(8), 3, "recovery still runs once per 15 s offline");
+    assert_eq!(delta(2), 0, "nothing deleted spawns no media sweep");
+    assert_eq!(delta(3), 0, "no staged upload spawns no promotion");
     // The passes run on their own wakes and deadlines, and an idle account
-    // has none due (mdk#2923 step B).
-    assert_eq!(delta(5), 0, "an idle tick runs no attachment pass");
-    assert_eq!(delta(6), 0, "an idle tick runs no presentation pass");
+    // has none due (mdk#2923).
+    assert_eq!(delta(4), 0, "an idle interval runs no attachment pass");
+    assert_eq!(delta(5), 0, "an idle interval runs no presentation pass");
     IdleTicks {
         runtime: runtime.clone(),
         dispatched_at_startup,
-        app_writes: delta(1),
-        session_writes: delta(7),
+        app_writes: delta(0),
+        session_writes: delta(6),
     }
+}
+
+/// With the 15 s maintenance tick removed (mdk#2923, mdk#3265), a settled
+/// online account worker runs zero periodic maintenance, zero due-time reads,
+/// zero storage writes, and zero passes across multiple 15-second intervals.
+// Pauses the clock, which needs the current-thread runtime.
+#[tokio::test(flavor = "current_thread")]
+async fn settled_idle_worker_with_relay_does_no_periodic_15s_work() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let relay = nostr_sdk::local_relay::MockRelay::run()
+        .await
+        .expect("mock relay");
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        relay.url().await.to_string(),
+        crate::MarmotAppConfig::white_noise()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_open_ranking_provider(None, Vec::new())
+            .with_device_groups(false),
+    );
+    let alice = app
+        .account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let turn_observer = account_worker::TurnObserver::install(alice.account_id_hex);
+    let runtime = MarmotAppRuntime::new(app);
+    runtime.accounts().reconcile().await.expect("alice starts");
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .expect("alice finishes startup");
+
+    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
+    let watched = [
+        RuntimeOp::WorkerMaintenanceDue,
+        RuntimeOp::WorkerMaintenanceNextDue,
+        RuntimeOp::WorkerMaintenanceRecovery,
+        RuntimeOp::WorkerMaintenancePostJoin,
+        RuntimeOp::WorkerMaintenancePush,
+        RuntimeOp::WorkerMaintenanceKeyPackageCatchUp,
+        RuntimeOp::WorkerMaintenanceHistoryDispatch,
+        RuntimeOp::WorkerMaintenanceHousekeepingBatch,
+        RuntimeOp::WorkerAttachmentPass,
+        RuntimeOp::WorkerAvatarPass,
+        RuntimeOp::WorkerPresentationPass,
+        RuntimeOp::StorageWriteBegin,
+        RuntimeOp::StorageSessionWriteBegin,
+    ];
+    let wait_for_in_flight_zero = async || {
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+            while watched
+                .iter()
+                .any(|op| startup_stage_snapshot(&runtime, *op).in_flight > 0)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("in-flight worker ops drained");
+    };
+    let activity = || {
+        (
+            turn_observer.turns(),
+            count(RuntimeOp::WorkerMaintenanceDue),
+            count(RuntimeOp::WorkerMaintenanceNextDue),
+            count(RuntimeOp::WorkerMaintenanceRecovery),
+            count(RuntimeOp::WorkerAttachmentPass),
+            count(RuntimeOp::WorkerPresentationPass),
+            count(RuntimeOp::WorkerAvatarPass),
+            count(RuntimeOp::WorkerMaintenanceHousekeepingBatch),
+        )
+    };
+    let mut quiet = 0;
+    for _ in 0..20 {
+        let before = activity();
+        advance_held_clock(Duration::from_secs(15)).await;
+        wait_for_in_flight_zero().await;
+        quiet = if activity() == before { quiet + 1 } else { 0 };
+        if quiet == 3 {
+            break;
+        }
+    }
+    assert_eq!(quiet, 3, "settled online account becomes quiet");
+
+    let turns_before = turn_observer.turns();
+    let before: Vec<u64> = watched.iter().map(|op| count(*op)).collect();
+    for _ in 0..4 {
+        advance_held_clock(Duration::from_secs(15)).await;
+        wait_for_in_flight_zero().await;
+    }
+    let turns_before_fence = turn_observer.turns();
+    // Fence after the clock barriers so any async scheduled turn that could
+    // have started during the 60 s window must finish before sampling deltas.
+    crate::worker_fences::worker_round_trip(&runtime, "alice")
+        .await
+        .expect("worker round trip after 60 s idle window");
+    wait_for_in_flight_zero().await;
+    let turns_after_fence = turn_observer.turns();
+    let deltas: Vec<(&str, u64)> = watched
+        .iter()
+        .zip(before)
+        .map(|(op, before)| (op.as_str(), count(*op) - before))
+        .filter(|(_, delta)| *delta > 0)
+        .collect();
+    runtime.shutdown().await;
+    assert_eq!(
+        turns_before_fence - turns_before,
+        0,
+        "a settled online account worker must take zero loop turns across 60 s"
+    );
+    assert!(
+        turns_after_fence - turns_before <= 1,
+        "only the post-window fence command may add a worker turn (observed {})",
+        turns_after_fence - turns_before
+    );
+    assert_eq!(
+        deltas,
+        Vec::<(&str, u64)>::new(),
+        "a settled online account must run zero periodic work across 60 s"
+    );
+}
+
+/// When wall time crosses an armed maintenance deadline during system suspend
+/// while the worker's monotonic Tokio clock stands still, the removed 15 s
+/// tick no longer rechecks wall time every 15 s (mdk#2923, mdk#3265):
+/// (a) a host wake (`catch_up_accounts`) observes the overdue wall deadline
+///     and runs it promptly without waiting for `LONGEST_WALL_SLEEP`;
+/// (b) even with no host wake, `schedule::LONGEST_WALL_SLEEP` (15 min) wakes
+///     the worker and runs the overdue wall deadline within 15 min.
+// Pauses the Tokio clock, which requires the current-thread runtime.
+#[tokio::test(flavor = "current_thread")]
+async fn overdue_wall_deadline_after_suspend_runs_on_host_wake_and_within_longest_wall_sleep() {
+    use cgka_traits::storage::MaintenanceStorage as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = crate::ManualSessionClock::from_system_now();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_open_ranking_provider(None, Vec::new())
+            .with_device_groups(false)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
+    )
+    .with_test_relay_client(relay.clone())
+    .with_session_clock_for_test(clock.clone());
+    app.account_home()
+        .create_account("alice")
+        .expect("create alice");
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.accounts().reconcile().await.expect("alice starts");
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .expect("alice startup finished");
+
+    let count = |op| startup_stage_snapshot(&runtime, op).completed;
+    let storage = app.account_storage("alice").expect("alice storage");
+    let current_lifecycle = || {
+        storage
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+            .expect("read lifecycle")
+            .expect("published lifecycle")
+    };
+
+    // Wait for initial KeyPackage publication and startup due reads to settle
+    // so SessionMaintenance and KeyPackageCatchUp are resting on the future
+    // `refresh_at` wall deadline (days away -> capped at LONGEST_WALL_SLEEP).
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while current_lifecycle().current_key_package_ref.is_none()
+            || current_lifecycle().refresh_at.is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("initial key package published");
+    let _ = settle_startup_maintenance_reads(&runtime, "alice").await;
+
+    // Part (a): wall deadline crosses while monotonic Tokio time stands still;
+    // a host wake (`catch_up_accounts`) runs the overdue refresh promptly.
+    let first = current_lifecycle();
+    let first_ref = first
+        .current_key_package_ref
+        .expect("initial key package ref");
+    let first_refresh_at = first.refresh_at.expect("initial refresh_at").0;
+    assert!(
+        first_refresh_at > clock.wall_secs() + 15 * 60,
+        "refresh_at must be beyond LONGEST_WALL_SLEEP so sleep caps at 15 min"
+    );
+    let runs_before_a = count(RuntimeOp::WorkerMaintenanceDue);
+
+    clock.set_wall_ms(first_refresh_at.saturating_add(60).saturating_mul(1_000));
+    advance_held_clock(Duration::from_secs(30)).await;
+    assert_eq!(
+        count(RuntimeOp::WorkerMaintenanceDue),
+        runs_before_a,
+        "without the 15 s tick or a host wake, an overdue wall deadline waits up to LONGEST_WALL_SLEEP"
+    );
+
+    runtime
+        .catch_up_accounts()
+        .await
+        .expect("host catch-up wake");
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenanceDue) == runs_before_a
+            || current_lifecycle().current_key_package_ref.as_ref() == Some(&first_ref)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("host wake after suspend must run the overdue KeyPackage refresh promptly");
+
+    let _ = settle_startup_maintenance_reads(&runtime, "alice").await;
+
+    // Part (b): with no host wake after a second suspend, `LONGEST_WALL_SLEEP`
+    // (15 min) still wakes the worker and runs the overdue wall deadline.
+    let second = current_lifecycle();
+    let second_ref = second
+        .current_key_package_ref
+        .expect("refreshed key package ref");
+    assert_ne!(
+        second_ref, first_ref,
+        "Part (a) published a fresh KeyPackage"
+    );
+    let second_refresh_at = second.refresh_at.expect("second refresh_at").0;
+    assert!(
+        second_refresh_at > clock.wall_secs() + 15 * 60,
+        "second refresh_at must be beyond LONGEST_WALL_SLEEP"
+    );
+    let runs_before_b = count(RuntimeOp::WorkerMaintenanceDue);
+
+    clock.set_wall_ms(second_refresh_at.saturating_add(60).saturating_mul(1_000));
+    advance_held_clock(Duration::from_secs(30)).await;
+    assert_eq!(
+        count(RuntimeOp::WorkerMaintenanceDue),
+        runs_before_b,
+        "overdue wall deadline stays dormant before LONGEST_WALL_SLEEP without a host wake"
+    );
+
+    advance_held_clock(Duration::from_secs(15 * 60 - 30)).await;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenanceDue) == runs_before_b
+            || current_lifecycle().current_key_package_ref.as_ref() == Some(&second_ref)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("un-woken overdue wall deadline must run within LONGEST_WALL_SLEEP (15 min)");
+
+    let third_ref = current_lifecycle()
+        .current_key_package_ref
+        .expect("second refreshed key package ref");
+    assert_ne!(
+        third_ref, second_ref,
+        "Part (b) published a fresh KeyPackage within LONGEST_WALL_SLEEP"
+    );
+
+    drop(storage);
+    runtime.shutdown_and_close().await.unwrap();
 }
 
 /// Continuous wakes on a higher-priority arm of the account worker's biased
@@ -12136,9 +12225,8 @@ async fn startup_welcome_consuming_secondary_key_package_waits_for_jitter_deadli
 
 /// Pausing maintenance gates pure background storage-maintenance jobs
 /// (`ContentBackfill`, `LegacyPromotion`, `Housekeeping`) across paused 15s
-/// watchdog ticks and worker reconnects without tripping watchdog missed-wake
-/// alerts, and `resume_maintenance` wakes them and promotes remaining pending
-/// legacy rows (`mdk#4625`).
+/// intervals and worker reconnects, and `resume_maintenance` wakes them and
+/// promotes remaining pending legacy rows (`mdk#4625`).
 // Needs one thread: Tokio pauses its clock only on a current-thread runtime.
 #[tokio::test]
 async fn pause_maintenance_gates_background_storage_jobs_and_resumes_cleanly() {
@@ -12241,25 +12329,18 @@ async fn pause_maintenance_gates_background_storage_jobs_and_resumes_cleanly() {
     trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
     let _ = runtime.maintenance_status("alice", &group).await;
 
-    // Advance virtual time across a full 15s watchdog tick (also past the 25ms
+    // Advance virtual time across a full 15 s interval (also past the 25 ms
     // batch pace) while 5 real legacy rows remain pending on the paused worker.
-    let ticks_before = count(RuntimeOp::WorkerMaintenance);
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(15)).await;
-    tokio::time::resume();
-    timeout(Duration::from_secs(10), async {
-        while count(RuntimeOp::WorkerMaintenance) == ticks_before {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("paused worker completes a 15s watchdog tick");
+    advance_held_clock(Duration::from_secs(15)).await;
+    crate::worker_fences::worker_round_trip(&runtime, "alice")
+        .await
+        .expect("paused worker round trip after 15 s advance");
     let _ = runtime.key_package_maintenance_status("alice").await;
 
     assert_eq!(
         pending_legacy_rows(),
         5,
-        "paused maintenance must leave pending legacy rows unpromoted across watchdog ticks"
+        "paused maintenance must leave pending legacy rows unpromoted across 15 s"
     );
     assert_eq!(
         count(RuntimeOp::WorkerMaintenanceContentBackfill),
@@ -12276,18 +12357,6 @@ async fn pause_maintenance_gates_background_storage_jobs_and_resumes_cleanly() {
         compaction_before,
         "Housekeeping must not run on a paused reopened worker"
     );
-    for op in [
-        RuntimeOp::WatchdogMissedWakeContentBackfill,
-        RuntimeOp::WatchdogMissedWakeLegacyPromotion,
-        RuntimeOp::WatchdogMissedWakeHousekeeping,
-    ] {
-        assert_eq!(
-            count(op),
-            0,
-            "paused maintenance must not trip watchdog missed wake for {}",
-            op.as_str()
-        );
-    }
 
     // Resuming maintenance immediately wakes the gated storage-maintenance jobs
     // and promotes the remaining 5 pending legacy rows.
@@ -12494,11 +12563,6 @@ async fn pause_maintenance_keeps_hourly_keep_media_expiry_running() {
         count(RuntimeOp::WorkerMaintenanceCompaction),
         compaction_before,
         "database compaction must stay gated while maintenance is paused"
-    );
-    assert_eq!(
-        count(RuntimeOp::WatchdogMissedWakeHousekeeping),
-        0,
-        "paused hourly keep-media schedule must not trip watchdog missed wake"
     );
 
     drop(app_storage);
@@ -12835,7 +12899,7 @@ async fn upload_hold_survives_worker_reconnect_and_runs_maintenance_afterward() 
     runtime.accounts().reconcile().await.expect("alice starts");
     let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
-        while count(RuntimeOp::WorkerMaintenance) == 0 {
+        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -12886,11 +12950,11 @@ async fn upload_hold_survives_worker_reconnect_and_runs_maintenance_afterward() 
     // reopened client runs `Schedule::opened()` maintenance immediately.
     clock.advance_secs(61);
     let reopens_before = count(RuntimeOp::WorkerReopen);
-    let maint_before = count(RuntimeOp::WorkerMaintenance);
+    let maint_before = count(RuntimeOp::WorkerMaintenanceDue);
     trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
         while count(RuntimeOp::WorkerReopen) <= reopens_before
-            || count(RuntimeOp::WorkerMaintenance) <= maint_before
+            || count(RuntimeOp::WorkerMaintenanceDue) <= maint_before
         {
             tokio::task::yield_now().await;
         }

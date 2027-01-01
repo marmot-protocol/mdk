@@ -312,22 +312,19 @@ async fn the_worker_compacts_only_when_the_maintenance_task_flags_it() {
     test_free_space::clear(dir.path());
 }
 
-/// The housekeeping job's schedule and the watchdog read one answer: owed on
-/// a fresh worker, and nothing at all with cursors frozen, where the batch
-/// never runs, so a frozen worker's watchdog counts no miss on every tick
-/// (mdk#2923 step B). Likewise, a post-commit media-cleanup signal must not
-/// arm 15 s `AttachmentPass` polling on a frozen-cursor runtime where transfer
-/// passes never run `spawn_media_sweep`.
+/// The housekeeping schedule arms a deadline on a fresh worker, and nothing at
+/// all with cursors frozen, where the batch never runs (mdk#2923). Likewise,
+/// a post-commit media-cleanup signal must not arm 15 s `AttachmentPass`
+/// polling on a frozen-cursor runtime where transfer passes never run
+/// `spawn_media_sweep`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn housekeeping_owes_nothing_where_its_batch_cannot_run() {
     use media_store::MediaCatalog as _;
     let (_dir, mut client, storage, _reference) = offline_fixture().await;
     let admission = Admission::default();
-    assert!(housekeeping_owed_now(&client, &admission, false));
     assert!(next_housekeeping_at(&client, &admission, false).is_some());
 
     client.app.inner_mut().config.cursor_persistence = crate::CursorPersistence::Frozen;
-    assert!(!housekeeping_owed_now(&client, &admission, false));
     assert_eq!(next_housekeeping_at(&client, &admission, false), None);
 
     // Trigger a post-commit media_cleanup increment on the frozen account and
@@ -398,9 +395,10 @@ async fn next_pass_at_retries_leftover_pending_now_demand_for_app_managed_only()
     );
 }
 
-/// A media row deleted outside the attachment pass, here an abandoned
-/// upload, wakes no job. The housekeeping schedule still owes reclaim a look
-/// within 15 s, not at its hourly recheck.
+/// A media row deleted outside the attachment pass advances
+/// `media_cleanup_epoch`, so `next_housekeeping_at` pulls the housekeeping
+/// deadline back from its hourly recheck to within 15 s (the settled-worker
+/// wake path is verified end to end in `runtime::tests`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_media_deletion_outside_the_pass_brings_housekeeping_back_within_15_s() {
     use crate::runtime::account_worker::schedule::RETRY_WHILE_OWED;
@@ -417,10 +415,6 @@ async fn a_media_deletion_outside_the_pass_brings_housekeeping_back_within_15_s(
     admission.latches.recheck_due = Some(later);
     admission.latches.batch_cleanup_seen =
         Some(storage.app_storage().media_cleanup_epoch().unwrap());
-    assert!(
-        !housekeeping_owed_now(&client, &admission, false),
-        "settled"
-    );
     assert_eq!(
         next_housekeeping_at(&client, &admission, false),
         Some(later)
@@ -439,10 +433,6 @@ async fn a_media_deletion_outside_the_pass_brings_housekeeping_back_within_15_s(
         })
         .unwrap();
     assert!(catalog.abandon_pending(id).unwrap());
-    assert!(
-        housekeeping_owed_now(&client, &admission, false),
-        "reclaim owed"
-    );
     let at = next_housekeeping_at(&client, &admission, false).expect("scheduled");
     assert!(
         at <= TokioInstant::now() + RETRY_WHILE_OWED,
@@ -619,7 +609,13 @@ async fn queued_housekeeping_batch_runs_only_retention_when_paused_before_starti
     // optional housekeeping phases.
     client.resume_maintenance();
     admission.housekeeping_start_gate = None;
-    assert!(housekeeping_owed_now(&client, &admission, false));
+    let resume_at =
+        next_housekeeping_at(&client, &admission, false).expect("resumed housekeeping scheduled");
+    assert!(
+        resume_at
+            <= TokioInstant::now() + crate::runtime::account_worker::schedule::RETRY_WHILE_OWED,
+        "interrupted housekeeping must schedule an immediate retry window on resume"
+    );
     spawn_legacy_migration(&client, &shared, &mut admission, false);
     admission.legacy_migration.take().unwrap().await.unwrap();
 

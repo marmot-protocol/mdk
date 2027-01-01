@@ -72,7 +72,12 @@ that outlasts them consumes its bounded attempts and expires into a fresh `Phase
 Every enabled repair step still wakes maintenance immediately—a newly `Unrecoverable` group without a recovery row,
 fresh evidence (`candidate_set_hash`, `native_epoch`) or a `local_state_token` change on a recipient row, stale-row
 cleanup, a retryable rejoin offer on a removed or unrecoverable non-disbanded group, or an explicit `retry_group_rejoin`
-/ `confirm_group_rejoin`—with the worker's `session_maintenance_late` watchdog as backstop.
+/ `confirm_group_rejoin`—with the worker's `maintenance_due_dirty` re-read after every state-changing turn.
+Without a periodic 15-second maintenance tick, wall-clock deadlines crossed while the process or OS is suspended run
+immediately on host wakes (`catch_up_accounts`, `resume_maintenance`, reconnects) and otherwise recheck within the
+existing `LONGEST_WALL_SLEEP` (15-minute) cap in `account_worker/schedule.rs` (and `ReadStatePublisher::deadline`,
+which also backs off unsettled read-state retries from 15 s to `LONGEST_WALL_SLEEP`), preserving bounded eventual
+progress under the model's finite-delay fairness abstraction.
 
 Wake-collection runtimes opened with `CursorPersistence::Frozen` (iOS Notification Service Extension / notification
 actions) are intentionally ephemeral read/decrypt side-processes: they run with `MaintenancePasses::Frozen` (no
@@ -99,7 +104,7 @@ App-layer durable batched invite plans ([`crates/marmot-app/src/client/invite_pl
 sit strictly above the engine/session layer modeled in `ConvergenceLifecycle.tla`: each batch submits at most one
 ordinary `SendIntent::Invite` Commit only after the prior batch confirms canonical and passes
 `ensure_group_change_admitted`, reusing existing session/engine fanout, bounded supersession reissue, and restart
-rehydration without introducing new engine states or epoch transitions. Maintenance ticks advance at most one active
+rehydration without introducing new engine states or epoch transitions. Scheduled maintenance passes advance at most one active
 plan per group with bounded batch work (`MAX_BATCHES_PER_MAINTENANCE_PASS` /
 `MAX_BATCH_ATTEMPTS_PER_MAINTENANCE_PASS`) under `MaintenancePasses::Run`, preserving
 `ConvergenceLifecycle.tla` and `InboundRecovery.tla` fairness.

@@ -5,11 +5,11 @@
 //! file. Reads take a file-backed image from the store, and a missing or
 //! corrupt file is reported so every owner sharing it fetches it again.
 //! Images still held in the account database move into files in small
-//! batches on the maintenance tick, smallest first. An identical file
+//! batches during scheduled housekeeping, smallest first. An identical file
 //! already on disk is verified and reused without writing, so only a new
 //! file is charged against free space. When the disk cannot take the next
-//! new file, or free space cannot be measured, the move waits and the next
-//! tick tries again: like the attachment move, it never deletes anything to
+//! new file, or free space cannot be measured, the move waits and the
+//! housekeeping job retries 15 s later: like the attachment move, it never deletes anything to
 //! make room. Every function here does file I/O: call them only on the
 //! blocking pool.
 use std::io::Cursor;
@@ -188,9 +188,9 @@ pub(crate) struct AvatarMigrationBatch {
     /// The batch stopped before it ran out of database-held images.
     pub(crate) more: bool,
     /// The next image needs a new file the disk cannot take now, or free
-    /// space could not be measured; the next tick tries again.
+    /// space could not be measured; the next 15 s retry tries again.
     pub(crate) waiting_for_space: bool,
-    /// A store or database failure stopped the batch; the next tick retries.
+    /// A store or database failure stopped the batch; the next 15 s retry tries again.
     pub(crate) deferred: bool,
 }
 

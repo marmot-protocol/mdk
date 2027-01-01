@@ -383,8 +383,8 @@ impl AppClient {
     /// Move linking on: read the pairing messages the Welcome peeler split
     /// off, send what is owed, run the timers, retry KeyPackage checks,
     /// decide the links this device made, and nudge this device's first
-    /// commit in a device group it joined. The worker calls it after each delivery and
-    /// on its maintenance tick.
+    /// commit in a device group it joined. The worker calls it after each
+    /// delivery and on its scheduled `DevicePairing` job.
     pub(crate) async fn drive_device_pairing_with_notifications(
         &mut self,
         publish_before_outbox: Option<&mut (dyn FnMut(&mut Self) + Send)>,

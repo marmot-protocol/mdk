@@ -3436,10 +3436,9 @@ async fn blocking_inviter_during_in_flight_consent_fetch_aborts_join_without_con
 /// publishes the join via `publish.pending(client)` -> `WorkerEvents::summary`
 /// without calling `start_post_join_history_after_visibility` or returning
 /// `MediaHttpSettled::ratchet_tree_joined`. `WorkerEvents::summary` must set
-/// `post_join_wake_owed` so `Job::PostJoin` runs immediately before the 15 s
-/// watchdog tick fires, with zero `WatchdogMissedWakePostJoin` (mdk#2923,
-/// mdk#3265).
-// Uses paused tokio clock to step across the 15 s watchdog interval, which requires current_thread.
+/// `post_join_wake_owed` so `Job::PostJoin` runs immediately without waiting
+/// for any periodic polling interval (mdk#2923, mdk#3265).
+// Uses paused tokio clock to step across timer intervals, which requires current_thread.
 #[tokio::test(flavor = "current_thread")]
 async fn cached_external_tree_invite_immediate_join_wakes_post_join_before_watchdog() {
     let alice_dir = tempfile::tempdir().unwrap();
@@ -3500,11 +3499,12 @@ async fn cached_external_tree_invite_immediate_join_wakes_post_join_before_watch
     };
     let advance_held_clock = |by: Duration| async move {
         tokio::time::pause();
-        tokio::time::advance(by).await;
-        tokio::time::resume();
-        for _ in 0..200 {
-            tokio::task::yield_now().await;
+        if !by.is_zero() {
+            tokio::time::advance(by).await;
         }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::time::resume();
     };
 
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -3577,7 +3577,6 @@ async fn cached_external_tree_invite_immediate_join_wakes_post_join_before_watch
         .unwrap();
 
     let post_join_before = count(RuntimeOp::WorkerMaintenancePostJoin);
-    let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
 
     let outcome = runtime
         .accept_external_tree_invite("bob", &welcome_event.id)
@@ -3596,31 +3595,14 @@ async fn cached_external_tree_invite_immediate_join_wakes_post_join_before_watch
     );
 
     // `WorkerEvents::summary` sets `post_join_wake_owed`, which must run
-    // `Job::PostJoin` immediately before the 15 s watchdog tick fires.
+    // `Job::PostJoin` immediately on its wake.
     tokio::time::timeout(Duration::from_secs(5), async {
         while count(RuntimeOp::WorkerMaintenancePostJoin) == post_join_before {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("immediate external-tree invite join ran Job::PostJoin immediately before watchdog");
-    assert_eq!(
-        count(RuntimeOp::WatchdogMaintenanceNextDue),
-        watchdog_before,
-        "Job::PostJoin ran via post_join_wake_owed, not the 15 s watchdog"
-    );
-
-    advance_held_clock(Duration::from_secs(16)).await;
-    assert_eq!(
-        count(RuntimeOp::WatchdogMissedWakePostJoin),
-        0,
-        "immediate external-tree invite join must not trip WatchdogMissedWakePostJoin"
-    );
-    assert_eq!(
-        count(RuntimeOp::WatchdogMissedWakeSessionMaintenance),
-        0,
-        "immediate external-tree invite join must not trip WatchdogMissedWakeSessionMaintenance"
-    );
+    .expect("immediate external-tree invite join ran Job::PostJoin immediately");
 
     runtime.shutdown_and_close().await.unwrap();
 }

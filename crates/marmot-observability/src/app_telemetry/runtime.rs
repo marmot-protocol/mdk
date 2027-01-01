@@ -156,9 +156,8 @@ operations! {
     WorkerReceive => "worker_receive",
     WorkerReconnectWait => "worker_reconnect_wait",
     WorkerReopen => "worker_reopen",
-    WorkerMaintenance => "worker_maintenance",
-    // One per phase of a maintenance tick (mdk#2923), timed inside
-    // `worker_maintenance`, plus the passes and blocking batches a tick sets off.
+    // One per scheduled maintenance job (mdk#2923), plus the passes and
+    // blocking batches the account worker's schedule drives.
     WorkerMaintenanceContentBackfill => "worker_maintenance_content_backfill",
     WorkerMaintenanceLegacyPromotion => "worker_maintenance_legacy_promotion",
     WorkerMaintenanceCompaction => "worker_maintenance_compaction",
@@ -177,30 +176,6 @@ operations! {
     // The read of when session maintenance next has work (mdk#3265), once
     // per wake that may have moved it.
     WorkerMaintenanceNextDue => "worker_maintenance_next_due",
-    // The same read made by the maintenance tick's watchdog, counted apart
-    // so the change-driven reads above stay visible on their own.
-    WatchdogMaintenanceNextDue => "watchdog_maintenance_next_due",
-    // A job the worker's schedule drives had work with no wake or deadline
-    // pending, found by the maintenance tick's watchdog (mdk#2923 step B).
-    WatchdogMissedWakeRecovery => "watchdog_missed_wake_recovery",
-    WatchdogMissedWakePostJoin => "watchdog_missed_wake_post_join",
-    WatchdogMissedWakeAttachmentPass => "watchdog_missed_wake_attachment_pass",
-    WatchdogMissedWakeAvatarPass => "watchdog_missed_wake_avatar_pass",
-    WatchdogMissedWakePresentationPass => "watchdog_missed_wake_presentation_pass",
-    WatchdogMissedWakeLocalSubmission => "watchdog_missed_wake_local_submission",
-    WatchdogMissedWakeContentBackfill => "watchdog_missed_wake_content_backfill",
-    WatchdogMissedWakeLegacyPromotion => "watchdog_missed_wake_legacy_promotion",
-    WatchdogMissedWakeDevicePairing => "watchdog_missed_wake_device_pairing",
-    WatchdogMissedWakeHousekeeping => "watchdog_missed_wake_housekeeping",
-    WatchdogMissedWakeKeyPackageCatchUp => "watchdog_missed_wake_key_package_catch_up",
-    WatchdogMissedWakePush => "watchdog_missed_wake_push",
-    WatchdogMissedWakeHistoryDispatch => "watchdog_missed_wake_history_dispatch",
-    WatchdogMissedWakeRatchetTreeFetch => "watchdog_missed_wake_ratchet_tree_fetch",
-    WatchdogMissedWakeRatchetTreeCustody => "watchdog_missed_wake_ratchet_tree_custody",
-    // Session maintenance had work due that its deadline should already have
-    // run, and the relay-config retry had no deadline (mdk#3265).
-    WatchdogMissedWakeSessionMaintenance => "watchdog_missed_wake_session_maintenance",
-    WatchdogMissedWakeRelayConfig => "watchdog_missed_wake_relay_config",
     WorkerPresentationPass => "worker_presentation_pass",
     WorkerAvatarPass => "worker_avatar_pass",
     WorkerAttachmentPass => "worker_attachment_pass",

@@ -32,22 +32,29 @@ fn in_flight(runtime: &MarmotAppRuntime, operation: RuntimeOp) -> bool {
         .any(|snapshot| snapshot.operation == operation && snapshot.in_flight > 0)
 }
 
-/// Moves the worker's clock on by one 15 s tick and waits until the tick
-/// ran and no maintenance run is in flight.
+/// Moves the worker's clock on by 15 s through a paused clock barrier so
+/// ready timers drain before any command can enter the biased `select!`, then
+/// fences on the worker and waits until no maintenance run is in flight.
 async fn idle_tick(runtime: &MarmotAppRuntime) {
-    let ticks = completed(runtime, RuntimeOp::WorkerMaintenance);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(15)).await;
+    // Park on strictly later paused timers so Tokio's current-thread scheduler
+    // drains every worker timer due at or before +15 s (including timers
+    // rounded up by Tokio's 1 ms timer wheel) before resuming or sending a
+    // round-trip command.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
     tokio::time::resume();
+    crate::worker_fences::worker_round_trip(runtime, "alice")
+        .await
+        .expect("worker round trip after clock advance");
     tokio::time::timeout(Duration::from_secs(60), async {
-        while completed(runtime, RuntimeOp::WorkerMaintenance) == ticks
-            || in_flight(runtime, RuntimeOp::WorkerMaintenanceDue)
-        {
+        while in_flight(runtime, RuntimeOp::WorkerMaintenanceDue) {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("an idle tick completes");
+    .expect("any triggered maintenance completes");
 }
 
 /// Starts `runtime`'s accounts, lets their startup maintenance settle, then

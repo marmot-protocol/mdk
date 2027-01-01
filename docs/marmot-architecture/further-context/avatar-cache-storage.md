@@ -109,7 +109,8 @@ upgrade demand. Registrations are capped at 2,048.
 The basic bind/read APIs still do not imply download demand.
 
 After its existing startup path, the account worker wakes acquisition on presentation work signals, committed
-presentation maintenance, media completion and the existing 15-second maintenance tick. Bounded bootstrap/identity
+presentation maintenance, media completion and the avatar pass's own durable schedule (15 s retry while owed or the
+next persisted retry/refresh deadline). Bounded bootstrap/identity
 batches yield between passes. Empty bootstrap and no-due-job probes are read-only and acquire no write transaction.
 Downloads reuse the four shared media permits, completion channel and worker-lifetime cancellation, while always
 leaving one permit free for foreground media. Results hold capacity through publication. Each attempt

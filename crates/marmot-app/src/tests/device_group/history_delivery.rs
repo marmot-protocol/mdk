@@ -2344,7 +2344,7 @@ async fn pq_device_group_uses_mlkem768_history_keys_and_delivers_22_kib_inline_o
 /// `HistoryDispatch` ran at startup (because a local `bring_history` settings
 /// edit was still pending recovery) must wake `HistoryDispatch` immediately
 /// once `send_owed_history_deliveries` records `blossom_due_at`, without
-/// relying on the 15 s watchdog or backup-eligibility changes
+/// relying on the removed 15 s watchdog or backup-eligibility changes
 /// (mdk#2923, mdk#3265).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deferred_blossom_history_admission_wakes_settled_worker() {
@@ -2398,7 +2398,7 @@ async fn deferred_blossom_history_admission_wakes_settled_worker() {
     // schedule (`found_off == None`), and sleeps on the 24 h wall deadline.
     // `SessionMaintenance` then recovers the lost settings edit and calls
     // `send_history_delivery_by_blossom`; its wake must immediately run
-    // `HistoryDispatch` and upload the blob without tripping the watchdog.
+    // `HistoryDispatch` and upload the blob without any watchdog tick.
     let (runtime, _events) = start_observed_runtime(&phone_app).await;
     tokio::time::timeout(Duration::from_secs(30), async {
         while !unsent(&phone_storage).is_empty() {
@@ -2411,19 +2411,6 @@ async fn deferred_blossom_history_admission_wakes_settled_worker() {
         blossom.blobs.lock().unwrap().len(),
         1,
         "deferred Blossom upload must reach Blossom immediately"
-    );
-    let missed = runtime
-        .app_performance_snapshot()
-        .runtime_operations
-        .into_iter()
-        .find(|s| {
-            s.operation == crate::RuntimePerformanceOperation::WatchdogMissedWakeHistoryDispatch
-        })
-        .expect("watchdog op")
-        .completed;
-    assert_eq!(
-        missed, 0,
-        "deferred Blossom admission must wake HistoryDispatch without tripping watchdog"
     );
     runtime.shutdown().await;
 }

@@ -220,6 +220,45 @@ impl Drop for ProbeGuard {
     }
 }
 
+/// Counts account-worker loop turns recorded via [`record_turn`] for one
+/// account until dropped.
+pub(in crate::runtime) struct TurnObserver {
+    _guard: ProbeGuard,
+    probe: Arc<Probe>,
+}
+
+impl TurnObserver {
+    pub(in crate::runtime) fn install(account_id_hex: String) -> Self {
+        let probe = Arc::new(Probe {
+            observations: Mutex::new(Vec::new()),
+            tail_barrier: Mutex::new(None),
+            tail_delay: Duration::ZERO,
+            recovery_busy: std::sync::atomic::AtomicBool::new(false),
+            before_look: Mutex::new(None),
+            before_send: Mutex::new(None),
+            last_pass: std::sync::atomic::AtomicBool::new(false),
+        });
+        PROBES
+            .lock()
+            .unwrap()
+            .insert(account_id_hex.clone(), probe.clone());
+        Self {
+            _guard: ProbeGuard(account_id_hex),
+            probe,
+        }
+    }
+
+    pub(in crate::runtime) fn turns(&self) -> usize {
+        self.probe
+            .observations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|obs| matches!(obs, Observation::Turn { .. }))
+            .count()
+    }
+}
+
 fn queue_archive(
     commands: &WorkerCommands,
     group: &GroupId,

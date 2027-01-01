@@ -179,7 +179,7 @@ Read the module `AGENTS.md` matching the files you edit (module paths inside the
   reaction and reads the store before any runtime starts (mdk#2345). Tests that wait on a live timeline must match the
   exact expected state: a timeline also carries its own account's changes, so "any reaction" can match a stale one.
 - Keep legacy message-format promotion after account readiness and bounded to
-  one small transaction per steady-state maintenance tick. Log aggregate
+  one small transaction per scheduled batch. Log aggregate
   progress only, retry transient contention, and halt durable decode failures
   without disabling legacy reads.
 - Do not print or log account ids, group ids, relay URLs, message ids, pubkeys, payloads, ciphertext, plaintext, or key
