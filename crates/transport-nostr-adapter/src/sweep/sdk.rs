@@ -386,7 +386,8 @@ impl SdkSweepRelay {
                 .await;
             let filled = matches!(
                 &reply,
-                SliceReply::Answered { received, .. } if *received >= page && *received != usize::MAX
+                SliceReply::Answered { received, .. }
+                    if *received >= page && (budget.is_none() || *received != usize::MAX)
             );
             if !filled {
                 return self.carried(&relay, finite, reply, took, usize::MAX);
@@ -433,12 +434,19 @@ impl SdkSweepRelay {
                 remaining_budget,
             )
             .await;
+        // Skip slow-page conversion and relay page hint recording when the
+        // retry limit was clamped by the local slice allowance: filling a
+        // locally reduced page is budget exhaustion, not a slow relay cap.
         let reply = self.carried(
             &relay,
             finite,
             reply,
             took,
-            if whole { usize::MAX } else { retry_full },
+            if whole || retry_clamped {
+                usize::MAX
+            } else {
+                retry_full
+            },
         );
         apply_clamped_more(reply, retry_limit, retry_clamped)
     }

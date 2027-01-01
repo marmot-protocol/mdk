@@ -302,6 +302,16 @@ impl SweepRelay for Metered<'_> {
         if hit_clamped {
             budget.cancel.cancel();
         }
+        if budget.cancel.is_cancelled() && matches!(&reply, SliceReply::Answered { more: true, .. })
+        {
+            // An unproven `more: true` reply that spent the remaining local
+            // allowance cancels cleanly before `run_sweep` can halve
+            // `cursor.delta` or enter `saturated_second`, so settlement maps
+            // to `Unanswered` and refunds the hourly attempt without narrowing
+            // the next turn.
+            tokio::task::yield_now().await;
+            return SliceReply::Partial(Vec::new());
+        }
         reply
     }
 

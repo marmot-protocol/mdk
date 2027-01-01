@@ -3374,6 +3374,295 @@ async fn a_budgeted_slice_applies_remaining_allowance_across_remembered_page_and
     fixture.sdk.shutdown().await;
 }
 
+/// An unbudgeted remembered-page probe cut by a local byte or item limit must
+/// still clear the stale remembered page hint and retry with the full slice
+/// limit, so the sweep does not split windows on a stale hint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unbudgeted_cut_remembered_page_probe_clears_the_hint_and_retries_full_limit() {
+    let fixture = Fixture::new().await;
+    let (events, one) = uniform_events(40, |n| T0 + n as u64 * DAY / 40);
+    fixture.store(&events).await;
+    let throttle_bps = (one as f64 / Duration::from_millis(100).as_secs_f64()) as u64;
+    let relay = slow_relay(&fixture);
+
+    fixture.limit.throttle(throttle_bps);
+    let page = loop {
+        match relay.fetch_slice(day_query()).await {
+            SliceReply::Busy => {}
+            SliceReply::Partial(got) => break got.len(),
+            other => panic!("expected partial reply to establish remembered page, got {other:?}"),
+        }
+    };
+    assert!(
+        (3..30).contains(&page),
+        "expected remembered page between 3 and 29, got {page}"
+    );
+    fixture.limit.throttle(u64::MAX);
+
+    // An unbudgeted call whose remembered-page probe hits `ByteLimit` must
+    // clear the stale hint and immediately retry with the full limit (500).
+    let tight_relay = slow_relay(&fixture).with_reply_max_bytes((2 * one) as usize);
+    let reqs_before = fixture.limit.stats().req_log.len();
+    let reply = loop {
+        match tight_relay.fetch_slice(day_query()).await {
+            SliceReply::Busy => {}
+            reply => break reply,
+        }
+    };
+    assert!(
+        matches!(
+            &reply,
+            SliceReply::Answered { events, received: usize::MAX, more: true } if events.is_empty()
+        ),
+        "tight byte-capped unbudgeted slice must still report cut: {reply:?}"
+    );
+    let cut_limits: Vec<u64> = fixture.limit.stats().req_log[reqs_before..]
+        .iter()
+        .map(|req| req.limit.unwrap())
+        .collect();
+    assert_eq!(
+        cut_limits,
+        vec![page as u64, 500],
+        "unbudgeted cut remembered-page probe must clear the hint and retry with the full limit"
+    );
+
+    // The next unbudgeted request goes straight to the full limit (500) with no
+    // stale remembered-page probe ahead of it.
+    let reqs_after_cut = fixture.limit.stats().req_log.len();
+    let whole = loop {
+        match relay.fetch_slice(day_query()).await {
+            SliceReply::Busy => {}
+            reply => break reply,
+        }
+    };
+    assert!(
+        matches!(
+            &whole,
+            SliceReply::Answered {
+                received: 40,
+                more: false,
+                ..
+            }
+        ),
+        "expected full slice answer after clearing hint, got {whole:?}"
+    );
+    let next_limits: Vec<u64> = fixture.limit.stats().req_log[reqs_after_cut..]
+        .iter()
+        .map(|req| req.limit.unwrap())
+        .collect();
+    assert_eq!(
+        next_limits,
+        vec![500],
+        "next request after an unbudgeted cut probe must use the full limit directly"
+    );
+
+    fixture.sdk.shutdown().await;
+}
+
+/// After a quick remembered-page probe spends part of an explicit slice
+/// allowance, a slow reply that fills the locally reduced retry limit must
+/// return an unproven `Answered { more: true }` (not `Partial`) and skip
+/// recording a relay page hint; a genuine unclamped slow retry still returns
+/// `Partial` and records the relay page hint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_budget_clamped_slow_retry_after_remembered_probe_skips_page_hint_and_partial() {
+    let fixture = Fixture::new().await;
+    let (events, one) = uniform_events(200, |n| T0 + n as u64 * DAY / 200);
+    fixture.store(&events).await;
+    let throttle_bps = (one as f64 / Duration::from_millis(100).as_secs_f64()) as u64;
+    let frame_bytes = (one + 45) as f64;
+    let relay = slow_relay(&fixture);
+    let empty_query = SliceQuery {
+        since: T0 - 2,
+        until: T0 - 1,
+        ..day_query()
+    };
+
+    let establish_remembered_page = async || {
+        fixture.limit.throttle(throttle_bps);
+        let page = loop {
+            match relay.fetch_slice(day_query()).await {
+                SliceReply::Busy => {}
+                SliceReply::Partial(got) => break got.len(),
+                other => {
+                    panic!("expected partial reply to establish remembered page, got {other:?}")
+                }
+            }
+        };
+        assert!(
+            (3..30).contains(&page),
+            "expected remembered page between 3 and 29, got {page}"
+        );
+        // Drain leftover frames from the cut partial reply on an empty range
+        // (`received == 0 < page`), keeping the remembered page hint intact.
+        fixture.limit.throttle(u64::MAX);
+        loop {
+            match relay.fetch_slice(empty_query).await {
+                SliceReply::Busy => {}
+                SliceReply::Answered {
+                    received: 0,
+                    more: false,
+                    ..
+                } => break,
+                other => panic!("expected empty drain answer, got {other:?}"),
+            }
+        }
+        let _ = relay.take_fetched_bytes();
+        let _ = relay.take_fetched_events();
+        page
+    };
+
+    // 1. Clamped retry after quick remembered-page probe: initial allowance
+    //    exceeds `query.limit` (`page + retry_events > retry_events + 2`), and
+    //    the quick probe shrinks remaining events below `query.limit`. The slow
+    //    retry fills this locally reduced limit (`retry_events`) and must
+    //    return `Answered { more: true }` without recording a relay page hint.
+    let page = establish_remembered_page().await;
+    let retry_events = page * 5;
+    let clamped_query = SliceQuery {
+        limit: Some((retry_events + 2) as u32),
+        ..day_query()
+    };
+    let paced_bps = ((page as f64 * frame_bytes) / 0.16) as u64;
+    fixture.limit.throttle(paced_bps);
+    let reqs_before = fixture.limit.stats().req_log.len();
+    let reply = loop {
+        match relay
+            .fetch_slice_with_budget(
+                clamped_query,
+                SliceBudget {
+                    max_events: (page + retry_events) as u64,
+                    max_bytes: u64::MAX,
+                },
+            )
+            .await
+        {
+            SliceReply::Busy => {}
+            reply => break reply,
+        }
+    };
+    assert!(
+        matches!(
+            &reply,
+            SliceReply::Answered { events, received, more: true }
+                if events.len() == retry_events && *received == retry_events
+        ),
+        "slow budget-clamped retry must stay Answered(more=true), not Partial: {reply:?}"
+    );
+    let retry_limits: Vec<u64> = fixture.limit.stats().req_log[reqs_before..]
+        .iter()
+        .map(|req| req.limit.unwrap())
+        .collect();
+    assert_eq!(
+        retry_limits,
+        vec![page as u64, retry_events as u64],
+        "expected quick remembered-page probe followed by budget-clamped retry"
+    );
+    assert_eq!(relay.take_fetched_events(), (page + retry_events) as u64);
+    assert_eq!(
+        relay.take_fetched_bytes(),
+        (page + retry_events) as u64 * one
+    );
+
+    // No relay page hint was recorded, so the next unbudgeted request uses the
+    // full limit (500) directly.
+    fixture.limit.throttle(u64::MAX);
+    let reqs_after = fixture.limit.stats().req_log.len();
+    let whole = loop {
+        match relay.fetch_slice(day_query()).await {
+            SliceReply::Busy => {}
+            reply => break reply,
+        }
+    };
+    assert!(
+        matches!(
+            &whole,
+            SliceReply::Answered {
+                received: 200,
+                more: false,
+                ..
+            }
+        ),
+        "expected full slice answer after budget-clamped retry, got {whole:?}"
+    );
+    let next_limits: Vec<u64> = fixture.limit.stats().req_log[reqs_after..]
+        .iter()
+        .map(|req| req.limit.unwrap())
+        .collect();
+    assert_eq!(
+        next_limits,
+        vec![500],
+        "budget-clamped slow retry must not store a relay page hint"
+    );
+
+    // 2. Genuine unclamped slow retry (`rem.max_events == query.limit`): must
+    //    still return `Partial` and record the relay page hint (`2 * retry_events`).
+    let page = establish_remembered_page().await;
+    let retry_events = page * 5;
+    let unclamped_query = SliceQuery {
+        limit: Some(retry_events as u32),
+        ..day_query()
+    };
+    let paced_bps = ((page as f64 * frame_bytes) / 0.16) as u64;
+    fixture.limit.throttle(paced_bps);
+    let reqs_before = fixture.limit.stats().req_log.len();
+    let reply = loop {
+        match relay
+            .fetch_slice_with_budget(
+                unclamped_query,
+                SliceBudget {
+                    max_events: (page + retry_events) as u64,
+                    max_bytes: u64::MAX,
+                },
+            )
+            .await
+        {
+            SliceReply::Busy => {}
+            reply => break reply,
+        }
+    };
+    assert!(
+        matches!(&reply, SliceReply::Partial(events) if events.len() == retry_events),
+        "genuine unclamped slow retry must still return Partial: {reply:?}"
+    );
+    let retry_limits: Vec<u64> = fixture.limit.stats().req_log[reqs_before..]
+        .iter()
+        .map(|req| req.limit.unwrap())
+        .collect();
+    assert_eq!(retry_limits, vec![page as u64, retry_events as u64]);
+
+    fixture.limit.throttle(u64::MAX);
+    let reqs_after = fixture.limit.stats().req_log.len();
+    let whole = loop {
+        match relay.fetch_slice(day_query()).await {
+            SliceReply::Busy => {}
+            reply => break reply,
+        }
+    };
+    assert!(
+        matches!(
+            &whole,
+            SliceReply::Answered {
+                received: 200,
+                more: false,
+                ..
+            }
+        ),
+        "expected full slice answer after unclamped slow retry, got {whole:?}"
+    );
+    let next_limits: Vec<u64> = fixture.limit.stats().req_log[reqs_after..]
+        .iter()
+        .map(|req| req.limit.unwrap())
+        .collect();
+    assert_eq!(
+        next_limits.first(),
+        Some(&((retry_events * 2) as u64)),
+        "genuine unclamped slow retry must still record the doubled relay page hint: {next_limits:?}"
+    );
+
+    fixture.sdk.shutdown().await;
+}
+
 /// The relay's own cap reached slowly is no different: the events are kept and
 /// their times narrow the next slice, where halving alone would take a request
 /// for each step.
