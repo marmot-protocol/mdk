@@ -91,23 +91,12 @@ impl MarmotAppRuntime {
         &self,
         account_ref: &str,
     ) -> Result<crate::AccountRelayHealth, AppError> {
-        self.shared.lifecycle().ensure_running()?;
-        let account = self.accounts.resolve(account_ref)?;
-        let checks = self
-            .accounts
-            .relay_check_snapshot(&account.account_id_hex)
-            .await;
-        let mut health = self
+        let (account, checks) = self.resolve_account_relay_checks(account_ref).await?;
+        let health = self
             .accounts
             .app
             .account_relay_health(&account.label, &checks)?;
-        let liveness = self.account_relay_liveness(&account.label).await?;
-        for row in &mut health.rows {
-            if let Ok(index) = liveness.binary_search_by(|current| current.url.cmp(&row.url)) {
-                row.liveness = liveness[index].status;
-            }
-        }
-        Ok(health)
+        self.attach_relay_liveness(&account.label, health).await
     }
 
     /// Check whether the account's allowed inbox and NIP-65 relays are
@@ -155,34 +144,13 @@ impl MarmotAppRuntime {
         if kind.is_critical_kind() {
             return Err(AppError::RelayWarningNotDismissible);
         }
-        self.shared.lifecycle().ensure_running()?;
-        let account = self.accounts.resolve(account_ref)?;
-        let checks = self
-            .accounts
-            .relay_check_snapshot(&account.account_id_hex)
-            .await;
-        let before = self
-            .accounts
-            .app
-            .account_relay_health(&account.label, &checks)?;
-        self.accounts.app.dismiss_relay_warning(
-            &account.label,
-            kind,
-            affected_relays_fingerprint,
-            &checks,
-        )?;
-        let after_base = self
-            .accounts
-            .app
-            .account_relay_health(&account.label, &checks)?;
-        let changed = before.announced() != after_base.clone().announced();
-        self.notify_relay_health_after_dismissal_change(
-            &account.account_id_hex,
-            &account.label,
-            changed,
-        )
-        .await;
-        self.attach_relay_liveness(&account.label, after_base).await
+        self.apply_relay_warning_dismissal_change(account_ref, |label, checks| {
+            self.accounts
+                .app
+                .dismiss_relay_warning(label, kind, affected_relays_fingerprint, checks)
+                .map(|_| ())
+        })
+        .await
     }
 
     /// Clear all dismissed (snoozed) relay warnings for `account_ref`,
@@ -193,31 +161,10 @@ impl MarmotAppRuntime {
         &self,
         account_ref: &str,
     ) -> Result<crate::AccountRelayHealth, AppError> {
-        self.shared.lifecycle().ensure_running()?;
-        let account = self.accounts.resolve(account_ref)?;
-        let checks = self
-            .accounts
-            .relay_check_snapshot(&account.account_id_hex)
-            .await;
-        let before = self
-            .accounts
-            .app
-            .account_relay_health(&account.label, &checks)?;
-        self.accounts
-            .app
-            .clear_dismissed_relay_warnings(&account.label)?;
-        let after_base = self
-            .accounts
-            .app
-            .account_relay_health(&account.label, &checks)?;
-        let changed = before.announced() != after_base.clone().announced();
-        self.notify_relay_health_after_dismissal_change(
-            &account.account_id_hex,
-            &account.label,
-            changed,
-        )
-        .await;
-        self.attach_relay_liveness(&account.label, after_base).await
+        self.apply_relay_warning_dismissal_change(account_ref, |label, _| {
+            self.accounts.app.clear_dismissed_relay_warnings(label)
+        })
+        .await
     }
 
     /// Compute a pure local, consent-gated repair proposal for `account_ref`
@@ -229,12 +176,7 @@ impl MarmotAppRuntime {
         account_ref: &str,
         scope: crate::RelayRepairScope,
     ) -> Result<crate::RelayRepairProposal, AppError> {
-        self.shared.lifecycle().ensure_running()?;
-        let account = self.accounts.resolve(account_ref)?;
-        let checks = self
-            .accounts
-            .relay_check_snapshot(&account.account_id_hex)
-            .await;
+        let (account, checks) = self.resolve_account_relay_checks(account_ref).await?;
         Ok(self
             .accounts
             .app
@@ -257,12 +199,7 @@ impl MarmotAppRuntime {
         account_ref: &str,
         proposal: crate::RelayRepairProposal,
     ) -> Result<crate::RelayRepairApplyOutcome, AppError> {
-        self.shared.lifecycle().ensure_running()?;
-        let account = self.accounts.resolve(account_ref)?;
-        let checks = self
-            .accounts
-            .relay_check_snapshot(&account.account_id_hex)
-            .await;
+        let (account, checks) = self.resolve_account_relay_checks(account_ref).await?;
         let before = self
             .accounts
             .app
@@ -273,12 +210,8 @@ impl MarmotAppRuntime {
             .apply_account_relay_repair(&account.label, proposal, &checks)
             .await?;
         let changed = published || before.announced() != outcome.health.clone().announced();
-        self.notify_relay_health_after_dismissal_change(
-            &account.account_id_hex,
-            &account.label,
-            changed,
-        )
-        .await;
+        self.notify_relay_health_change(&account.account_id_hex, &account.label, changed)
+            .await;
         // Enriching with live pool liveness is best-effort once relay
         // publication has already been acknowledged: a concurrent shutdown or
         // transient local read failure must never discard confirmed outcomes.
@@ -299,6 +232,46 @@ impl MarmotAppRuntime {
         Ok(outcome)
     }
 
+    async fn resolve_account_relay_checks(
+        &self,
+        account_ref: &str,
+    ) -> Result<
+        (
+            marmot_account::AccountSummary,
+            crate::relay_health::CheckSnapshot,
+        ),
+        AppError,
+    > {
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.accounts.resolve(account_ref)?;
+        let checks = self
+            .accounts
+            .relay_check_snapshot(&account.account_id_hex)
+            .await;
+        Ok((account, checks))
+    }
+
+    async fn apply_relay_warning_dismissal_change(
+        &self,
+        account_ref: &str,
+        update: impl FnOnce(&str, &crate::relay_health::CheckSnapshot) -> Result<(), AppError>,
+    ) -> Result<crate::AccountRelayHealth, AppError> {
+        let (account, checks) = self.resolve_account_relay_checks(account_ref).await?;
+        let before = self
+            .accounts
+            .app
+            .account_relay_health(&account.label, &checks)?;
+        update(&account.label, &checks)?;
+        let after_base = self
+            .accounts
+            .app
+            .account_relay_health(&account.label, &checks)?;
+        let changed = before.announced() != after_base.clone().announced();
+        self.notify_relay_health_change(&account.account_id_hex, &account.label, changed)
+            .await;
+        self.attach_relay_liveness(&account.label, after_base).await
+    }
+
     async fn attach_relay_liveness(
         &self,
         account_label: &str,
@@ -313,7 +286,7 @@ impl MarmotAppRuntime {
         Ok(health)
     }
 
-    async fn notify_relay_health_after_dismissal_change(
+    async fn notify_relay_health_change(
         &self,
         account_id_hex: &str,
         account_label: &str,
