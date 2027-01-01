@@ -706,10 +706,21 @@ impl AppClient {
                 }
             }
         }
-        for group in terminal {
-            if !self.retire_terminal_group_recovery(&group) {
+        for group in &terminal {
+            if !self.retire_terminal_group_recovery(group) {
                 all_settled = false;
             }
+        }
+        // `LastHousekeepingState` tracks committed group writes across
+        // currently routed groups. Keep epoch-gap handoffs uncached when a
+        // non-terminal pending epoch-gap intent belongs to an unrouted group
+        // so a later `cgka_groups` advance on that group is still observed.
+        if all_settled
+            && inspected
+                .iter()
+                .any(|group| !terminal.contains(group) && !self.routing.has_group_route(group))
+        {
+            all_settled = false;
         }
         all_settled
     }

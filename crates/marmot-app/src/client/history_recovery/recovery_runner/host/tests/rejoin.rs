@@ -630,3 +630,133 @@ async fn settled_recovery_copies_cache_avoids_steady_state_group_reads_and_inval
     });
     assert_eq!((group_reads, copy_reads), (0, 0));
 }
+
+/// A same-connection `cgka_groups` rejoin write that commits after
+/// `prepare_debt_housekeeping` and before `run_debt_turn` finishes (for
+/// example while an in-flight background `debt_turn` yields across
+/// `recovery_runner_live_state(...).await`) must not be absorbed into
+/// `last_housekeeping`; otherwise the next `debt_turn` skips
+/// `settle_recovery_rejoins` and the rejoin notice is never raised.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_connection_rejoin_write_during_debt_turn_is_not_swallowed_by_housekeeping_cache() {
+    use super::super::RunnerHost as _;
+
+    let (_dir, _relay, app, mut client) = super::direct_client().await;
+    let group = super::empty_group(&mut client, "mid-turn-rejoin").await;
+    let storage = app.account_storage("alice").unwrap();
+    let ledger = storage.app_storage();
+    let now = unix_now_seconds();
+
+    let super::AccountRunner {
+        runner, mut turns, ..
+    } = client.build_recovery_runner().await;
+    let host = runner.host.clone();
+
+    // 1. Warm `last_housekeeping` and settle the initial copy (install_epoch 0).
+    super::serve_debt_turn(&host, &mut turns, &mut client).await;
+    let _ = client.history_recovery.take_recovery_copy_settled();
+    assert_eq!(
+        ledger.recovery_copy(group.as_slice()).unwrap(),
+        Some(RecoveryCopy::Settled(0))
+    );
+
+    // 2. Run a full `debt_turn` during which a same-connection `put_group`
+    //    writes a replacement Welcome copy after `prepare_debt_housekeeping`
+    //    has already run and before `run_debt_turn` finishes.
+    let mid_storage = storage.clone();
+    let mid_group = group.clone();
+    let host_mid = host.clone();
+    let mid_turn = tokio::spawn(async move {
+        host_mid
+            .debt_turn(None, move |_turn, _admission| {
+                let mut copy = mid_storage.get_group(&mid_group).unwrap();
+                copy.join_epoch = cgka_traits::EpochId(0);
+                copy.local_copy_install_epoch =
+                    cgka_traits::EpochId(copy.local_copy_install_epoch.0 + 1);
+                copy.local_copy_welcome_created_at =
+                    Some(cgka_traits::transport::Timestamp(now - 2 * HOUR));
+                mid_storage.put_group(&copy).unwrap();
+                Ok(())
+            })
+            .await
+            .expect("debt_turn served")
+            .expect("debt_turn ok");
+    });
+    turns.recv().await.unwrap().serve(&mut client).await;
+    mid_turn.await.unwrap();
+    assert_eq!(
+        ledger.recovery_copy(group.as_slice()).unwrap(),
+        Some(RecoveryCopy::Settled(0)),
+        "mid-turn write happened after prepare_debt_housekeeping"
+    );
+
+    // 3. The very next `debt_turn` must observe the changed group copy and
+    //    settle the rejoin instead of hitting a stale housekeeping cache.
+    super::serve_debt_turn(&host, &mut turns, &mut client).await;
+    assert_eq!(
+        ledger.recovery_copy(group.as_slice()).unwrap(),
+        Some(RecoveryCopy::Settled(1)),
+        "next debt_turn must settle the rejoin written during the prior turn"
+    );
+    assert!(
+        client.history_recovery.take_recovery_copy_settled(),
+        "settling the rejoin must mark recovery_copy_settled for host announcement"
+    );
+}
+
+/// `LastHousekeepingState` tracks committed writes across routed groups, so a
+/// non-terminal pending epoch-gap intent on an unrouted group must leave
+/// `ran_epoch_gap_handoffs = false`. Otherwise a subsequent `cgka_groups`
+/// transition on that unrouted group (without changing `routing_version`,
+/// `data_version`, or `notice_writes`) would be skipped on the next turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrouted_non_terminal_epoch_gap_stays_uncached_for_housekeeping() {
+    let (_dir, _relay, app, mut client) = super::direct_client().await;
+    let group = super::empty_group(&mut client, "unrouted-gap").await;
+    let storage = app.account_storage("alice").unwrap();
+    let ledger = storage.app_storage();
+    let mut record = storage.get_group(&group).unwrap();
+
+    ledger
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group.as_slice()),
+            stalled_epoch: record.epoch.0,
+        }])
+        .unwrap();
+    client.routing.replace_group_routes(&group, Vec::new());
+
+    let super::AccountRunner {
+        runner, mut turns, ..
+    } = client.build_recovery_runner().await;
+    let host = runner.host.clone();
+
+    super::serve_debt_turn(&host, &mut turns, &mut client).await;
+    let hk = host
+        .last_housekeeping
+        .lock()
+        .unwrap()
+        .expect("full debt turn populates base housekeeping");
+    assert!(
+        !hk.ran_epoch_gap_handoffs,
+        "unrouted non-terminal epoch-gap intent must keep ran_epoch_gap_handoffs = false"
+    );
+    assert_eq!(ledger.pending_epoch_backfill_intents().unwrap().len(), 1);
+
+    // Mark the unrouted group terminal on the same connection: neither
+    // `routed_max_committed`, `routing_version`, `data_version`, nor
+    // `notice_writes` moves, yet the next turn must re-scan and retire the gap.
+    record.removed = true;
+    storage.put_group(&record).unwrap();
+    super::serve_debt_turn(&host, &mut turns, &mut client).await;
+    assert!(
+        ledger.pending_epoch_backfill_intents().unwrap().is_empty(),
+        "next debt_turn must re-scan and retire the unrouted terminal group's epoch gap"
+    );
+    assert!(
+        host.last_housekeeping
+            .lock()
+            .unwrap()
+            .is_some_and(|hk| hk.ran_epoch_gap_handoffs),
+        "retiring the unrouted gap allows housekeeping to cache epoch-gap handoffs again"
+    );
+}
