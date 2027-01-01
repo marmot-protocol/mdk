@@ -3307,15 +3307,11 @@ impl NostrSdkRelayClient {
         // never attach whole-event `size_class` to content-only rejections so
         // `observe_too_large_failures` only learns whole-event bounds (mdk#5184).
         let relay_failure = |message: &str| {
-            let mut failure = relay_rejection_endpoint_failure(transport_endpoint.clone(), message);
-            if failure.rejection_category == Some(TransportEndpointRejectionCategory::TooLarge)
-                && nostr::message::MachineReadablePrefix::parse(message)
-                    .and_then(|prefix| classify_too_large_rejection(&prefix, message))
-                    == Some(TooLargeRejection::EventSize)
-            {
-                failure.size_class = Some(EventSizeClass::of_bytes(event.as_json().len()));
-            }
-            failure
+            relay_rejection_endpoint_failure_with_event_bytes(
+                transport_endpoint.clone(),
+                message,
+                Some(event.as_json().len()),
+            )
         };
         match &self.publication {
             SdkPublication::OpaqueClient => {
@@ -5147,15 +5143,30 @@ fn classify_too_large_rejection(
     })
 }
 
+#[cfg(test)]
 fn relay_rejection_endpoint_failure(
     endpoint: TransportEndpoint,
     relay_message: &str,
 ) -> TransportEndpointFailure {
+    relay_rejection_endpoint_failure_with_event_bytes(endpoint, relay_message, None)
+}
+
+fn relay_rejection_endpoint_failure_with_event_bytes(
+    endpoint: TransportEndpoint,
+    relay_message: &str,
+    event_bytes: Option<usize>,
+) -> TransportEndpointFailure {
     if let Some(prefix) = nostr::message::MachineReadablePrefix::parse(relay_message) {
-        let category = if classify_too_large_rejection(&prefix, relay_message).is_some() {
+        let too_large = classify_too_large_rejection(&prefix, relay_message);
+        let category = if too_large.is_some() {
             TransportEndpointRejectionCategory::TooLarge
         } else {
             map_relay_rejection_category(prefix)
+        };
+        let size_class = if too_large == Some(TooLargeRejection::EventSize) {
+            event_bytes.map(EventSizeClass::of_bytes)
+        } else {
+            None
         };
         // nostr-sdk also uses the generic `error:` prefix for local SDK/send
         // failures. Without a typed SDK distinction, that prefix is not proof
@@ -5190,7 +5201,7 @@ fn relay_rejection_endpoint_failure(
         };
         return TransportEndpointFailure {
             pre_send: false,
-            size_class: None,
+            size_class,
             required_pow_difficulty,
             endpoint,
             reason,
@@ -10678,26 +10689,36 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_rejection_is_not_retried() {
-        for (reason, category) in [
+        for (reason, category, expected_size_class) in [
             (
                 "invalid: event too large: 999999999",
                 TransportEndpointRejectionCategory::TooLarge,
+                Some(EventSizeClass::Under64Kib),
+            ),
+            (
+                "invalid: content too long",
+                TransportEndpointRejectionCategory::TooLarge,
+                None,
             ),
             (
                 "blocked: not allowed",
                 TransportEndpointRejectionCategory::Blocked,
+                None,
             ),
             (
                 "invalid: bad event",
                 TransportEndpointRejectionCategory::Invalid,
+                None,
             ),
             (
                 "pow: difficulty 30",
                 TransportEndpointRejectionCategory::Pow,
+                None,
             ),
             (
                 "restricted: members only",
                 TransportEndpointRejectionCategory::Restricted,
+                None,
             ),
         ] {
             let (endpoint, _, attempts) =
@@ -10714,10 +10735,8 @@ mod tests {
             );
             assert_eq!(failures[0].rejection_category, Some(category));
             assert_eq!(
-                failures[0].size_class,
-                (category == TransportEndpointRejectionCategory::TooLarge)
-                    .then_some(EventSizeClass::Under64Kib),
-                "bucket the locally signed event, never the relay's count"
+                failures[0].size_class, expected_size_class,
+                "bucket the locally signed event only for whole-event size refusals, never content-only or relay-reported counts"
             );
             assert_eq!(
                 attempts.lock().await.len(),
