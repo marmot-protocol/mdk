@@ -7084,12 +7084,10 @@ async fn account_runner_host_records_per_relay_recovery_failures_through_telemet
 async fn unchanged_unpaused_full_debt_turns_and_zero_release_steps_skip_rebuilds() {
     use crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on_with_clock;
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    thread_local! {
-        static FENCE_SELECTS: Cell<usize> = const { Cell::new(0) };
-        static GAP_SELECTS: Cell<usize> = const { Cell::new(0) };
-    }
+    static FENCE_SELECTS: AtomicUsize = AtomicUsize::new(0);
+    static GAP_SELECTS: AtomicUsize = AtomicUsize::new(0);
     fn trace_idle_reads(event: TraceEvent<'_>) {
         let TraceEvent::Stmt(_, sql) = event else {
             return;
@@ -7099,10 +7097,10 @@ async fn unchanged_unpaused_full_debt_turns_and_zero_release_steps_skip_rebuilds
             return;
         }
         if trimmed.contains("account_recovery_unit_fences") {
-            FENCE_SELECTS.with(|c| c.set(c.get() + 1));
+            FENCE_SELECTS.fetch_add(1, Ordering::Relaxed);
         }
         if trimmed.contains("account_recovery_epoch_gaps") {
-            GAP_SELECTS.with(|c| c.set(c.get() + 1));
+            GAP_SELECTS.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -7232,18 +7230,18 @@ async fn unchanged_unpaused_full_debt_turns_and_zero_release_steps_skip_rebuilds
         .unwrap();
     for delta in [1u64, 5] {
         clock.advance_secs(delta);
-        FENCE_SELECTS.with(|c| c.set(0));
-        GAP_SELECTS.with(|c| c.set(0));
+        FENCE_SELECTS.store(0, Ordering::Relaxed);
+        GAP_SELECTS.store(0, Ordering::Relaxed);
 
         serve_debt_turn(&host, &mut turns, &mut fixture.client).await;
 
         assert_eq!(
-            FENCE_SELECTS.with(Cell::get),
+            FENCE_SELECTS.load(Ordering::Relaxed),
             0,
             "unchanged unpaused full debt_turn after +{delta}s must not rebuild live_fences_snapshot"
         );
         assert_eq!(
-            GAP_SELECTS.with(Cell::get),
+            GAP_SELECTS.load(Ordering::Relaxed),
             0,
             "unchanged unpaused full debt_turn after +{delta}s must skip queue_epoch_gap_handoffs"
         );

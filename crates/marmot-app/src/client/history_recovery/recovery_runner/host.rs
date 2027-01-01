@@ -194,6 +194,26 @@ struct LastHousekeepingState {
     ran_epoch_gap_handoffs: bool,
 }
 
+impl LastHousekeepingState {
+    fn handoffs_match(
+        &self,
+        unhydrated_groups: usize,
+        quarantined_groups: usize,
+        pending_epoch_handoffs: usize,
+        data_version: i64,
+        engine_writes: Option<u64>,
+        notice_writes: Option<u64>,
+    ) -> bool {
+        self.ran_epoch_gap_handoffs
+            && self.unhydrated_groups == unhydrated_groups
+            && self.quarantined_groups == quarantined_groups
+            && self.pending_epoch_handoffs == pending_epoch_handoffs
+            && self.data_version == data_version
+            && Some(self.engine_writes) == engine_writes
+            && Some(self.notice_writes) == notice_writes
+    }
+}
+
 fn live_captures_hash(counts: &[super::LiveCount]) -> u64 {
     let mut total = 0u64;
     let mut entries = 0u64;
@@ -745,13 +765,14 @@ fn prepare_debt_housekeeping(
             post_prune_open.then(|| client.engine_storage.recovery_notice_write_count());
         let skip_queue_handoffs = base_matches
             && prev_hk.is_some_and(|prev| {
-                prev.ran_epoch_gap_handoffs
-                    && prev.unhydrated_groups == unhydrated_groups
-                    && prev.quarantined_groups == quarantined_groups
-                    && prev.pending_epoch_handoffs == pending_epoch_handoffs
-                    && prev.data_version == post_prune_dv
-                    && Some(prev.engine_writes) == post_prune_ew
-                    && Some(prev.notice_writes) == post_prune_nw
+                prev.handoffs_match(
+                    unhydrated_groups,
+                    quarantined_groups,
+                    pending_epoch_handoffs,
+                    post_prune_dv,
+                    post_prune_ew,
+                    post_prune_nw,
+                )
             })
             && !client.history_recovery.has_buffered_epoch_gap_arms();
         if skip_queue_handoffs {
@@ -777,13 +798,14 @@ fn prepare_debt_housekeeping(
     } else {
         base_matches
             && prev_hk.is_some_and(|prev| {
-                prev.ran_epoch_gap_handoffs
-                    && prev.unhydrated_groups == unhydrated_groups
-                    && prev.quarantined_groups == quarantined_groups
-                    && prev.pending_epoch_handoffs == hk_pending_handoffs
-                    && prev.data_version == hk_dv
-                    && Some(prev.engine_writes) == hk_ew
-                    && Some(prev.notice_writes) == hk_nw
+                prev.handoffs_match(
+                    unhydrated_groups,
+                    quarantined_groups,
+                    hk_pending_handoffs,
+                    hk_dv,
+                    hk_ew,
+                    hk_nw,
+                )
             })
     };
     // Discard the cache entry if a sibling DB connection committed during
