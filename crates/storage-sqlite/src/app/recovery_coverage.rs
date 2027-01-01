@@ -323,15 +323,11 @@ fn record_range(
 /// copy floor or reaches below it as single-second evidence.
 #[derive(Clone, Copy)]
 enum UncoverSpan {
-    /// A range from `since_seconds` through `until_seconds` (to the top when
-    /// `None`), clamped no lower than `reason` allows ([`copy_floor_tx`]).
-    /// With `reopen_settled`, settled history down to the clamped floor
-    /// reopens too.
-    Range {
-        since_seconds: u64,
-        until_seconds: Option<u64>,
+    /// From `floor_seconds` upward, clamped no lower than `reason` allows
+    /// ([`copy_floor_tx`]). Settled history reopens down to the clamped floor.
+    FromFloor {
+        floor_seconds: u64,
         reason: CopyFloorReason,
-        reopen_settled: bool,
     },
     /// Evidence (mdk#2660 row 11): exactly one second, for an event this
     /// device held or a relay showed it: a released receipt, or a staged row
@@ -398,8 +394,7 @@ pub(crate) fn reopen_goal(
 /// Un-cover `span` on `route`: its coverage there goes, its goal widens to it
 /// (reopening settled history for ranges that ask for it), and the un-cover
 /// log records it, which reopens retired spans it overlaps
-/// ([`crate::app::recovery_units::probe_on_uncover_tx`]). Writes nothing when
-/// clamping a range leaves no seconds. Evidence is one second, never a range:
+/// ([`crate::app::recovery_units::probe_on_uncover_tx`]). Evidence is one second:
 /// when that second lies below a rejoined copy's floor and below the route's
 /// goal, the widening also opens the seconds between it and the lower of the
 /// two, which lay outside the goal and were never owed, so they retire as
@@ -413,17 +408,12 @@ fn uncover_on_route_tx(
     now_seconds: u64,
 ) -> StorageResult<()> {
     let (since, until_seconds, reopen_settled, opened) = match span {
-        UncoverSpan::Range {
-            since_seconds,
-            until_seconds,
+        UncoverSpan::FromFloor {
+            floor_seconds,
             reason,
-            reopen_settled,
         } => {
-            let since = since_seconds.max(copy_floor_tx(conn, route, reason)?);
-            if until_seconds.is_some_and(|until| until < since) {
-                return Ok(());
-            }
-            (since, until_seconds, reopen_settled, None)
+            let since = floor_seconds.max(copy_floor_tx(conn, route, reason)?);
+            (since, None, true, None)
         }
         UncoverSpan::EvidenceSecond(second) => {
             let opened = evidence_opens_tx(conn, route, second)?;
@@ -736,11 +726,9 @@ pub(crate) fn uncover_route_relays_tx(
         conn,
         route,
         filter,
-        UncoverSpan::Range {
-            since_seconds: floor_seconds,
-            until_seconds: None,
+        UncoverSpan::FromFloor {
+            floor_seconds,
             reason,
-            reopen_settled: true,
         },
         now_seconds,
     )
@@ -2789,7 +2777,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_uncover_and_evidence_opens_respect_rejoin_floor() {
+    fn route_uncover_and_evidence_opens_respect_rejoin_floor() {
         let storage = SqliteAccountStorage::in_memory().unwrap();
         let app = storage.app_storage();
         let route = group(1);
@@ -2826,54 +2814,13 @@ mod tests {
             1_000,
         );
         let mark_before = app.recovery_coverage_mark().unwrap();
-        storage
-            .connection
-            .with_transaction(|| {
-                uncover_on_route_tx(
-                    &*storage.lock()?,
-                    &route,
-                    None,
-                    UncoverSpan::Range {
-                        since_seconds: 100,
-                        until_seconds: Some(400),
-                        reason: CopyFloorReason::Clamp,
-                        reopen_settled: false,
-                    },
-                    1_000,
-                )
-            })
-            .unwrap();
-        assert_eq!(app.recovery_coverage_goal(&route).unwrap(), None);
-        assert_eq!(app.recovery_coverage_mark().unwrap(), mark_before);
-        assert_eq!(
-            ranges(&app, &route, RELAY_A),
-            vec![(450, 700, RecoveryCoverageProof::Comparison)]
-        );
-
-        storage
-            .connection
-            .with_transaction(|| {
-                uncover_on_route_tx(
-                    &*storage.lock()?,
-                    &route,
-                    None,
-                    UncoverSpan::Range {
-                        since_seconds: 400,
-                        until_seconds: Some(600),
-                        reason: CopyFloorReason::Clamp,
-                        reopen_settled: false,
-                    },
-                    1_000,
-                )
-            })
+        app.uncover_recovery_coverage(std::slice::from_ref(&route), 400, CopyFloorReason::Clamp)
             .unwrap();
         assert_eq!(app.recovery_coverage_goal(&route).unwrap(), Some(500));
+        assert_ne!(app.recovery_coverage_mark().unwrap(), mark_before);
         assert_eq!(
             ranges(&app, &route, RELAY_A),
-            vec![
-                (450, 499, RecoveryCoverageProof::Comparison),
-                (601, 700, RecoveryCoverageProof::Comparison),
-            ]
+            vec![(450, 499, RecoveryCoverageProof::Comparison)]
         );
     }
 
