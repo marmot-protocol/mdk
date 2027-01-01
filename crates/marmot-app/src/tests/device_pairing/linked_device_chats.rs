@@ -3832,6 +3832,123 @@ async fn a_chat_busy_with_the_approving_devices_commit_waits_for_it() {
     assert_eq!(taken_from(&phone, &laptop), 1);
 }
 
+/// A device linked to an account with 25 chats reaches every one of them,
+/// although its first hand-off of private KeyPackages is lost, one chat's relay
+/// refuses the Add at first, and both devices restart partway. No chat gets
+/// the device twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_device_reaches_25_chats_across_a_lost_hand_off_a_refusal_and_a_restart() {
+    use crate::tests::canonical_membership::deliver_events;
+    use cgka_traits::TransportEndpointRejectionCategory::TooLarge;
+    const CHATS: usize = 25;
+    const STRICT: &str = "wss://strict.example";
+    let clock = crate::test_support::ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut laptop]) =
+        boxed(|| alice_devices_with_options::<2>(0, false, true, None, Some(clock.clone()))).await;
+    let refused = boxed(|| {
+        phone.client.create_group_with_options(
+            "refused",
+            &[],
+            AppCreateGroupOptions {
+                relays: Some(vec![STRICT.into()]),
+                ..AppCreateGroupOptions::default()
+            },
+        )
+    })
+    .await
+    .unwrap()
+    .operation
+    .expect("eligible fixture members");
+    let mut chats = chats(&mut phone, CHATS - 1).await;
+    chats.push(refused.clone());
+    let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    relay.refuse_publishes_of_kind_at(
+        transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
+        STRICT,
+        TooLarge,
+    );
+
+    // The laptop's first hand-off, several events, is lost. The phone gets
+    // the rest of what the laptop sent with it, which is all smaller.
+    let issued = |laptop: &Device| {
+        laptop
+            .client
+            .runtime
+            .issued_private_key_packages()
+            .unwrap()
+            .len()
+    };
+    for round in 0.. {
+        assert!(round < 5, "the laptop hands over its first KeyPackages");
+        pass_once(&relay, &mut [&mut phone]).await;
+        let before = issued(&laptop);
+        pass_once(&relay, &mut [&mut laptop]).await;
+        if issued(&laptop) > before {
+            break;
+        }
+    }
+    let mut sent = relay.published_events.lock().unwrap()[phone.cursor..].to_vec();
+    phone.cursor += sent.len();
+    sent.retain(|event| event.content.len() < 8_000);
+    deliver_events(&mut phone.client, &sent).await;
+    assert_eq!(held_from(&phone, &laptop), 0, "the hand-off is lost");
+
+    let on_laptop = |phone: &Device, laptop: &Device| {
+        chats
+            .iter()
+            .filter(|chat| leaves_of(phone, laptop, chat, &group) == 1)
+            .count()
+    };
+    let tries_at_strict = || {
+        relay
+            .attempted_routes()
+            .into_iter()
+            .filter(|(kind, endpoints)| {
+                *kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE
+                    && endpoints.iter().any(|endpoint| endpoint.0 == STRICT)
+            })
+            .count()
+    };
+    let tries_before = tries_at_strict();
+    let mut restarted = false;
+    let mut rounds = 0;
+    // The chat list decides when the refusing chat's turn comes, so wait for
+    // its refused Add too.
+    while on_laptop(&phone, &laptop) < CHATS - 1 || !restarted || tries_at_strict() == tries_before
+    {
+        rounds += 1;
+        assert!(
+            rounds <= 3 * CHATS,
+            "{} of {CHATS} chats after {rounds} rounds",
+            on_laptop(&phone, &laptop)
+        );
+        pass_once(&relay, &mut [&mut phone, &mut laptop]).await;
+        // Passes run seconds apart while chats are owed; only a new request
+        // for KeyPackages waits longer.
+        let waits_for_stock = held_from(&phone, &laptop) == 0;
+        clock.advance_secs(if waits_for_stock { 10 * 60 } else { 10 });
+        if !restarted && on_laptop(&phone, &laptop) > CHATS / 2 {
+            phone = reopen(phone).await;
+            laptop = reopen(laptop).await;
+            restarted = true;
+        }
+    }
+    assert_eq!(leaves_of(&phone, &laptop, &refused, &group), 0);
+
+    relay.stop_refusing_publishes();
+    clock.advance_secs(24 * 60 * 60);
+    passes_until(
+        &relay,
+        &mut [&mut phone, &mut laptop],
+        5,
+        "the laptop joins every chat",
+        |devices| chats.iter().all(|chat| joined(devices[1], chat)),
+    )
+    .await;
+    passes(&relay, &mut [&mut phone, &mut laptop], 2).await;
+    assert_eq!(on_laptop(&phone, &laptop), CHATS);
+}
+
 /// One pass adds the new device to at most `LINK_CHAT_ADDS_PER_PASS` chats,
 /// in the order the chat list shows them, and the next pass to the rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

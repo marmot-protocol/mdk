@@ -45,14 +45,14 @@ struct BlossomHttpGate {
     finished: tokio::sync::oneshot::Sender<()>,
 }
 
-pub(super) struct BlossomHttpHold {
+pub(in crate::tests) struct BlossomHttpHold {
     started: tokio::sync::oneshot::Receiver<()>,
     release: Option<std::sync::mpsc::Sender<()>>,
     finished: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl BlossomHttpHold {
-    pub(super) async fn entered(&mut self) {
+    pub(in crate::tests) async fn entered(&mut self) {
         (&mut self.started)
             .await
             .expect("the actual HTTP request reaches the server");
@@ -64,7 +64,7 @@ impl BlossomHttpHold {
 
     /// Release a held upload and wait until the server finishes storing the
     /// uploaded blob.
-    pub(super) async fn release_and_wait_stored(mut self) {
+    pub(in crate::tests) async fn release_and_wait_stored(mut self) {
         if let Some(release) = self.release.take() {
             let _ = release.send(());
         }
@@ -82,7 +82,7 @@ impl Drop for BlossomHttpHold {
 
 impl LocalBlossom {
     /// Hold the next genuine upload before the server accepts its bytes.
-    pub(super) fn hold_upload(&self) -> BlossomHttpHold {
+    pub(in crate::tests) fn hold_upload(&self) -> BlossomHttpHold {
         self.hold_request("")
     }
 
