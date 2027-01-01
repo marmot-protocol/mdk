@@ -50,7 +50,8 @@ composition at the convergence boundary:
 - outbound intents requested while convergence is syncing are queued (never published directly) and released only after
   queueing, while intents requested in a settled/stable state publish directly (`ConvergenceLifecycle.tla` owns the
   temporal freeze/settle transition itself),
-- three-branch candidate sets converge when one branch dominates both alternatives across pairwise derivations,
+- three-branch candidate sets converge when one branch dominates both alternatives across pairwise derivations. All
+  three part at one split; the model has no nested splits (see [Modeling Notes](#modeling-notes)),
 - reordered, duplicated, and delayed delivery after peeling must normalize all pending inputs before releasing candidate
   views to selection and never duplicate the logical pending input or app output/disposition emission,
 - late withheld commits published after the retained anchor are rejected when their rewind distance exceeds policy,
@@ -211,7 +212,14 @@ The derivation rules mirror the selector order:
 6. lower digest rank.
 
 Raw commit depth remains an input to effective depth and a diagnostic score field. It has no separate selector step:
-once effective depth and quorum status tie, raw depth is necessarily tied as well.
+once effective depth and quorum status tie, raw depth is necessarily tied as well. That holds while the sum does not
+saturate `u64`, which no v1 epoch reaches.
+
+These rules compare branches that part at one split, and every score class counts from that split. The engine settles
+nested splits from the latest to the oldest (`select_latest_split_first`), so its overall winner need not dominate every
+candidate directly and `three_branch_selection_requires_dominance` does not apply across splits. Rust owns that part:
+`nested_forks_settle_alike_from_every_replay_start` compares it with the independent reference model on generated commit
+trees.
 
 ## How Proofs Map To Tests
 

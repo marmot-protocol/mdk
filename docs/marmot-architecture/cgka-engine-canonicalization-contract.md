@@ -149,9 +149,9 @@ The replay output is the bridge into branch selection:
 
 ```text
 OpenMLS replay observations
-  -> materialized candidate { fork_epoch, tip_epoch, tip_digest, consumed refs }
-  -> BranchCandidate
-  -> convergence selector
+  -> materialized candidate { fork_epoch, tip_epoch, tip_digest, commit path, consumed refs }
+  -> BranchCandidate + commit path
+  -> convergence selector, latest split first
 ```
 
 The executable contract takes these materialized candidates as its input and builds no branch itself. Candidate metadata
@@ -381,8 +381,8 @@ CanonicalizationResult {
 }
 ```
 
-`selected_fork_epoch` is the fork epoch of the selected branch (the epoch it diverges from common history), or absent when
-no branch was selected. It is diagnostic only: the engine's post-settle reorg telemetry
+`selected_fork_epoch` is the fork epoch of the selected branch (the epoch the pass replayed it from, not the split its
+score counts from), or absent when no branch was selected. It is diagnostic only: the engine's post-settle reorg telemetry
 ([`relay-delivery-telemetry.md`](./relay-delivery-telemetry.md)) reads it to classify a settle as a forward advance or a
 reorg. It MUST NOT influence convergence or branch selection.
 

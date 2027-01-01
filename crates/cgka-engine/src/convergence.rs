@@ -83,6 +83,7 @@ pub struct BranchCandidate {
 }
 
 impl BranchCandidate {
+    /// Depth and witnesses, counted from `fork_epoch`.
     pub fn score(&self, policy: &ConvergencePolicy) -> BranchScore {
         // One grouping of the witnesses serves the quorum, its depth boost
         // and the witness score.
@@ -99,6 +100,17 @@ impl BranchCandidate {
             tip_committer: self.tip_committer.clone(),
             tip_digest: self.tip_digest,
         }
+    }
+
+    /// This branch as a split at `split_epoch` sees it. What it shares with
+    /// the other branches there is no evidence for one of them.
+    fn at_split(&self, split_epoch: u64) -> Self {
+        let mut branch = self.clone();
+        branch.fork_epoch = split_epoch;
+        branch
+            .app_witnesses
+            .retain(|witness| witness.epoch > split_epoch);
+        branch
     }
 }
 
@@ -127,6 +139,11 @@ pub fn is_branch_eligible(
     current_tip_epoch.saturating_sub(branch.fork_epoch) <= policy.max_rewind_commits
 }
 
+/// The best of the branches that part at one split, where `fork_epoch` is the
+/// epoch of that split. `select_latest_split_first` settles a whole pass.
+///
+/// Of candidates that tie on every rule, the last one wins. Two different tip
+/// commits never do: their digests differ.
 pub fn select_canonical_branch<'a>(
     current_tip_epoch: u64,
     candidates: &'a [BranchCandidate],
@@ -194,6 +211,11 @@ pub struct RuleEvaluation {
 }
 
 /// The full audit trace of a branch-selection decision.
+///
+/// For a whole pass, a candidate's `score` counts from the last split it was
+/// compared at, which is the one that dropped it unless it was selected, and
+/// `rule_trace` is the comparison at the oldest split. `fork_epoch` and
+/// `app_witnesses` stay those of the whole replayed branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BranchSelectionTrace {
     pub selected_branch_id: Option<String>,
@@ -205,7 +227,7 @@ pub struct BranchSelectionTrace {
 /// Select the canonical branch and capture an audit trace: per-candidate scores
 /// and eligibility, the ordered rule-by-rule comparison between the winner and
 /// the runner-up (marking the decisive rule), and the losing branches. The
-/// selection itself is identical to [`select_canonical_branch`].
+/// selection itself is identical to [`select_canonical_branch`], ties included.
 pub fn select_canonical_branch_traced(
     current_tip_epoch: u64,
     candidates: &[BranchCandidate],
@@ -292,6 +314,87 @@ pub fn select_canonical_branch_traced(
         rule_trace,
         losing_branch_ids,
     }
+}
+
+/// Select the canonical branch of a whole pass: settle the latest split among
+/// the eligible branches, keep its winner, and repeat with the next older split
+/// until one branch is left.
+///
+/// Each candidate comes with its commits from `fork_epoch` to its tip. All
+/// candidates of a pass are replayed from the same state, but which state that
+/// is differs between members. Counting from each split instead makes the
+/// winner independent of it: a branch that wins also wins every pass that no
+/// longer sees the older splits.
+pub(crate) fn select_latest_split_first(
+    current_tip_epoch: u64,
+    candidates: &[(&BranchCandidate, &[String])],
+    policy: &ConvergencePolicy,
+) -> BranchSelectionTrace {
+    let branches: Vec<BranchCandidate> = candidates
+        .iter()
+        .map(|(branch, _)| (*branch).clone())
+        .collect();
+    let mut trace = select_canonical_branch_traced(current_tip_epoch, &branches, policy);
+
+    let mut standing: Vec<(&BranchCandidate, &[String])> = candidates
+        .iter()
+        .copied()
+        .filter(|(branch, _)| is_branch_eligible(current_tip_epoch, branch, policy))
+        .collect();
+    // In path order, the branches that part at one split are neighbours.
+    standing.sort_by_key(|(_, commits)| *commits);
+    while let Some((start, shared)) = latest_split(&standing) {
+        let parting = 2 + standing[start + 1..]
+            .windows(2)
+            .take_while(|pair| shared_commits(pair) == shared)
+            .count();
+        let split = start..start + parting;
+        let compared: Vec<BranchCandidate> = standing[split.clone()]
+            .iter()
+            .map(|(branch, _)| branch.at_split(branch.fork_epoch.saturating_add(shared as u64)))
+            .collect();
+        let settled = select_canonical_branch_traced(current_tip_epoch, &compared, policy);
+        // A trace lists its candidates by branch id.
+        for at_split in settled.candidates {
+            if let Ok(index) = trace
+                .candidates
+                .binary_search_by(|candidate| candidate.branch_id.cmp(&at_split.branch_id))
+            {
+                trace.candidates[index].score = at_split.score;
+            }
+        }
+        trace.rule_trace = settled.rule_trace;
+        let winner = standing[split.clone()]
+            .iter()
+            .copied()
+            .find(|(branch, _)| Some(&branch.id) == settled.selected_branch_id.as_ref());
+        standing.splice(split, winner);
+    }
+
+    trace.selected_branch_id = standing.first().map(|(branch, _)| branch.id.clone());
+    trace.losing_branch_ids = trace
+        .candidates
+        .iter()
+        .map(|evaluation| evaluation.branch_id.clone())
+        .filter(|id| Some(id) != trace.selected_branch_id.as_ref())
+        .collect();
+    trace
+}
+
+/// The first of the neighbours that share the most commits, and how many.
+fn latest_split(standing: &[(&BranchCandidate, &[String])]) -> Option<(usize, usize)> {
+    standing
+        .windows(2)
+        .map(shared_commits)
+        .enumerate()
+        .min_by_key(|&(start, shared)| (std::cmp::Reverse(shared), start))
+}
+
+/// How many commits two neighbours share before they part.
+fn shared_commits(pair: &[(&BranchCandidate, &[String])]) -> usize {
+    std::iter::zip(pair[0].1, pair[1].1)
+        .take_while(|(a, b)| a == b)
+        .count()
 }
 
 /// Walk the `compare_scores` rules in order between the winner and runner-up,
@@ -767,5 +870,133 @@ mod tests {
             all_ineligible.losing_branch_ids,
             vec!["runner_up", "stale", "winner"]
         );
+    }
+
+    /// A branch of a pass that replayed from epoch 1: one letter per commit,
+    /// the last one also ranks the tip, and the epochs at which a witness
+    /// quorum voted.
+    fn replayed(path: &str, quorum_epochs: &[u64]) -> (BranchCandidate, Vec<String>) {
+        let witnesses = quorum_epochs
+            .iter()
+            .flat_map(|&epoch| {
+                b"ab".map(|sender| AppWitness {
+                    epoch,
+                    sender: vec![sender],
+                })
+            })
+            .collect();
+        let tip = *path.as_bytes().last().unwrap();
+        (
+            candidate(
+                path,
+                1,
+                1 + path.len() as u64,
+                CommitOrderingPriority::Ordinary,
+                tip,
+                tip,
+                witnesses,
+            ),
+            path.chars().map(String::from).collect(),
+        )
+    }
+
+    /// The trace of a pass at tip epoch 1, checked in both input orders.
+    fn settle(branches: &[(BranchCandidate, Vec<String>)]) -> BranchSelectionTrace {
+        let mut paths: Vec<(&BranchCandidate, &[String])> = branches
+            .iter()
+            .map(|(branch, commits)| (branch, commits.as_slice()))
+            .collect();
+        let policy = ConvergencePolicy::default();
+        let trace = select_latest_split_first(1, &paths, &policy);
+        paths.reverse();
+        assert_eq!(select_latest_split_first(1, &paths, &policy), trace);
+        trace
+    }
+
+    fn depths(trace: &BranchSelectionTrace) -> Vec<(&str, u64, u64)> {
+        trace
+            .candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.branch_id.as_str(),
+                    candidate.score.valid_commit_depth,
+                    candidate.score.effective_commit_depth,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn votes_on_a_shared_commit_count_for_no_branch() {
+        // Both late branches carry the quorum of their shared commit at epoch
+        // 2; only the short one has a quorum of its own at epoch 3.
+        let trace = settle(&[
+            replayed("r", &[]),
+            replayed("ts", &[2, 3]),
+            replayed("tlm", &[2]),
+        ]);
+        assert_eq!(trace.selected_branch_id.as_deref(), Some("ts"));
+        assert_eq!(trace.losing_branch_ids, ["r", "tlm"]);
+        // "tlm" lost at the split at epoch 2; "ts" went on to beat "r" at
+        // epoch 1, where its shared commit and votes are its own.
+        assert_eq!(depths(&trace), [("r", 1, 1), ("tlm", 2, 2), ("ts", 2, 3)]);
+        assert!(trace.candidates.iter().all(|c| c.fork_epoch == 1));
+        assert_eq!(trace.candidates[1].app_witnesses.len(), 2);
+        assert_eq!(trace.rule_trace.len(), 6);
+        assert!(trace.rule_trace[0].decisive);
+        assert_eq!(trace.rule_trace[0].winner_branch_id, "ts");
+        assert_eq!(trace.rule_trace[0].other_branch_id, "r");
+    }
+
+    #[test]
+    fn every_branch_of_a_split_is_compared_there_and_no_other() {
+        // Two splits at epoch 2 with three and two branches, below one at
+        // epoch 1. Lower letters win ties.
+        let trace = settle(&[
+            replayed("bx", &[]),
+            replayed("by", &[]),
+            replayed("bw", &[]),
+            replayed("cz", &[]),
+            replayed("cv", &[]),
+            replayed("a", &[]),
+        ]);
+        assert_eq!(trace.selected_branch_id.as_deref(), Some("cv"));
+        assert_eq!(
+            depths(&trace),
+            [
+                ("a", 1, 1),
+                ("bw", 2, 2),
+                ("bx", 1, 1),
+                ("by", 1, 1),
+                ("cv", 2, 2),
+                ("cz", 1, 1),
+            ]
+        );
+        assert_eq!(trace.rule_trace[0].other_branch_id, "bw");
+    }
+
+    #[test]
+    fn a_branch_that_ends_at_a_split_loses_to_one_that_goes_on() {
+        let trace = settle(&[replayed("t", &[2]), replayed("ts", &[2])]);
+        assert_eq!(trace.selected_branch_id.as_deref(), Some("ts"));
+        assert_eq!(depths(&trace), [("t", 0, 0), ("ts", 1, 1)]);
+    }
+
+    #[test]
+    fn a_branch_outside_the_horizon_takes_part_in_no_split() {
+        let (mut stale, commits) = replayed("tsu", &[]);
+        stale.fork_epoch = 0;
+        let fresh = replayed("ts", &[]);
+        let paths = [(&stale, commits.as_slice()), (&fresh.0, fresh.1.as_slice())];
+        let policy = ConvergencePolicy::default();
+        let trace = select_latest_split_first(6, &paths, &policy);
+        assert_eq!(trace.selected_branch_id.as_deref(), Some("ts"));
+        assert_eq!(trace.losing_branch_ids, ["tsu"]);
+        assert!(trace.rule_trace.is_empty());
+
+        let none = select_latest_split_first(7, &paths, &policy);
+        assert_eq!(none.selected_branch_id, None);
+        assert_eq!(none.losing_branch_ids, ["ts", "tsu"]);
     }
 }

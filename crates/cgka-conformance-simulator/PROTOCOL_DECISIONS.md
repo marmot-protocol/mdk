@@ -1,11 +1,11 @@
 # Convergence protocol decisions
 
 Verified against the adopted Marmot protocol at commit
-`4ad4ae21479c3f3fa9950c6fc4556a76941a62e1` (marmot#410).
+`1df4aa80485c80d02fe6958338e068f31b11c1a6` (marmot#575).
 
 1. Marmot v1 gives one bounded preparation opportunity to an already-queued,
-   admin-authorized local intent after a pass settles and before queued inbound
-   input alone starts another pass. It makes no administrative-progress
+   admin-authorized or same-account local intent after a pass settles and before
+   queued inbound input alone starts another pass. It makes no administrative-progress
    guarantee while valid selection-relevant input, including self-updates,
    continues without bound.
 2. The active policy is the implicit mandatory convergence-v1 baseline. There
@@ -15,6 +15,8 @@ Verified against the adopted Marmot protocol at commit
 3. A future change to selection, eligibility, retention, witness scoring,
    admissible input, or bounded-pass lifecycle semantics requires a new required
    app component and capability. Clients may not infer it from software version.
+   marmot#575 is not such a change: it corrects v1, whose text let clients with
+   the same branches select differently, to settle forks from the latest split.
 4. Engine resource, app scheduler, and input-acquisition constants are not
    protocol policy. They may change locally only when resource exhaustion stays
    fail-closed/retryable and the same closed retained input reaches the same

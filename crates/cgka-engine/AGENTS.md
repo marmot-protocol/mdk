@@ -91,7 +91,7 @@ Each module's top-level rustdoc is the source of truth; this is an index.
 | `bounded_id_set.rs` | Capacity-bounded FIFO caches (`seen_message_ids` / `sent_message_ids`, where durable `MessageRecord` stays authoritative; and per-group `capacity_refusal_cache`, strictly in-memory where eviction simply re-peels on the next redelivery) |
 | `wire_format.rs` | `PURE_PLAINTEXT_WIRE_FORMAT_POLICY` + `WIRE_FORMAT_POLICY_REVIEW_REQUIRED` grep marker |
 | `canonicalization.rs` | Executable post-peeling canonicalization-contract model |
-| `convergence.rs` | Candidate-state-graph deterministic branch selection |
+| `convergence.rs` | Candidate-state-graph deterministic branch selection. `select_latest_split_first` settles a pass and counts every score from the split being compared, never from the replay start (mdk#5127). `select_canonical_branch_traced` compares the branches of one split and is what the Lean oracle checks |
 | `convergence_input.rs` | Role-aware scheduling classification (commit edges, proposal deps, app witnesses); `PASS_OPENING_STATES`, `OUTBOUND_GATING_STATES` |
 | `convergence_clock.rs` | Injectable dual clock: monotonic for live scheduling, persisted wall clock for restart deadlines |
 | `distributed_convergence.rs` | Engine entry point for stored-message distributed convergence and its event emitters |

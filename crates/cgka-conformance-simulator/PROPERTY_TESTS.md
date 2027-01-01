@@ -31,6 +31,7 @@ model/production conversion helpers.
 | Same-id replay | 16 | 500 |
 | Upgrade publish lifecycle | 8 | 200 |
 | Independent reference differential | 256 | 256 |
+| Nested fork settlement | 2048 | 2048 |
 
 ## Properties
 
@@ -38,6 +39,12 @@ model/production conversion helpers.
 
 - Generates: two bounded selector candidates, witness sets, and a convergence policy from a fixed ChaCha seed.
 - Checks: the type-independent reference selector and production selector choose the same branch.
+
+### `nested_forks_settle_alike_from_every_replay_start`
+
+- Generates: a tree of up to nine commits with app messages at any of its epochs, from a fixed ChaCha seed.
+- Checks: production and the reference model select the same branch when replay starts at the root or at any state on the
+  selected branch's path, and that branch is at most the witness boost shorter than the longest one.
 - Why: an independently restated policy can detect selector drift without coupling expected behavior to production
   code.
 

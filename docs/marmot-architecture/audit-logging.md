@@ -891,7 +891,13 @@ Emitted when `select_canonical_branch` / canonicalization evaluates stored candi
 | `selected_branch_id` | Optional id of the selected branch. |
 | `selected_fork_epoch` | Optional fork epoch of the selected branch. |
 | `selected_tip_epoch` | Optional tip epoch of the selected branch. |
+| `decisive_rule` | Optional name of the rule that decided the last comparison, the one at the oldest split. |
 | `error_kinds` | Stable selector error tags reported by canonicalization, omitted when empty. |
+
+The selector settles the latest split first. A candidate's `score` counts from the last split it was compared at, which is
+the one that dropped it unless it was selected. That split is at `tip_epoch - valid_commit_depth`. The candidate's
+`fork_epoch` is the epoch the whole pass replayed from, and its `app_witnesses` include those before the split, which the
+score leaves out. Records from before mdk#5127 count every score from `fork_epoch`.
 
 `error_kinds` values:
 

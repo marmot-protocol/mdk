@@ -14,7 +14,7 @@ use cgka_conformance_simulator::reference_convergence::{
 fn adopted_v1_policy_identity_and_values_are_pinned() {
     assert_eq!(
         ADOPTED_MARMOT_CONVERGENCE_COMMIT,
-        "4ad4ae21479c3f3fa9950c6fc4556a76941a62e1"
+        "1df4aa80485c80d02fe6958338e068f31b11c1a6"
     );
     assert_eq!(
         ACTIVE_CONVERGENCE_POLICY_ID,

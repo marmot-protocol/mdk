@@ -127,6 +127,11 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     epoch's delivered ones for its sender's receive ratchet, and SQLite's content-filtered listing leaves out exactly
     what the engine's own projection of real messages would.
 
+- **File:** `engine/distributed_convergence/fork_epoch_scoring.rs`
+  - **Owns:** A late fork whose branches share commits after the replay start (mdk#5127): members that were online,
+    offline, retained an older losing rival or joined later settle alike, and trunk applications decide nothing. The
+    sealed-transport case is the simulator's `simulator/fork_epoch_scoring.rs`.
+
 - **File:** `engine/distributed_convergence/phantom_own_commit_branch.rs`
   - **Owns:** An own-commit checkpoint never restores after a sibling of the parent it was built on (mdk#2657): a
     parked own commit and the canonical rival at its epoch yield one branch per tip commit, and a pass whose tie

@@ -57,6 +57,8 @@ use tls_codec::Serialize as _;
 mod delivered_witnesses;
 #[path = "distributed_convergence/encrypted_media_source_secret.rs"]
 mod encrypted_media_source_secret;
+#[path = "distributed_convergence/fork_epoch_scoring.rs"]
+mod fork_epoch_scoring;
 #[path = "distributed_convergence/historical_application_sender.rs"]
 mod historical_application_sender;
 #[path = "distributed_convergence/phantom_own_commit_branch.rs"]

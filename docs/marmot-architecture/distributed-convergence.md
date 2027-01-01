@@ -187,6 +187,16 @@ eligible =
   current_tip_epoch - branch.fork_epoch <= max_rewind_commits
 ```
 
+`fork_epoch` is the epoch a pass replays its candidates from. It decides eligibility, never a score, because it differs
+between members: one that was offline, or still retains an older rival that lost, replays from further back than a member
+that joined later. Commits and app messages that branches share after it are no evidence for one of them.
+
+So a pass settles the latest split among the eligible branches first. It compares only the branches that part there,
+counting depth and witnesses from that split, keeps the winner, and repeats with the next older split until one branch is
+left (`select_latest_split_first`, mdk#5127). A branch that wins this way also wins for every member whose replay starts
+somewhere on its path. It is at most `max_witness_override_depth` commits shorter than the longest branch, but need not
+beat every other branch directly.
+
 Witness score counts distinct senders per epoch:
 
 ```text
@@ -205,7 +215,7 @@ effective_commit_depth =
   + (witness_quorum_met ? max_witness_override_depth : 0)
 ```
 
-Branches are compared in this order:
+The branches that part at one split are compared in this order:
 
 1. Higher `effective_commit_depth`.
 2. Witness quorum beats no quorum.
@@ -219,7 +229,8 @@ SelfRemove-only Commits and, in a group that requires `marmot.group.account-devi
 the committer's own account's leaves are `Ordinary`, whoever commits them.
 
 `valid_commit_depth` remains a score diagnostic and an input to effective depth. It has no separate comparison step:
-when effective depth and quorum status tie, raw depth is necessarily tied as well.
+when effective depth and quorum status tie, raw depth is necessarily tied as well, while the sum does not saturate
+`u64`, which no v1 epoch reaches.
 
 The conformance scenario
 `app_witness_score_beats_priority_after_depth_and_quorum_ties` pins the adjacency between rules 3 and 4.
@@ -228,10 +239,12 @@ The conformance scenario
 flowchart TD
     A["Message bag"] --> B["Build candidate states by MLS replay"]
     B --> C["Drop branches outside rewind horizon"]
-    C --> D["Count distinct app witnesses per epoch"]
+    C --> S["Take the latest split"]
+    S --> D["Count depth and distinct app witnesses per epoch from that split"]
     D --> E["Apply bounded quorum boost"]
     E --> F["Compare effective depth, quorum, witness score, priority, committer, digest"]
-    F --> G["Materialize selected branch"]
+    F -->|"branches left"| S
+    F -->|"one branch left"| G["Materialize selected branch"]
     F --> H["Park non-selected eligible branches; invalidate what cannot be revisited"]
 ```
 

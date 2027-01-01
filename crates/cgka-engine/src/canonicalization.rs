@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::convergence::{
     AppWitness, BranchCandidate, BranchSelectionTrace, ConvergencePolicy, ConvergencePolicyError,
-    is_branch_eligible, select_canonical_branch, select_canonical_branch_traced,
+    is_branch_eligible, select_latest_split_first,
 };
 use serde::{Deserialize, Serialize};
 
@@ -147,6 +147,8 @@ pub struct CanonicalizationInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MaterializedCandidate {
     pub branch: BranchCandidate,
+    /// The branch's commits from `branch.fork_epoch` to its tip, oldest first.
+    /// Selection finds the splits between branches in them.
     pub commit_message_ids: Vec<String>,
     pub consumed_proposal_ids: Vec<String>,
 }
@@ -356,30 +358,23 @@ pub(crate) fn canonicalize_with_shared_seen(
     if admit_app_witnesses {
         attach_app_witnesses(&mut candidates, &unique_messages, &input.policy);
     }
-    let branches: Vec<BranchCandidate> = candidates
+    let branches: Vec<(&BranchCandidate, &[String])> = candidates
         .values()
-        .map(|candidate| candidate.branch.clone())
+        .map(|candidate| (&candidate.branch, candidate.commit_message_ids.as_slice()))
         .collect();
-    let selected = select_canonical_branch(
+    let selection_trace = select_latest_split_first(
         input.state.current_tip_epoch,
         &branches,
         &input.policy.convergence,
-    )
-    .and_then(|branch| candidates.get(&branch.id));
-    let selection_trace = Some(select_canonical_branch_traced(
-        input.state.current_tip_epoch,
-        &branches,
-        &input.policy.convergence,
-    ));
-    let eligible_count = branches
+    );
+    let selected = selection_trace
+        .selected_branch_id
+        .as_ref()
+        .and_then(|id| candidates.get(id));
+    let eligible_count = selection_trace
+        .candidates
         .iter()
-        .filter(|branch| {
-            is_branch_eligible(
-                input.state.current_tip_epoch,
-                branch,
-                &input.policy.convergence,
-            )
-        })
+        .filter(|candidate| candidate.eligible)
         .count();
 
     let mut result = CanonicalizationResult {
@@ -405,7 +400,7 @@ pub(crate) fn canonicalize_with_shared_seen(
         errors: Vec::new(),
         #[cfg(feature = "test-conformance-snapshot")]
         replay_probe_count: 0,
-        selection_trace,
+        selection_trace: Some(selection_trace),
     };
 
     if selected.is_none() {

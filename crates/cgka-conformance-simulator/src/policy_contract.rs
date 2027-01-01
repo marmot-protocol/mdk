@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const ADOPTED_MARMOT_CONVERGENCE_COMMIT: &str = "4ad4ae21479c3f3fa9950c6fc4556a76941a62e1";
+pub const ADOPTED_MARMOT_CONVERGENCE_COMMIT: &str = "1df4aa80485c80d02fe6958338e068f31b11c1a6";
 pub const ACTIVE_CONVERGENCE_POLICY_ID: &str = "marmot-convergence-v1-implicit";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
