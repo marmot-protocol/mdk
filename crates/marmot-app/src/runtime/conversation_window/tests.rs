@@ -1309,6 +1309,57 @@ async fn draft_acceptance_cannot_erase_newer_edit_and_unrelated_signals_do_not_r
     f.close().await;
 }
 
+/// Removing an account or signing it out closes its windows before the worker
+/// stops, so a refresh during the teardown cannot end one with an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_teardown_closes_windows_before_its_worker_stops() {
+    for remove in [true, false] {
+        let f = Fixture::new(3).await;
+        let mut sub = f.open(ConversationOpenTarget::Latest, 3).await;
+        // Hold the teardown at the point where the worker has stopped.
+        let stopped = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        {
+            let mut workers = f.runtime.accounts.workers.lock().await;
+            let worker = workers.get_mut(&f.account).unwrap();
+            let running = std::mem::replace(&mut worker.handle, tokio::spawn(async {}));
+            let (stopped, resume) = (stopped.clone(), resume.clone());
+            worker.handle = tokio::spawn(async move {
+                let _ = running.await;
+                stopped.notify_one();
+                resume.notified().await;
+            });
+        }
+        let accounts = f.runtime.accounts.clone();
+        let teardown = tokio::spawn(async move {
+            if remove {
+                accounts.remove_account("alice").await
+            } else {
+                accounts.deactivate_account("alice").await
+            }
+        });
+        timeout(Duration::from_secs(5), stopped.notified())
+            .await
+            .unwrap();
+        f.add(3);
+        f.signal();
+        let end = timeout(Duration::from_secs(5), async {
+            loop {
+                match sub.recv().await {
+                    Ok(Some(_)) => {}
+                    end => return end,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        resume.notify_one();
+        teardown.await.unwrap().unwrap();
+        assert!(matches!(end, Ok(None)), "remove: {remove}");
+        f.close().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_worker_opens_and_shutdown_closes_window() {
     let f = Fixture::new(8).await;
@@ -1744,7 +1795,13 @@ async fn production_reconnect_backoff_keeps_conversation_captures_retryable() {
     ));
     let (respond, recovery) = oneshot::channel();
     commands
-        .try_send(LifecycleCommand::CatchUp { respond }.into())
+        .try_send(
+            LifecycleCommand::CatchUp {
+                respond,
+                background: false,
+            }
+            .into(),
+        )
         .unwrap();
     // Queue without yielding so capture is drained by the recovery coalesce arm.
     let response = capture();

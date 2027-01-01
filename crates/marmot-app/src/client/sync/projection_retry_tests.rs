@@ -1099,6 +1099,108 @@ async fn accepted_source_finalization_rolls_back_when_revival_conversion_fails()
     assert!(repaired.invalidation_status.is_none());
 }
 
+/// Alice's client in a group whose other member, Bob, has a push token.
+pub(crate) struct PushedGroup {
+    pub(crate) _dir: tempfile::TempDir,
+    pub(crate) relay: Arc<ScriptedPushRelayClient>,
+    pub(crate) app: MarmotApp,
+    pub(crate) client: AppClient,
+    pub(crate) group: GroupId,
+    alice: marmot_account::AccountSummary,
+}
+
+impl PushedGroup {
+    pub(crate) fn open() -> impl std::future::Future<Output = Self> {
+        crate::client::boxed(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let home = AccountHome::open(dir.path());
+            let alice = home.create_account("alice").unwrap();
+            let bob = home.create_account("bob").unwrap();
+            let relay = Arc::new(ScriptedPushRelayClient::default());
+            // Classical pin: the wake goes to a push v1 token; a `0x0020`
+            // group is push-v2-only (#4236).
+            let app = crate::tests::push_v1_app(dir.path()).with_test_relay_client(relay.clone());
+            crate::tests::remember_test_member_inbox(
+                &app,
+                &bob.account_id_hex,
+                "wss://relay.example",
+            );
+            let mut bob_client = app.client("bob").await.unwrap();
+            bob_client.sync().await.unwrap();
+            let mut client = app.client("alice").await.unwrap();
+            let group = client
+                .create_group("resumed push", &[&bob.account_id_hex])
+                .await
+                .unwrap()
+                .operation
+                .expect("eligible fixture members");
+            app.upsert_group_push_token(
+                "alice",
+                &crate::notifications::GroupPushTokenRecord {
+                    group_id_hex: hex::encode(group.as_slice()),
+                    member_id_hex: bob.account_id_hex.clone(),
+                    leaf_index: 1,
+                    platform: crate::notifications::PushPlatform::Apns,
+                    token_fingerprint: "resumed-peer".into(),
+                    server_pubkey_hex: bob.account_id_hex,
+                    relay_hint: Some("wss://relay.example".into()),
+                    encrypted_token: vec![1; crate::notifications::PUSH_ENCRYPTED_TOKEN_LEN],
+                    owner_ts: 1,
+                    owner_sig: String::new(),
+                    updated_at_ms: 1,
+                },
+            )
+            .unwrap();
+            Self {
+                _dir: dir,
+                relay,
+                app,
+                client,
+                group,
+                alice,
+            }
+        })
+    }
+}
+
+/// Have the group's accepted send still wait for a second relay.
+fn owe_second_relay(client: &AppClient, group: &GroupId, first_accepted: bool) {
+    let session = client.runtime.session();
+    let original = session
+        .outbound_fanouts_for_group(group)
+        .unwrap()
+        .into_iter()
+        .find(|fanout| fanout.application_message().is_some())
+        .unwrap();
+    let mut request = original.request().clone();
+    let cgka_traits::TransportPublishTarget::Group { endpoints, .. } = &mut request.target else {
+        panic!("group send")
+    };
+    endpoints.push(cgka_traits::TransportEndpoint(
+        "wss://second.example".into(),
+    ));
+    let mut partial = cgka_traits::OutboundFanout::stage(
+        request,
+        None,
+        Some(group.clone()),
+        original.created_at_ms(),
+    )
+    .unwrap();
+    partial
+        .set_application_message(original.application_message().unwrap().clone())
+        .unwrap();
+    partial
+        .record_published_message_id(original.outcome().message_id)
+        .unwrap();
+    if first_accepted {
+        partial.mark_target_accepted(0).unwrap();
+    }
+    session
+        .delete_outbound_fanout(original.message_id())
+        .unwrap();
+    session.put_outbound_fanout(&partial).unwrap();
+}
+
 /// A resumed accepted send owes its recipient wake after revival and checkpoint,
 /// including when either step has to finish on a later worker pass. It wakes
 /// members exactly when the same send would have: never for the agent's
@@ -1160,46 +1262,15 @@ async fn resumed_publication_wakes_after_revival_and_checkpoint() {
             if !matches!(case, "chat" | "poll") && fault != "none" {
                 continue;
             }
-            let dir = tempfile::tempdir().unwrap();
-            let home = AccountHome::open(dir.path());
-            let alice = home.create_account("alice").unwrap();
-            let bob = home.create_account("bob").unwrap();
-            let relay = Arc::new(ScriptedPushRelayClient::default());
-            // Classical pin: the wake goes to a push v1 token; a `0x0020`
-            // group is push-v2-only (#4236).
-            let app = crate::tests::push_v1_app(dir.path()).with_test_relay_client(relay.clone());
-            crate::tests::remember_test_member_inbox(
-                &app,
-                &bob.account_id_hex,
-                "wss://relay.example",
-            );
-            let mut bob_client = app.client("bob").await.unwrap();
-            bob_client.sync().await.unwrap();
-            let mut client = app.client("alice").await.unwrap();
-            let group = client
-                .create_group("resumed push", &[&bob.account_id_hex])
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members");
+            let PushedGroup {
+                _dir,
+                relay,
+                app,
+                mut client,
+                group,
+                alice,
+            } = PushedGroup::open().await;
             let group_hex = hex::encode(group.as_slice());
-            app.upsert_group_push_token(
-                "alice",
-                &crate::notifications::GroupPushTokenRecord {
-                    group_id_hex: group_hex.clone(),
-                    member_id_hex: bob.account_id_hex.clone(),
-                    leaf_index: 1,
-                    platform: crate::notifications::PushPlatform::Apns,
-                    token_fingerprint: "resumed-peer".into(),
-                    server_pubkey_hex: bob.account_id_hex,
-                    relay_hint: Some("wss://relay.example".into()),
-                    encrypted_token: vec![1; crate::notifications::PUSH_ENCRYPTED_TOKEN_LEN],
-                    owner_ts: 1,
-                    owner_sig: String::new(),
-                    updated_at_ms: 1,
-                },
-            )
-            .unwrap();
             if fault == "direct_acknowledgement" {
                 client.fail_next_published_app_message_acknowledgement = true;
                 let before = relay.published_event_ids().len();
@@ -1274,47 +1345,7 @@ async fn resumed_publication_wakes_after_revival_and_checkpoint() {
                 .unwrap();
             assert_eq!(effects.published_app_messages.len(), 1);
             if fault == "incomplete_fanout" {
-                let original = client
-                    .runtime
-                    .session()
-                    .outbound_fanouts_for_group(&group)
-                    .unwrap()
-                    .remove(0);
-                let mut request = original.request().clone();
-                let cgka_traits::TransportPublishTarget::Group { endpoints, .. } =
-                    &mut request.target
-                else {
-                    panic!("group send")
-                };
-                endpoints.push(cgka_traits::TransportEndpoint(
-                    "wss://second.example".into(),
-                ));
-                let mut partial = cgka_traits::OutboundFanout::stage(
-                    request,
-                    None,
-                    Some(group.clone()),
-                    original.created_at_ms(),
-                )
-                .unwrap();
-                partial
-                    .set_application_message(original.application_message().unwrap().clone())
-                    .unwrap();
-                partial
-                    .record_published_message_id(
-                        effects.published_app_messages[0].message_id.clone(),
-                    )
-                    .unwrap();
-                partial.mark_target_accepted(0).unwrap();
-                client
-                    .runtime
-                    .session()
-                    .delete_outbound_fanout(original.message_id())
-                    .unwrap();
-                client
-                    .runtime
-                    .session()
-                    .put_outbound_fanout(&partial)
-                    .unwrap();
+                owe_second_relay(&client, &group, true);
             }
             let before = relay.published_event_ids().len();
             let connection = fault_connection(&app);
@@ -1432,6 +1463,528 @@ async fn resumed_publication_wakes_after_revival_and_checkpoint() {
                 "retry must not duplicate a wake"
             );
         }
+    }
+}
+
+/// mdk#4827: a send accepted right before a crash still wakes its recipient
+/// once, also when the next worker crashes before the wake's first attempt.
+/// Once that attempt has ended, a further restart owes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_accepted_before_a_crash_hands_off_one_wake() {
+    let PushedGroup {
+        _dir,
+        relay,
+        app,
+        mut client,
+        group,
+        alice,
+    } = PushedGroup::open().await;
+    let event = cgka_traits::app_event::MarmotAppEvent::new(
+        &alice.account_id_hex,
+        unix_now_seconds(),
+        MARMOT_APP_EVENT_KIND_CHAT,
+        vec![],
+        "accepted before the crash",
+    );
+    client
+        .record_send_intent_projection(&group, &alice.account_id_hex, &event)
+        .unwrap();
+    client
+        .runtime
+        .send(cgka_traits::engine::SendIntent::AppMessage {
+            group_id: group.clone(),
+            payload: event.encode().unwrap(),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .await
+        .unwrap();
+    drop(client);
+    restarts_send_one_wake(&app, &relay, &group, WorkerPass::Convergence).await;
+}
+
+/// mdk#4827: a worker answers a send before the wake's first attempt. Until
+/// that attempt has ended, a crash leaves the wake to the next worker, and no
+/// pass of the same worker queues it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_after_the_answer_hands_off_one_wake() {
+    let PushedGroup {
+        _dir,
+        relay,
+        app,
+        mut client,
+        group,
+        ..
+    } = PushedGroup::open().await;
+    client.detach_push_triggers();
+    client.send(&group, b"answered").await.unwrap();
+    client
+        .advance_convergence_after_runtime_sync(&group)
+        .await
+        .unwrap();
+    assert_eq!(client.take_pending_push_wakes().len(), 1);
+    assert!(
+        !client.runtime.has_pending_outbound_fanouts(&group).unwrap(),
+        "a send that only owes its wake keeps no pass busy"
+    );
+    drop(client);
+    restarts_send_one_wake(&app, &relay, &group, WorkerPass::Convergence).await;
+}
+
+/// mdk#4827: the drain that a wake-only start runs on open, the one of any
+/// worker and maintenance resume an accepted send as well, and must hand off
+/// its wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_pass_hands_off_the_wake_of_a_resumed_send() {
+    for pass in [
+        WorkerPass::FrozenOpen,
+        WorkerPass::Drain,
+        WorkerPass::Maintenance,
+    ] {
+        let PushedGroup {
+            _dir,
+            relay,
+            mut app,
+            mut client,
+            group,
+            ..
+        } = PushedGroup::open().await;
+        client.detach_push_triggers();
+        client.send(&group, b"answered").await.unwrap();
+        drop(client);
+        if pass == WorkerPass::FrozenOpen {
+            app.inner_mut().config.cursor_persistence = CursorPersistence::Frozen;
+        }
+        restarts_send_one_wake(&app, &relay, &group, pass).await;
+    }
+}
+
+/// The pass in which a restarted worker resumes the send.
+#[derive(Clone, Copy, PartialEq)]
+enum WorkerPass {
+    Convergence,
+    FrozenOpen,
+    Drain,
+    Maintenance,
+}
+
+/// The next worker crashes before the owed wake, the one after it sends it.
+async fn restarts_send_one_wake(
+    app: &MarmotApp,
+    relay: &ScriptedPushRelayClient,
+    group: &GroupId,
+    pass: WorkerPass,
+) {
+    let accepted = relay.published_event_ids().len();
+    for (owed, sends) in [(1, false), (1, true), (0, true)] {
+        let mut worker = app.client("alice").await.unwrap();
+        worker.detach_push_triggers();
+        // A frozen open hydrates a group only for what arrives in it.
+        worker.runtime.ensure_group_hydrated(group).unwrap();
+        for _ in 0..2 {
+            match pass {
+                WorkerPass::Convergence => {
+                    worker.advance_convergence_after_runtime_sync(group).await
+                }
+                WorkerPass::FrozenOpen => worker.drain_worker_open_events().await,
+                WorkerPass::Drain => worker.drain_pending_session_events().await,
+                WorkerPass::Maintenance => {
+                    let resumed = worker.runtime.resume_outbound_fanouts().await.unwrap();
+                    worker.finish_maintenance_effects(&resumed).await.unwrap();
+                    worker
+                        .retry_pending_runtime_group_subscription_refresh()
+                        .await
+                        .map(|_| Default::default())
+                }
+            }
+            .unwrap();
+        }
+        let wakes = worker.take_pending_push_wakes();
+        assert_eq!(wakes.len(), owed);
+        assert!(
+            app.inner.unsent_push_wakes.is_closed(),
+            "`drain_push_wakes` waits for no wake of an earlier run"
+        );
+        if sends {
+            for wake in wakes {
+                let (wake, _) = wake.run(tokio_util::sync::CancellationToken::new()).await;
+                wake.end(&mut worker);
+            }
+        }
+    }
+    assert_eq!(relay.published_event_ids().len(), accepted + 1);
+    let mut last = app.client("alice").await.unwrap();
+    last.runtime.ensure_group_hydrated(group).unwrap();
+    let fanouts = last.runtime.outbound_fanouts_for_group(group).unwrap();
+    assert!(
+        fanouts
+            .iter()
+            .all(|fanout| fanout.application_message().is_none())
+    );
+}
+
+/// mdk#4827: a relay's copy of the account's own pending commit resumes the
+/// group's fanouts, also the one of an accepted send that a crash left without
+/// its wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_echo_hands_off_the_wake_of_a_resumed_send() {
+    let PushedGroup {
+        _dir,
+        relay,
+        app,
+        mut client,
+        group,
+        ..
+    } = PushedGroup::open().await;
+    client.detach_push_triggers();
+    client.send(&group, b"answered").await.unwrap();
+    relay.fail_publishes_as_possibly_exposed();
+    client
+        .update_group_profile(&group, Some("renamed"), None)
+        .await
+        .unwrap();
+    let commit = client
+        .runtime
+        .outbound_fanouts_for_group(&group)
+        .unwrap()
+        .into_iter()
+        .find(|fanout| matches!(fanout.mls_state(), cgka_traits::FanoutMlsState::Pending(_)))
+        .expect("the rename waits for a relay");
+    let event = transport_nostr_peeler::NostrTransportEvent::from_transport_message(
+        &commit.request().message,
+    )
+    .unwrap();
+    drop(client);
+
+    let mut worker = app.client("alice").await.unwrap();
+    worker.detach_push_triggers();
+    worker.prepare_transport().await.unwrap();
+    let echo = worker
+        .adapter
+        .recovered_deliveries(transport_nostr_adapter::NostrRelayEvent {
+            endpoint: cgka_traits::TransportEndpoint("wss://relay.example".into()),
+            subscription_id: None,
+            event,
+        })
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(worker.take_pending_push_wakes().is_empty());
+    worker.ingest_received_delivery(echo).await.unwrap();
+    assert!(
+        !worker
+            .runtime
+            .epoch_state(&group)
+            .unwrap()
+            .is_resolving_local_publish(),
+        "the echo confirms the rename"
+    );
+    for _ in 0..2 {
+        worker
+            .retry_pending_runtime_group_subscription_refresh()
+            .await
+            .unwrap();
+    }
+    assert_eq!(worker.take_pending_push_wakes().len(), 1);
+    let fanouts = worker.runtime.outbound_fanouts_for_group(&group).unwrap();
+    assert!(
+        fanouts
+            .iter()
+            .any(|fanout| fanout.application_message().is_some()),
+        "the wake's first attempt has not ended"
+    );
+}
+
+/// mdk#4827: a pass that resumed an accepted send and failed later on may leave
+/// a relay tail, whose end then hands off the wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_tail_hands_off_the_wake_that_no_pass_owned() {
+    let PushedGroup {
+        _dir,
+        relay,
+        app,
+        mut client,
+        group,
+        ..
+    } = PushedGroup::open().await;
+    client.detach_push_triggers();
+    client.send(&group, b"answered").await.unwrap();
+    owe_second_relay(&client, &group, false);
+    drop(client);
+
+    let mut worker = app.client("alice").await.unwrap();
+    worker.detach_push_triggers();
+    worker.detach_welcome_waves();
+    worker.runtime.ensure_group_hydrated(&group).unwrap();
+    let (_, release) =
+        relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
+    // The failed pass returns no effects.
+    let _ = worker.runtime.resume_outbound_fanouts().await.unwrap();
+    let tail = worker
+        .runtime
+        .take_prepared_outbound_fanout_tails()
+        .pop()
+        .expect("one relay still has the send");
+    release.notify_one();
+    let ended = tail.run().await;
+    worker.settle_outbound_fanout_tail(ended);
+    for _ in 0..2 {
+        worker
+            .retry_pending_runtime_group_subscription_refresh()
+            .await
+            .unwrap();
+    }
+    assert_eq!(worker.take_pending_push_wakes().len(), 1);
+}
+
+/// mdk#4827: an accepted send whose checkpoint fails still owes its wake, which
+/// the worker's quiet retry hands off. One that wakes no one owes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_checkpoint_keeps_the_wake_of_an_accepted_send() {
+    for wakes in [true, false] {
+        let PushedGroup {
+            _dir,
+            app,
+            mut client,
+            group,
+            ..
+        } = PushedGroup::open().await;
+        client.detach_push_triggers();
+        let first = client.send(&group, b"first").await.unwrap();
+        for wake in client.take_pending_push_wakes() {
+            wake.end(&mut client);
+        }
+        let connection = fault_connection(&app);
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_checkpoint BEFORE INSERT ON account_groups \
+                 BEGIN SELECT RAISE(FAIL, 'injected checkpoint'); END;",
+            )
+            .unwrap();
+        client
+            .pending_group_projection_updates
+            .insert(hex::encode(group.as_slice()));
+        let sent = if wakes {
+            client.send(&group, b"second").await
+        } else {
+            client
+                .react_to_message(&group, &first.message_ids[0], "+")
+                .await
+        };
+        assert!(sent.is_err(), "wakes={wakes}");
+        assert!(client.take_pending_push_wakes().is_empty());
+        assert_eq!(
+            client.pending_resumed_message_notifications.len(),
+            usize::from(wakes)
+        );
+        // A crash here must leave the record that owes the wake at restart.
+        let stored = client.runtime.session().outbound_fanouts_for_group(&group);
+        assert_eq!(stored.unwrap().len(), usize::from(wakes));
+        connection
+            .execute_batch("DROP TRIGGER fail_checkpoint")
+            .unwrap();
+        for _ in 0..2 {
+            client
+                .retry_pending_runtime_group_subscription_refresh()
+                .await
+                .unwrap();
+        }
+        assert_eq!(client.take_pending_push_wakes().len(), usize::from(wakes));
+    }
+}
+
+/// Rule L1: a send's wake moves to the client that replaces its own, also while
+/// the group is not hydrated there. It stays unsent for `drain_push_wakes`, and
+/// the send that the new client resumes adds no second one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sends_wake_moves_to_the_replacing_client() {
+    let PushedGroup {
+        _dir,
+        relay,
+        app,
+        mut client,
+        group,
+        ..
+    } = PushedGroup::open().await;
+    client.detach_push_triggers();
+    client.send(&group, b"answered").await.unwrap();
+    let accepted = relay.published_event_ids().len();
+    let mut wake = client.take_pending_push_wakes().pop_front().unwrap();
+    wake.unbind(&client);
+    drop(client);
+
+    let plane = app.inner.relay_plane.clone();
+    let mut next = app
+        .local_client_with_relay_plane_and_hydration_scoped("alice", &plane, None, true, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        next.runtime.unhydrated_group_ids(),
+        std::slice::from_ref(&group)
+    );
+    next.detach_push_triggers();
+    wake.rebind(&mut next);
+    next.publish_checkpointed_resumed_message_notifications()
+        .await
+        .unwrap();
+    assert!(next.runtime.ensure_group_hydrated(&group).unwrap());
+    for _ in 0..2 {
+        next.advance_convergence_after_runtime_sync(&group)
+            .await
+            .unwrap();
+    }
+    assert!(next.take_pending_push_wakes().is_empty());
+    let mut drained = std::pin::pin!(app.inner.unsent_push_wakes.closed());
+    assert!(futures::poll!(drained.as_mut()).is_pending());
+
+    let (wake, _) = wake.run(tokio_util::sync::CancellationToken::new()).await;
+    wake.end(&mut next);
+    drained.await;
+    assert_eq!(relay.published_event_ids().len(), accepted + 1);
+    let fanouts = next.runtime.outbound_fanouts_for_group(&group).unwrap();
+    assert!(
+        fanouts
+            .iter()
+            .all(|fanout| fanout.application_message().is_none())
+    );
+}
+
+/// Rule L1: replacing the client ends a first push attempt that is out. The
+/// new client makes it again, once, for a send and for a group change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_client_hands_its_unfinished_wake_to_the_next() {
+    const HANG: Duration = Duration::from_secs(30);
+    const GIFT_WRAP: u64 = transport_nostr_peeler::KIND_NIP59_GIFT_WRAP;
+    for group_change in [false, true] {
+        let PushedGroup {
+            _dir,
+            relay,
+            app,
+            client,
+            group,
+            alice,
+        } = PushedGroup::open().await;
+        drop(client);
+        let bob = app.account_home().account("bob").unwrap().account_id_hex;
+        let runtime = crate::MarmotAppRuntime::new(app);
+        runtime.reconcile_accounts().await.unwrap();
+        runtime.catch_up_accounts().await.unwrap();
+        let wakes = |events: Vec<transport_nostr_peeler::NostrTransportEvent>| {
+            events
+                .into_iter()
+                .filter(|event| event.kind == GIFT_WRAP)
+                .map(|event| event.id)
+                .collect::<Vec<_>>()
+        };
+        let before = wakes(relay.attempted_events()).len();
+
+        let (stalled, _release) = relay.hold_next_publish_of_kind(GIFT_WRAP);
+        if group_change {
+            runtime.promote_admin("alice", &group, &bob).await.unwrap();
+        } else {
+            runtime
+                .send_tagged_text("alice", &group, "stalled".to_owned(), Vec::new())
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(HANG, stalled.notified())
+            .await
+            .expect("the first attempt reaches the push relay");
+        // A host that waits for the wakes waits through the replacement.
+        let draining = tokio::spawn({
+            let (runtime, relay) = (runtime.clone(), relay.clone());
+            async move {
+                runtime.drain_push_wakes().await;
+                relay.published_event_ids()
+            }
+        });
+        crate::runtime::tests::trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
+
+        let attempts = tokio::time::timeout(HANG, async {
+            loop {
+                let attempts = wakes(relay.attempted_events()).split_off(before);
+                if attempts.len() > 1 {
+                    break attempts;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the new client makes the attempt again");
+        let published = tokio::time::timeout(HANG, draining)
+            .await
+            .expect("the new client's attempt ends")
+            .unwrap();
+        assert!(
+            published.contains(&attempts[1]),
+            "group_change={group_change}: the wait ended before the wake was sent"
+        );
+        // A further replacement owes nothing. The shutdown waits for a wake
+        // that it started.
+        crate::runtime::tests::trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
+        runtime.catch_up_accounts().await.unwrap();
+        runtime.shutdown().await;
+        assert_eq!(
+            wakes(relay.attempted_events()).split_off(before),
+            attempts,
+            "group_change={group_change}"
+        );
+        assert_eq!(attempts.len(), 2);
+        assert!(!relay.published_event_ids().contains(&attempts[0]));
+        assert!(relay.published_event_ids().contains(&attempts[1]));
+    }
+}
+
+/// mdk#4827: a stop that finds the worker reconnecting, before it has a new client
+/// or while that one restores its transport, still gives the unfinished wake its
+/// short time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_during_a_reconnect_lets_the_unfinished_wake_go_out() {
+    const GIFT_WRAP: u64 = transport_nostr_peeler::KIND_NIP59_GIFT_WRAP;
+    for (sign_out, restoring) in [(false, false), (false, true), (true, false), (true, true)] {
+        let PushedGroup {
+            _dir,
+            relay,
+            app,
+            client,
+            group,
+            alice,
+        } = PushedGroup::open().await;
+        drop(client);
+        let bob = app.account_home().account("bob").unwrap().account_id_hex;
+        let runtime = crate::MarmotAppRuntime::new(app);
+        runtime.reconcile_accounts().await.unwrap();
+        runtime.catch_up_accounts().await.unwrap();
+        let wakes = || {
+            let sent = relay.published_events.lock().unwrap();
+            sent.iter().filter(|event| event.kind == GIFT_WRAP).count()
+        };
+        let before = wakes();
+
+        let (stalled, _release) = relay.hold_next_publish_of_kind(GIFT_WRAP);
+        runtime.promote_admin("alice", &group, &bob).await.unwrap();
+        stalled.notified().await;
+        if restoring {
+            relay.block_account_inbox_subscribe(hex::decode(&alice.account_id_hex).unwrap());
+        }
+        let commands =
+            crate::runtime::tests::begin_worker_reconnect(&runtime, &alice.account_id_hex).await;
+        if restoring {
+            crate::runtime::tests::reconnect_now(&commands);
+            tokio::time::timeout(Duration::from_secs(10), relay.wait_for_blocked_subscribe())
+                .await
+                .expect("the new client restores its transport");
+        }
+        let case = format!("sign_out={sign_out}, restoring={restoring}");
+        assert_eq!(wakes(), before, "{case}");
+        if sign_out {
+            crate::runtime::tests::stop_account_worker(&runtime, &alice.account_id_hex).await;
+        } else {
+            runtime.shutdown().await;
+        }
+        assert_eq!(wakes(), before + 1, "{case}");
+        relay.release_subscribe();
+        runtime.shutdown().await;
     }
 }
 

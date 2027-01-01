@@ -1215,7 +1215,13 @@ async fn startup_drain_services_a_durable_send_before_going_quiet() {
     let commands = runtime.accounts().worker_commands("alice").await.unwrap();
     let (respond, mut caught_up) = oneshot::channel();
     commands
-        .try_send(LifecycleCommand::CatchUp { respond }.into())
+        .try_send(
+            LifecycleCommand::CatchUp {
+                respond,
+                background: false,
+            }
+            .into(),
+        )
         .unwrap();
     let (respond, mut network_settled) = oneshot::channel();
     commands
@@ -1514,7 +1520,13 @@ async fn continuous_deliveries_service_durable_local_send_mid_catch_up_in_fifo_o
     let (respond, catch_up) = oneshot::channel();
     let catch_up = Arc::new(catch_up);
     commands
-        .try_send(LifecycleCommand::CatchUp { respond }.into())
+        .try_send(
+            LifecycleCommand::CatchUp {
+                respond,
+                background: false,
+            }
+            .into(),
+        )
         .unwrap();
     timeout(Duration::from_secs(15), pin.wait())
         .await
@@ -2098,7 +2110,13 @@ async fn a_catch_up_ahead_of_a_durable_send_hands_over_instead_of_waiting() {
             .shared_services()
             .set_next_catch_up_barrier(&alice, pin.clone());
         commands
-            .try_send(LifecycleCommand::CatchUp { respond }.into())
+            .try_send(
+                LifecycleCommand::CatchUp {
+                    respond,
+                    background: false,
+                }
+                .into(),
+            )
             .unwrap();
         submit_texts(&runtime, &group, "durable behind a catch-up", 1).await
     });
@@ -2321,7 +2339,13 @@ async fn a_send_admitted_after_a_command_stays_behind_it(owed: bool) {
     let caught_up = if owed {
         let (respond, caught_up) = oneshot::channel();
         commands
-            .try_send(LifecycleCommand::CatchUp { respond }.into())
+            .try_send(
+                LifecycleCommand::CatchUp {
+                    respond,
+                    background: false,
+                }
+                .into(),
+            )
             .unwrap();
         Some(caught_up)
     } else {

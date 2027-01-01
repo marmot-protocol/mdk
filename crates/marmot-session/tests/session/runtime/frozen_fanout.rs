@@ -3784,6 +3784,62 @@ async fn retryable_unavailable_backs_off_exponentially_to_one_hour() {
     );
 }
 
+/// One wake can announce several sends: their fanouts outlive the
+/// acknowledgements without being work, and one release retires them all.
+#[tokio::test]
+async fn one_release_retires_every_held_send_of_a_group() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = raw_test_key("held sends key");
+    let mut alice = session(dir.path().join("alice.sqlite"), &key, b"held-sends-alice");
+    let sender = hex::encode(alice.self_id().as_slice());
+    let group = confirmed_fanout_group(&mut alice, "held sends", vec![]).await;
+    let relay = TransportEndpoint("wss://held-sends.example".into());
+    let adapter = RecordingAdapter::default();
+    let mut runtime = fanout_runtime(
+        alice,
+        adapter.clone(),
+        one_ack_routing(&group, vec![relay]),
+        Arc::new(TestWallClock::new(500_000)),
+    );
+
+    let mut held = Vec::new();
+    for text in [b"first".as_slice(), b"second", b"third"] {
+        let sent = runtime
+            .send(SendIntent::AppMessage {
+                group_id: group.clone(),
+                payload: app_payload_for(&sender, text),
+                expected_epoch: None,
+                only_to_members: None,
+            })
+            .await
+            .unwrap();
+        let [published] = sent.published_app_messages.as_slice() else {
+            panic!("one send publishes one message");
+        };
+        runtime.hold_published_app_message(&group, &published.app_event_id);
+        held.push(published.app_event_id.clone());
+        runtime
+            .acknowledge_published_app_messages(&sent.published_app_messages)
+            .unwrap();
+    }
+    let acknowledged = runtime.held_acknowledgements(&group, &held);
+    assert!(acknowledged.iter().map(|m| &m.app_event_id).eq(&held));
+    let publishes = adapter.publishes().len();
+    let resumed = runtime.resume_outbound_fanouts().await.unwrap();
+    assert!(resumed.published_app_messages.is_empty());
+    assert_eq!(adapter.publishes().len(), publishes);
+    assert_eq!(runtime.outbound_fanouts_for_group(&group).unwrap().len(), 3);
+
+    runtime
+        .release_published_app_messages(&group, &held[..2])
+        .unwrap();
+    let left = runtime.outbound_fanouts_for_group(&group).unwrap();
+    let [left] = left.as_slice() else {
+        panic!("one release retires both sends and leaves the third");
+    };
+    assert_eq!(left.application_message().unwrap().app_event_id, held[2]);
+}
+
 /// Secondary catch-up relays on already-confirmed commits and already-accepted
 /// application messages expire after 24 hours so dead relays do not accumulate
 /// eternal fanout rows (preserving any explicit `CommitRefusal`). By contrast,

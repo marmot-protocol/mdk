@@ -3569,7 +3569,7 @@ async fn app_runtime_executes_group_and_message_intents_on_managed_accounts() {
     let catch_up_barrier = Arc::new(tokio::sync::Notify::new());
     runtime
         .shared_services()
-        .set_create_group_catch_up_barrier(Some(catch_up_barrier.clone()));
+        .set_post_mutation_catch_up_barrier(Some(catch_up_barrier.clone()));
 
     let group_id = runtime
         .create_group(
@@ -6132,6 +6132,7 @@ async fn remove_members_sends_context_free_wake_from_snapshotted_tokens() {
         )
         .await
         .unwrap();
+    runtime.drain_push_wakes().await;
     assert!(
         gate.count() > wraps_before,
         "successful eviction must publish a context-free kind-446 gift wrap from the snapshot"
@@ -6149,6 +6150,7 @@ async fn remove_members_sends_context_free_wake_from_snapshotted_tokens() {
         .leave_group(&carol.account.account_id_hex, &group_id)
         .await
         .unwrap();
+    runtime.drain_push_wakes().await;
     assert_eq!(
         gate.count(),
         wraps_after_remove,
@@ -6285,6 +6287,7 @@ async fn unauthorized_remove_and_self_demotion_send_no_wake() {
             && matches!(update.trigger, NotificationTrigger::MadeAdmin)
     })
     .await;
+    runtime.drain_push_wakes().await;
     let wraps_after_promote = gate.count();
     assert!(
         wraps_after_promote > before_promote,
@@ -6297,6 +6300,7 @@ async fn unauthorized_remove_and_self_demotion_send_no_wake() {
         .await
         .unwrap();
     runtime.drain_in_flight_work().await.unwrap();
+    runtime.drain_push_wakes().await;
     assert_eq!(
         gate.count(),
         wraps_after_promote,
@@ -14897,7 +14901,7 @@ async fn direct_retry_survives_restart() {
     let catch_up = Arc::new(Notify::new());
     runtime
         .shared_services()
-        .set_create_group_catch_up_barrier(Some(catch_up.clone()));
+        .set_post_mutation_catch_up_barrier(Some(catch_up.clone()));
     rejecting.store(true, Ordering::Relaxed);
     let group_id = runtime
         .start_direct_conversation_with_options(alice_id, bob_id, direct_options(300))

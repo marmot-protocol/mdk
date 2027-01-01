@@ -731,7 +731,7 @@ async fn a_held_subscription_refresh_holds_the_media_imeta_tag() {
     let create_catch_up = Arc::new(tokio::sync::Notify::new());
     runtime
         .shared_services()
-        .set_create_group_catch_up_barrier(Some(create_catch_up.clone()));
+        .set_post_mutation_catch_up_barrier(Some(create_catch_up.clone()));
     relay.refuse_group_subscribes(true);
     let group = runtime
         .create_group("alice", "unrouted", &[], None)

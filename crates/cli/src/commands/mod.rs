@@ -21,6 +21,8 @@ pub(crate) mod users;
 
 pub(crate) mod devices;
 
+use std::time::Duration;
+
 use marmot_account::{AccountHome, AccountSummary};
 use marmot_app::{MarmotApp, MarmotAppRuntime};
 use tokio::sync::mpsc;
@@ -237,13 +239,24 @@ pub(crate) async fn run_one_shot(
     let drained = if launches_welcomes {
         runtime.drain_in_flight_work().await
     } else {
+        // A disband may publish its commit in the catch-up behind its answer.
+        runtime.drain_catch_ups().await;
         Ok(())
     };
+    // Shutdown would cancel the push wake of a command that just answered.
+    end_within_wake_wait(runtime.drain_push_wakes()).await;
     // Shut down before the process exits: a recovery request the exit cut
     // would settle as the relay's unreachable verdict for the next process.
     runtime.shutdown().await;
     drained?;
     result
+}
+
+/// Give a first push attempt time to end by itself. A wake also waits while its
+/// worker cannot reach its relays, which must not keep an answered command.
+async fn end_within_wake_wait(drained: impl Future<Output = ()>) {
+    const WAKE_WAIT: Duration = Duration::from_secs(30);
+    let _ = tokio::time::timeout(WAKE_WAIT, drained).await;
 }
 
 #[cfg(test)]
@@ -271,6 +284,15 @@ mod tests {
             "show",
             &"aa".repeat(32)
         ])));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_that_cannot_go_out_does_not_keep_the_command() {
+        let asked = tokio::time::Instant::now();
+        end_within_wake_wait(std::future::ready(())).await;
+        assert!(asked.elapsed().is_zero());
+        end_within_wake_wait(std::future::pending()).await;
+        assert!(asked.elapsed() < Duration::from_secs(60));
     }
 
     /// `wnd` must not bring its accounts up to answer a local question.

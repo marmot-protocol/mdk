@@ -116,7 +116,7 @@ Names below omit `app_runtime_` and the suffix. Durations nest and overlap: **do
 | `storage_write_begin` | SQLite `BEGIN IMMEDIATE`, including existing busy retries |
 | `storage_session_write_begin` | The same, on the engine's own connection to the session database. Only its writer begins are recorded; an idle maintenance tick should take none (mdk#2923) |
 | `catch_up_requested` | Explicit account-manager catch-up call |
-| `catch_up_after_mutation` | Command helper's post-mutation catch-up (does not cover every creation/invite background task) |
+| `catch_up_after_mutation` | Command helper's post-mutation catch-up (does not cover every creation/invite background task). It runs after the caller has its answer (mdk#4826), except for a convergence retry and due maintenance, which wait for it |
 | `catch_up_coalesced` | Zero-duration count of requests folded into an existing worker catch-up |
 | `reconnect_command_rejected` | Zero-duration count of ordinary commands dropped while no engine exists during reconnect; preserves existing caller behavior |
 | `host_linux_startup_before_vault` | Host startup entry to entering the vault gate; excludes unlock input and vault work |
@@ -218,9 +218,10 @@ a writer. The worker runs one unit at a time: during a unit no other unit or del
 account, and commands wait. A unit that holds the client (startup sync, catch-up, a convergence
 pass, a Welcome fanout, a repair) still ends some waits at once, as the read queue section above
 describes: it answers a capture as not ready and a hydration request from the published read
-state. Startup sync and catch-up also refuse a group rejoin or an invite acceptance as busy, and
-every one but startup sync answers the subscription retry. A unit that awaits a relay holds the
-account for that wait. A waiting durable send runs after the commands queued by the time the worker sees
+state. Startup sync and a caller-requested catch-up also refuse a group rejoin or an invite
+acceptance as busy, and every one but startup sync answers the subscription retry. During a background
+catch-up after a group change, a rejoin or an invite acceptance waits its turn. A unit that awaits a
+relay holds the account for that wait. A waiting durable send runs after the commands queued by the time the worker sees
 it at the front of the outbox, and takes turns with convergence passes, live input, and recovery, avatar
 and presentation passes, so a backlog of those does not hold it. Every worker pass also serves one ready
 recovery turn and one short replay turn first, so a few of those can go ahead of it. A due scheduled block

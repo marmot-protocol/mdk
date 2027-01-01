@@ -64,6 +64,9 @@ pub(crate) enum AccountWorkerCommand {
 pub(crate) enum LifecycleCommand {
     CatchUp {
         respond: oneshot::Sender<AccountCatchUpOutcome>,
+        /// It follows a committed change and no host asked for it, so an invite
+        /// decision waits for its turn instead of an `AccountWorkerBusy`.
+        background: bool,
     },
     /// The host observed usable connectivity after an outage. Interrupt
     /// transport-failure backoff for already-durable convergence work; this
@@ -859,14 +862,21 @@ const _: () = assert!(std::mem::size_of::<MaintenanceCommand>() <= 128);
 const _: () = assert!(std::mem::size_of::<PushCommand>() <= 128);
 
 impl AccountWorkerCommand {
-    /// Extract a `CatchUp` responder without re-boxing non-matching commands.
-    pub(super) fn try_into_catch_up(self) -> Result<oneshot::Sender<AccountCatchUpOutcome>, Self> {
+    /// Extract a `CatchUp` without re-boxing non-matching commands: its
+    /// responder and whether it is a background one.
+    pub(super) fn try_into_catch_up(
+        self,
+    ) -> Result<(oneshot::Sender<AccountCatchUpOutcome>, bool), Self> {
         match self {
             Self::Lifecycle(cmd) if matches!(cmd.as_ref(), LifecycleCommand::CatchUp { .. }) => {
-                let LifecycleCommand::CatchUp { respond } = *cmd else {
+                let LifecycleCommand::CatchUp {
+                    respond,
+                    background,
+                } = *cmd
+                else {
                     unreachable!("checked above");
                 };
-                Ok(respond)
+                Ok((respond, background))
             }
             other => Err(other),
         }

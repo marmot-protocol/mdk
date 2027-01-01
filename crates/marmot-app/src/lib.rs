@@ -1005,6 +1005,9 @@ pub(crate) struct MarmotAppInner {
     /// Process-wide cooldown and in-flight dedup state for opportunistic
     /// push-server `kind 10050` inbox relay lookups (#4668).
     pub(crate) push_server_relay_lookups: Arc<Mutex<client::push::PushServerRelayLookupRegistry>>,
+    /// Closed while no wake that an account worker handed off waits for its
+    /// first push attempt to end. Each such wake holds one receiver.
+    pub(crate) unsent_push_wakes: tokio::sync::watch::Sender<()>,
     /// Cancelled for good when the runtime shuts down or storage closes:
     /// every running emoji set install stops and later ones are refused.
     pub(crate) emoji_install_stop: tokio_util::sync::CancellationToken,
@@ -2638,6 +2641,7 @@ impl MarmotApp {
                 replaceable_identity_created_at: Arc::new(Mutex::new(HashMap::new())),
                 relay_list_replication: Arc::default(),
                 push_server_relay_lookups: Arc::default(),
+                unsent_push_wakes: tokio::sync::watch::Sender::default(),
                 emoji_install_stop: tokio_util::sync::CancellationToken::new(),
             }),
         }
@@ -8967,6 +8971,17 @@ impl MarmotApp {
         self.inner.account_preparation.lock()
     }
 
+    /// Close the bounded windows open on `label`. A teardown calls this before
+    /// it stops the account worker too: a window that refreshes against a
+    /// stopped worker ends with an error instead of closing.
+    fn close_account_windows(&self, label: &str) {
+        let _ = self
+            .inner
+            .presentation_signals
+            .account_resets
+            .send(label.to_owned());
+    }
+
     /// Let go of what is open for `label`, for an account that stays on disk. To
     /// delete the account as well, call [`Self::evict_and_remove_account`].
     fn drop_account_caches(&self, label: &str) {
@@ -8979,11 +8994,7 @@ impl MarmotApp {
         label: &str,
     ) {
         // Close live bounded windows before a label can bind to another store.
-        let _ = self
-            .inner
-            .presentation_signals
-            .account_resets
-            .send(label.to_owned());
+        self.close_account_windows(label);
         if let Ok(account) = self.account_home().account(label) {
             let _ = self.abort_public_indexer_copies_for_account(&account.account_id_hex);
             self.inner

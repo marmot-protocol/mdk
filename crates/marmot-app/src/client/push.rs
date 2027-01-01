@@ -27,8 +27,9 @@ pub(crate) use announce::{AcceptedPushAnnounce, PushAnnounceTiming, PushFetchClo
 pub(crate) use announce::{TestPushNowGuard, TestPushOverride, TestPushOverrideGuard};
 pub(crate) use repair::PushRepairs;
 pub(crate) use triggers::{
-    PushServerRelayLookupRegistry, PushTriggerState, TriggerFollowUp, TriggerPublishFailureClass,
-    TriggerRetryMode, classify_trigger_publish_error, resolve_notification_trigger_endpoints,
+    PendingWake, PushServerRelayLookupRegistry, PushTriggerState, TriggerFollowUp,
+    TriggerPublishFailureClass, TriggerPublisher, TriggerRetryMode, classify_trigger_publish_error,
+    resolve_notification_trigger_endpoints,
 };
 
 /// Per-group push negotiation posture derived from `GroupContext` (`0x8011`),
@@ -51,6 +52,28 @@ pub(crate) struct GroupPushTriggerSnapshot {
 impl GroupPushTriggerSnapshot {
     fn is_empty(&self) -> bool {
         self.v2_tokens.is_empty() && self.v1_tokens.is_empty()
+    }
+
+    /// Add the devices of `newer`, whose tokens replace the ones here for
+    /// each member it names.
+    fn merge(&mut self, newer: Self) {
+        let renewed: HashSet<&str> = newer
+            .v2_tokens
+            .iter()
+            .map(|stored| stored.record.member_id_hex.as_str())
+            .chain(
+                newer
+                    .v1_tokens
+                    .iter()
+                    .map(|token| token.member_id_hex.as_str()),
+            )
+            .collect();
+        self.v2_tokens
+            .retain(|stored| !renewed.contains(stored.record.member_id_hex.as_str()));
+        self.v1_tokens
+            .retain(|token| !renewed.contains(token.member_id_hex.as_str()));
+        self.v2_tokens.extend(newer.v2_tokens);
+        self.v1_tokens.extend(newer.v1_tokens);
     }
 }
 
@@ -273,6 +296,12 @@ struct PushRemovalTarget<'a> {
     platform: notifications::PushPlatform,
     token_fingerprint: &'a str,
     server_pubkey_hex: &'a str,
+}
+
+fn account_unlinked(label: &str) -> AppError {
+    AppError::AccountHome(marmot_account::AccountHomeError::AccountUnlinked(
+        label.to_owned(),
+    ))
 }
 
 fn push_warning(method: &'static str, error: &AppError, message: &'static str) {
@@ -2612,7 +2641,7 @@ impl AppClient {
 
     pub(crate) async fn publish_targeted_group_state_wake_best_effort(
         &mut self,
-        _group_id: &GroupId,
+        group_id: &GroupId,
         mut snapshot: GroupPushTriggerSnapshot,
         events: &[cgka_traits::engine::GroupEvent],
     ) {
@@ -2629,17 +2658,24 @@ impl AppClient {
         snapshot
             .v1_tokens
             .retain(|token| wake_ids.contains(&token.member_id_hex));
-        if snapshot.is_empty() {
-            return;
-        }
-        self.publish_notification_trigger_snapshot_best_effort(snapshot)
-            .await;
+        self.publish_notification_trigger_snapshot_best_effort(
+            group_id,
+            snapshot,
+            Vec::new(),
+            false,
+        )
+        .await;
     }
 
+    /// `sends` names the accepted sends this wake announces, each held with
+    /// `hold_message_wake` until its attempt 1 has ended. `resumed` sends come
+    /// from a retained fanout, not from a command that just answered.
     pub(crate) async fn publish_notification_trigger_best_effort(
         &mut self,
         group_id: &GroupId,
         _trigger: notifications::NotificationTrigger,
+        sends: Vec<String>,
+        resumed: bool,
     ) {
         let snapshot = match self.select_trigger_snapshot(group_id, None) {
             Ok(snapshot) => snapshot,
@@ -2649,28 +2685,36 @@ impl AppClient {
                     &err,
                     "notification trigger publish failed",
                 );
+                self.release_message_wakes(group_id, &sends);
                 return;
             }
         };
-        self.publish_notification_trigger_snapshot_best_effort(snapshot)
+        self.publish_notification_trigger_snapshot_best_effort(group_id, snapshot, sends, resumed)
             .await;
     }
 
+    /// Wake the devices `snapshot` names. A managed worker hands the wake to
+    /// `PushTriggerRuns`, so no push relay holds its lane or its caller. A
+    /// direct `AppClient` sends it here.
     async fn publish_notification_trigger_snapshot_best_effort(
         &mut self,
+        group_id: &GroupId,
         snapshot: GroupPushTriggerSnapshot,
+        sends: Vec<String>,
+        resumed: bool,
     ) {
-        let mut follow_up = TriggerFollowUp::default();
-        if let Err(err) = self
-            .publish_notification_trigger_snapshot_with_follow_up(snapshot, Some(&mut follow_up))
-            .await
-        {
-            push_warning(
-                "publish_notification_trigger_snapshot_best_effort",
-                &err,
-                "notification trigger publish failed",
-            );
+        if snapshot.is_empty() {
+            self.release_message_wakes(group_id, &sends);
+            return;
         }
+        let publisher = self.trigger_publisher();
+        if self.push_triggers.detached {
+            let wake = PendingWake::new(group_id.clone(), publisher, snapshot, sends);
+            let wake = if resumed { wake.resumed() } else { wake };
+            self.push_triggers.queue_wake(wake);
+            return;
+        }
+        let follow_up = publisher.publish_best_effort(snapshot).await;
         self.finish_trigger_follow_up(follow_up).await;
     }
 
@@ -2747,6 +2791,52 @@ impl AppClient {
         })
     }
 
+    /// Publish one already-signed ephemeral `kind:1059` gift wrap (push
+    /// triggers or device pairing) without NIP-42 account authentication,
+    /// enforcing the unlinked-account stop first (mdk#2628 D67).
+    pub(crate) async fn publish_anonymous_gift_wrap(
+        &self,
+        endpoints: &[TransportEndpoint],
+        event: &transport_nostr_peeler::NostrTransportEvent,
+    ) -> Result<transport_nostr_adapter::NostrPublishOutcome, AppError> {
+        if self.device_unlinked {
+            return Err(account_unlinked(&self.state.label));
+        }
+        publish_anonymous_gift_wrap_on_adapter(&self.adapter, endpoints, event).await
+    }
+
+    pub(crate) fn trigger_publisher(&self) -> TriggerPublisher {
+        TriggerPublisher {
+            app: self.app.clone(),
+            adapter: self.adapter.clone(),
+            relay_plane: self.relay_plane.clone(),
+            account_label: self.state.label.clone(),
+            device_unlinked: self.device_unlinked,
+            detached: self.push_triggers.detached,
+        }
+    }
+}
+
+impl TriggerPublisher {
+    /// Send attempt 1 of each trigger and return the follow-up work it left.
+    pub(crate) async fn publish_best_effort(
+        &self,
+        snapshot: GroupPushTriggerSnapshot,
+    ) -> TriggerFollowUp {
+        let mut follow_up = TriggerFollowUp::default();
+        if let Err(err) = self
+            .publish_notification_trigger_snapshot_with_follow_up(snapshot, Some(&mut follow_up))
+            .await
+        {
+            push_warning(
+                "publish_notification_trigger_snapshot_best_effort",
+                &err,
+                "notification trigger publish failed",
+            );
+        }
+        follow_up
+    }
+
     async fn publish_notification_trigger_snapshot_with_follow_up(
         &self,
         snapshot: GroupPushTriggerSnapshot,
@@ -2771,24 +2861,17 @@ impl AppClient {
     }
 
     fn ensure_linked_for_anonymous_publish(&self) -> Result<(), AppError> {
-        if self.device_unlinked {
-            return Err(AppError::AccountHome(
-                marmot_account::AccountHomeError::AccountUnlinked(self.state.label.clone()),
-            ));
+        // Beside the worker, an unlink after the hand-off shows only in the
+        // account's publish stop.
+        let unlinked = self.device_unlinked
+            || (self.detached
+                && self.app.account_publishing_stopped(&hex::encode(
+                    self.adapter.account_id().as_slice(),
+                )));
+        if unlinked {
+            return Err(account_unlinked(&self.account_label));
         }
         Ok(())
-    }
-
-    /// Publish one already-signed ephemeral `kind:1059` gift wrap (push
-    /// triggers or device pairing) without NIP-42 account authentication,
-    /// enforcing the unlinked-account stop first (mdk#2628 D67).
-    pub(crate) async fn publish_anonymous_gift_wrap(
-        &self,
-        endpoints: &[TransportEndpoint],
-        event: &transport_nostr_peeler::NostrTransportEvent,
-    ) -> Result<transport_nostr_adapter::NostrPublishOutcome, AppError> {
-        self.ensure_linked_for_anonymous_publish()?;
-        publish_anonymous_gift_wrap_on_adapter(&self.adapter, endpoints, event).await
     }
 
     #[cfg(test)]
@@ -2852,7 +2935,7 @@ impl AppClient {
     ) -> Result<(), AppError> {
         // An unlinked account wakes no one (mdk#2628 D67).
         self.ensure_linked_for_anonymous_publish()?;
-        let account = self.app.account_home().account(&self.state.label)?;
+        let account = self.app.account_home().account(&self.account_label)?;
         let started_at = tokio::time::Instant::now();
         let mut first_error = None;
         for (server_pubkey_hex, records) in group(tokens, &account.account_id_hex) {
@@ -3019,7 +3102,7 @@ impl AppClient {
         // On managed workers, hand any hint-only server-inbox confirmation off
         // to `PushTriggerRuns` so a stalled/unreachable cached inbox relay
         // never blocks sends or holds the serialized account worker lane.
-        let detach_inbox_confirm = self.push_triggers.detached && follow_up.is_some();
+        let detach_inbox_confirm = self.detached && follow_up.is_some();
         // Keep each event's relay race independent; SDK batch pre-connect
         // waits for every endpoint, including unreachable relay hints.
         let mut publishes = FuturesUnordered::new();
@@ -3132,7 +3215,9 @@ impl AppClient {
         }
         first_error
     }
+}
 
+impl AppClient {
     /// Diagnostics only: reads stored active v2/v1 push tokens and annotates
     /// them against the canonical leaf roster. Uses the same canonical leaf
     /// roster that push-token leaf reconciliation uses.

@@ -176,6 +176,14 @@ Nested and sibling module rules:
   Welcome's stored retry record. [L1 and L2 as for the sign-in read](device_group/AGENTS.md#sign-ins-removal-pq-pinning-and-compromise-warnings), except that
   cancellation stops waiting at once (shutdown gives the account's work only `WELCOME_WAVE_SHUTDOWN_WAIT`); the
   next client's session owes its own lookups.
+- `PushTriggerRuns` wakes beside the writer keep rules T1, T2, L1, L2. Hold accepted send fanouts (`hold_message_wake`)
+  before acknowledgement; release them (`release_message_wakes`) only once attempt 1 ends (success or failure) or no
+  wake is owed. The shared projection step (`retain_effect_projection_without_pq_scan`) takes ownership of wakes, so a
+  new pass must send its effects through it. A pass must not finalize or acknowledge published messages before that step
+  runs. Same-process passes must not queue duplicate wakes; process death between attempt 1 and release, or a stop that
+  finds no client to release on, can send one twice. Client replacement (`PushTriggerRuns::replace`,
+  `PushTriggerRuns::attach`) cancels and joins running attempts and moves every unfinished wake, of a send or a group
+  change, to the new client, together with the acknowledgements its held sends had.
 
 ## Sync, ingress, cursors, and routing
 

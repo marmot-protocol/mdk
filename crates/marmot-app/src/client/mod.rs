@@ -131,6 +131,8 @@ pub(crate) mod sign_out;
 mod small_state;
 mod sync;
 #[cfg(test)]
+pub(crate) use sync::PushedGroup;
+#[cfg(test)]
 pub(crate) mod upload_cleanup_tests;
 pub(crate) mod upload_holds;
 pub(crate) mod welcome_route_lookups;
@@ -7143,12 +7145,19 @@ impl AppClient {
                     }
                 }
             }
+            let wakes_members = published.is_some()
+                && event_wakes_members(event.kind, &event.tags, &event.pubkey);
+            if published.is_some() && !wakes_members {
+                self.disown_message_wake(group_id, &app_event_id);
+            }
             // Finalization skips an already-completed local projection, repairs
             // failed source writes, and forwards sibling updates before retiring
             // the accepted fanouts.
             self.retry_send_applied_effects_best_effort().await;
+            // After a failed checkpoint a worker still owns the wake, and its
+            // quiet retry sends it once the state is saved.
             self.save_state_with_pending_local_group_deletion_frontier_clears()?;
-            if published.is_some() && event_wakes_members(event.kind, &event.tags, &event.pubkey) {
+            if wakes_members {
                 // A checkpoint is needed only when another transport wait follows;
                 // otherwise the worker can service the already-invalidated window.
                 if should_project_locally {
@@ -7157,6 +7166,8 @@ impl AppClient {
                 self.publish_notification_trigger_best_effort(
                     group_id,
                     notifications::NotificationTrigger::NewMessage,
+                    vec![app_event_id.clone()],
+                    false,
                 )
                 .await;
                 self.remember_message_notification_sent(group_id, &app_event_id);

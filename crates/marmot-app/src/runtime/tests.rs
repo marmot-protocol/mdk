@@ -850,7 +850,7 @@ mod live_notifications {
                         Some(AccountWorkerCommand::Lifecycle(cmd))
                             if matches!(cmd.as_ref(), LifecycleCommand::CatchUp { .. }) =>
                         {
-                            let LifecycleCommand::CatchUp { respond } = *cmd else {
+                            let LifecycleCommand::CatchUp { respond, .. } = *cmd else {
                                 unreachable!("checked above");
                             };
                             let start_seq = reused_start.take().unwrap_or_else(|| {
@@ -5363,7 +5363,7 @@ async fn account_manager_shutdown_drains_worker_inserted_by_in_flight_catch_up()
         );
     });
     manager
-        .invite_catch_up_tasks
+        .post_mutation_catch_ups
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .handles
@@ -5378,7 +5378,7 @@ async fn account_manager_shutdown_drains_worker_inserted_by_in_flight_catch_up()
     });
     loop {
         let accepting = manager
-            .invite_catch_up_tasks
+            .post_mutation_catch_ups
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .accepting;
@@ -5402,7 +5402,7 @@ fn invite_catch_up_is_not_spawned_after_shutdown_stops_accepting_tasks() {
     let runtime = MarmotAppRuntime::new(MarmotApp::with_relay(dir.path(), "wss://relay.example"));
     let manager = runtime.accounts.clone();
     manager
-        .invite_catch_up_tasks
+        .post_mutation_catch_ups
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .accepting = false;
@@ -5412,7 +5412,7 @@ fn invite_catch_up_is_not_spawned_after_shutdown_stops_accepting_tasks() {
 
     assert!(
         manager
-            .invite_catch_up_tasks
+            .post_mutation_catch_ups
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .handles
@@ -5425,12 +5425,12 @@ fn invite_catch_up_is_not_spawned_after_shutdown_stops_accepting_tasks() {
 /// them wrong leaks the wrong people into search: an unaccepted invite is not
 /// a relationship yet, a group you left has stopped being one, and a frozen
 /// group cannot answer for its membership at all.
-mod co_member_eligibility {
+pub(crate) mod co_member_eligibility {
     use super::*;
     use crate::groups::{AppGroupAdminPolicyComponent, AppGroupMessageRetentionComponent};
     use crate::{AppGroupImageInput, SelfMembership};
 
-    fn group() -> AppGroupRecord {
+    pub(crate) fn group() -> AppGroupRecord {
         AppGroupRecord::new(
             hex::encode([1u8; 16]),
             crate::groups::AppGroupNostrRoutingComponent::new(cgka_traits::NostrRoutingV1 {
@@ -9060,7 +9060,7 @@ async fn catch_up_retries_only_the_worker_with_a_transient_transport_failure() {
             let AccountWorkerCommand::Lifecycle(cmd) = command else {
                 panic!("unexpected worker command");
             };
-            let LifecycleCommand::CatchUp { respond } = *cmd else {
+            let LifecycleCommand::CatchUp { respond, .. } = *cmd else {
                 panic!("unexpected worker command");
             };
             attempts += 1;
@@ -9084,7 +9084,7 @@ async fn catch_up_retries_only_the_worker_with_a_transient_transport_failure() {
         let Some(AccountWorkerCommand::Lifecycle(cmd)) = healthy_rx.recv().await else {
             panic!("expected catch-up command");
         };
-        let LifecycleCommand::CatchUp { respond } = *cmd else {
+        let LifecycleCommand::CatchUp { respond, .. } = *cmd else {
             panic!("expected catch-up command");
         };
         let _ = respond.send(AccountCatchUpOutcome {
@@ -9096,6 +9096,7 @@ async fn catch_up_retries_only_the_worker_with_a_transient_transport_failure() {
 
     let earliest_start = catch_up_account_commands_with_retry(
         vec![flaky_tx, healthy_tx],
+        false,
         Duration::from_secs(1),
         &[Duration::ZERO],
     )
@@ -9116,7 +9117,7 @@ async fn catch_up_returns_after_transient_retry_budget_is_exhausted() {
             let AccountWorkerCommand::Lifecycle(cmd) = command else {
                 panic!("unexpected worker command");
             };
-            let LifecycleCommand::CatchUp { respond } = *cmd else {
+            let LifecycleCommand::CatchUp { respond, .. } = *cmd else {
                 panic!("unexpected worker command");
             };
             attempts += 1;
@@ -9133,6 +9134,7 @@ async fn catch_up_returns_after_transient_retry_budget_is_exhausted() {
 
     let error = catch_up_account_commands_with_retry(
         vec![worker_tx],
+        false,
         Duration::from_secs(1),
         &[Duration::ZERO, Duration::ZERO],
     )
@@ -9150,7 +9152,7 @@ async fn catch_up_does_not_retry_a_closed_worker_response() {
         let Some(AccountWorkerCommand::Lifecycle(cmd)) = worker_rx.recv().await else {
             panic!("expected catch-up command");
         };
-        let LifecycleCommand::CatchUp { respond } = *cmd else {
+        let LifecycleCommand::CatchUp { respond, .. } = *cmd else {
             panic!("expected catch-up command");
         };
         drop(respond);
@@ -9166,6 +9168,7 @@ async fn catch_up_does_not_retry_a_closed_worker_response() {
 
     let error = catch_up_account_commands_with_retry(
         vec![worker_tx],
+        false,
         Duration::from_secs(1),
         &[Duration::ZERO],
     )
@@ -9206,7 +9209,7 @@ async fn catch_up_error_from_ready_account_takes_precedence_over_sibling_backoff
                     Some(AccountWorkerCommand::Lifecycle(cmd))
                         if matches!(cmd.as_ref(), LifecycleCommand::CatchUp { .. }) =>
                     {
-                        let LifecycleCommand::CatchUp { respond } = *cmd else {
+                        let LifecycleCommand::CatchUp { respond, .. } = *cmd else {
                             unreachable!("checked above");
                         };
                         drop(respond);
@@ -10236,12 +10239,12 @@ async fn create_catch_up_is_tracked_and_wired_for_prepared_initial_image() {
         .group_create_post_mutation_catch_up
         .attempts;
     let manager = &runtime.accounts;
-    let catch_ups = &manager.invite_catch_up_tasks;
+    let catch_ups = &manager.post_mutation_catch_ups;
     assert!(catch_ups.lock().unwrap().handles.is_empty());
     let barrier = Arc::new(tokio::sync::Notify::new());
     runtime
         .shared_services()
-        .set_create_group_catch_up_barrier(Some(barrier.clone()));
+        .set_post_mutation_catch_up_barrier(Some(barrier.clone()));
     let created = runtime
         .create_group_with_prepared_initial_image(
             "alice",
@@ -11007,8 +11010,49 @@ async fn subscriptions_refuse_tearing_down_account_without_caching_storage() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
-pub(crate) async fn trigger_worker_reconnect(runtime: &MarmotAppRuntime, account_id_hex: &str) {
-    let reopens_before = startup_stage_snapshot(runtime, RuntimeOp::WorkerReopen).completed;
+/// Ask the worker for a read that it answers even while a catch-up holds its
+/// client. It has then taken every command that was sent before.
+pub(crate) async fn worker_takes_earlier_commands(
+    runtime: &MarmotAppRuntime,
+    account_ref: &str,
+    hydrated: &GroupId,
+) {
+    let lane = runtime.accounts.worker_lane(account_ref).await.unwrap();
+    let shared = runtime.shared_services();
+    let (respond, answer) = lane.read_reply(shared.observer.performance(), ReadClass::R3);
+    lane.commands
+        .send(
+            GroupCommand::HydrateGroups {
+                group_ids: vec![hydrated.clone()],
+                respond,
+            }
+            .into(),
+        )
+        .await
+        .unwrap();
+    let _ = answer.await;
+}
+
+/// Whether the runtime still counts the account's worker among its own: a stop
+/// takes it out before waiting for it.
+#[cfg(feature = "test-policy-overrides")]
+pub(crate) async fn has_worker(runtime: &MarmotAppRuntime, account_id_hex: &str) -> bool {
+    let workers = runtime.accounts.workers.lock().await;
+    workers.contains_key(account_id_hex)
+}
+
+/// Stop one account's worker, as a sign-out does.
+pub(crate) async fn stop_account_worker(runtime: &MarmotAppRuntime, account_id_hex: &str) {
+    let worker = runtime.accounts.workers.lock().await.remove(account_id_hex);
+    worker.expect("worker running").shutdown().await;
+}
+
+/// Make the account's worker drop its client and wait to reconnect. Returns the
+/// worker's commands.
+pub(crate) async fn begin_worker_reconnect(
+    runtime: &MarmotAppRuntime,
+    account_id_hex: &str,
+) -> WorkerCommands {
     let mut events = runtime.subscribe();
     let commands = runtime
         .accounts
@@ -11041,9 +11085,20 @@ pub(crate) async fn trigger_worker_reconnect(runtime: &MarmotAppRuntime, account
     })
     .await
     .expect("consumer exit triggers reconnect loop");
+    commands
+}
 
+/// End the wait of [`begin_worker_reconnect`].
+pub(crate) fn reconnect_now(commands: &WorkerCommands) {
     let (respond, _rx) = oneshot::channel();
     let _ = commands.try_send(LifecycleCommand::ConnectivityRestored { respond }.into());
+}
+
+pub(crate) async fn trigger_worker_reconnect(runtime: &MarmotAppRuntime, account_id_hex: &str) {
+    let reopens_before = startup_stage_snapshot(runtime, RuntimeOp::WorkerReopen).completed;
+    let commands = begin_worker_reconnect(runtime, account_id_hex).await;
+
+    reconnect_now(&commands);
 
     tokio::time::timeout(Duration::from_secs(10), async {
         while startup_stage_snapshot(runtime, RuntimeOp::WorkerReopen).completed == reopens_before {

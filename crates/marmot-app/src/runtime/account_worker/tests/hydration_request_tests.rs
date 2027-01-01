@@ -280,7 +280,13 @@ async fn startup_publishes_while_another_chat_and_welcome_inventory_wait() {
     let commands = runtime.accounts.worker_commands("alice").await.unwrap();
     let (catch_up, mut caught_up) = oneshot::channel();
     commands
-        .send(LifecycleCommand::CatchUp { respond: catch_up }.into())
+        .send(
+            LifecycleCommand::CatchUp {
+                respond: catch_up,
+                background: false,
+            }
+            .into(),
+        )
         .await
         .unwrap();
     commands
@@ -707,7 +713,13 @@ async fn finish_hydration(
         .worker_commands("alice")
         .await
         .unwrap()
-        .send(LifecycleCommand::CatchUp { respond }.into())
+        .send(
+            LifecycleCommand::CatchUp {
+                respond,
+                background: false,
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let _ = timeout(Duration::from_secs(60), caught_up)
@@ -866,7 +878,13 @@ async fn a_hydration_request_behind_a_forget_answers_its_group_gone() {
     let commands = runtime.accounts.worker_commands("alice").await.unwrap();
     let (respond, mut caught_up) = oneshot::channel();
     commands
-        .try_send(LifecycleCommand::CatchUp { respond }.into())
+        .try_send(
+            LifecycleCommand::CatchUp {
+                respond,
+                background: false,
+            }
+            .into(),
+        )
         .unwrap();
     let (respond, forget) = oneshot::channel();
     commands

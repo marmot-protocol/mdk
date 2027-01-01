@@ -2477,6 +2477,8 @@ impl AppClient {
         self.publish_notification_trigger_best_effort(
             group_id,
             notifications::NotificationTrigger::GroupInvite,
+            Vec::new(),
+            false,
         )
         .await;
         record_app_performance(

@@ -16,7 +16,7 @@ Tier 1 approval gates, and verification reconciliation see [`../../../AGENTS.md`
   `AccountManager` holds one `SetupState` for five hooks only, each where it is called: reconcile (worker transaction
   held; it never takes it again), the teardown fence (removal and sign-out, before the worker transaction), removal
   (under the transaction, after the removal commit point), the direct-write check (under the transaction, before
-  `write_without_worker` writes) and shutdown's two phases (before the invite catch-up drain; after the first reaper
+  `write_without_worker` writes) and shutdown's two phases (before the post-mutation catch-up drain; after the first reaper
   drain). A generated setup background task continues only the account it was scheduled for
   and ends once that account is removed, signed out or set up; it never resumes or creates another identity
   (whitenoise-ios#1302). Every teardown takes the fence before it touches the account, and the runtime's `sign_out`

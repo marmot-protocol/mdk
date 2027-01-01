@@ -54,7 +54,8 @@ Related module rules (read when editing the named files under `src/runtime/`):
   host check that keeps its place behind it, mdk#3466; `account_worker/tests/sign_in_read_tests.rs` owns what the
   worker decides of a read), `account_worker/welcome_route_lookups.rs` (the worker's inbox lookups of route-less
   invitees, mdk#2261; `account_worker/tests/welcome_route_lookup_tests.rs`), `account_worker/push_triggers.rs`
-  (bounded off-lane `kind 446` push-trigger retries and opportunistic server `kind 10050` lookups, mdk#4668),
+  (the off-lane `kind 446` push-trigger work: first attempts, mdk#4827, bounded retries and opportunistic server
+  `kind 10050` lookups, mdk#4668),
   `conversation_window.rs`, `chat_list_window.rs`,
   `presentation.rs`, `presented_chat_list.rs`, `account_attention.rs` (presentation windows and account-switcher
   attention), `chat_list_selection.rs` (select-all IDs and revalidation), `user_blocks.rs`, `moderation.rs` (reports, admin labels and operator moderation reports),

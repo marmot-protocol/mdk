@@ -1705,7 +1705,13 @@ mod tests {
             .unwrap();
         let (respond, _) = oneshot::channel();
         commands
-            .send(LifecycleCommand::CatchUp { respond }.into())
+            .send(
+                LifecycleCommand::CatchUp {
+                    respond,
+                    background: false,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         WorkerCommands::unobserved(sender)
@@ -1748,6 +1754,7 @@ mod tests {
         host.try_send(
             LifecycleCommand::CatchUp {
                 respond: oneshot::channel().0,
+                background: false,
             }
             .into(),
         )

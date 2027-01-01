@@ -2283,6 +2283,15 @@ impl AppClient {
         self.retain_effect_projection(effects, "", self.wall_now_seconds(), true);
         let mut summary = self.take_pending_applied_sync_summary();
         let projected = self.retry_applied_effect_projections(&mut summary).await;
+        if projected.is_ok()
+            && self
+                .publish_checkpointed_resumed_message_notifications()
+                .await
+                .is_err()
+        {
+            // The drained events stand; the worker's quiet retry sends the wakes.
+            self.pending_runtime_group_subscription_refresh = true;
+        }
         // A failed publish is the primary error; successful native work and
         // its notifications remain retained regardless of either result.
         let result = fail_if_publish_failed(effects).and(projected.map(|_| ()));
@@ -2564,6 +2573,11 @@ impl AppClient {
         received_at: u64,
         drained: bool,
     ) {
+        // Every pass may resume an accepted send, and its projection may retire
+        // the fanout. A direct client owes the wake only in convergence.
+        if self.push_triggers.detached {
+            self.own_message_wakes(effects);
+        }
         self.note_effects_for_read_state(effects);
         self.observe_recovery_evidence(effects);
         self.remember_pending_convergence_groups(effects);
@@ -2649,15 +2663,7 @@ impl AppClient {
                 self.finalize_published_app_message_source_retention_with_status(&pending.effects)?;
             pending.leading_updates.extend(updates);
             if finalized {
-                for published in &pending.effects.published_app_messages {
-                    if let Some(ready) = self
-                        .pending_resumed_message_notifications
-                        .get_mut(&(published.group_id.clone(), published.app_event_id.clone()))
-                        && *ready != PendingMessageNotification::Sent
-                    {
-                        *ready = PendingMessageNotification::Ready;
-                    }
-                }
+                self.ready_message_wakes(&pending.effects);
             }
             pending.bookkeeping_started = true;
         }
@@ -3139,8 +3145,17 @@ impl AppClient {
         let group_hex = hex::encode(group_id.as_slice());
         self.pending_settled_scrub_groups
             .retain(|id| id != group_id);
+        let unsent = self
+            .pending_resumed_message_notifications
+            .iter()
+            .filter(|((group, _), state)| {
+                group == group_id && **state != PendingMessageNotification::Sent
+            })
+            .map(|((_, id), _)| id.clone())
+            .collect::<Vec<_>>();
         self.pending_resumed_message_notifications
             .retain(|(group, _), _| group != group_id);
+        self.release_message_wakes(group_id, &unsent);
         for summary in [
             &mut self.pending_applied_sync_summary,
             &mut self.pending_failed_sync_summary,
@@ -5538,11 +5553,7 @@ impl AppClient {
         scoped_to_group: bool,
         scoped_sync_yield: Option<&ScopedSyncYield>,
     ) -> Result<(), AppError> {
-        for published in &effects.published_app_messages {
-            self.pending_resumed_message_notifications
-                .entry((published.group_id.clone(), published.app_event_id.clone()))
-                .or_insert(PendingMessageNotification::Waiting);
-        }
+        self.own_message_wakes(effects);
         let publish_failed = fail_if_publish_failed(effects);
         let batch_pq_scan = publish_failed.is_ok()
             && self.pending_applied_effects_are_app_storage_only()
@@ -5688,6 +5699,92 @@ impl AppClient {
         Ok(())
     }
 
+    /// Own the wake of each accepted send that a pass reports, before its
+    /// finalization may retire the fanout.
+    fn own_message_wakes(&mut self, effects: &marmot_session::AccountDeviceEffects) {
+        for published in &effects.published_app_messages {
+            let state = *self
+                .pending_resumed_message_notifications
+                .entry((published.group_id.clone(), published.app_event_id.clone()))
+                .or_insert(PendingMessageNotification::Waiting);
+            if state != PendingMessageNotification::Sent {
+                self.hold_message_wake(&published.group_id, &published.app_event_id);
+            }
+        }
+    }
+
+    /// Drop the ownership that the shared projection took of a direct send which
+    /// wakes no one, before its finalization. No later pass reads its row then.
+    pub(super) fn disown_message_wake(&mut self, group: &GroupId, id: &str) {
+        if !self.push_triggers.detached {
+            return;
+        }
+        let key = (group.clone(), id.to_owned());
+        self.pending_resumed_message_notifications.remove(&key);
+        // Nothing has acknowledged the send yet, so this retires no fanout.
+        let released = self
+            .runtime
+            .release_published_app_messages(group, std::slice::from_ref(&key.1));
+        debug_assert!(released.is_ok(), "an unacknowledged message is only let go");
+    }
+
+    /// Own the wakes of accepted sends that a detached relay tail reports and no
+    /// pass owned, because the pass that left the tail failed later on.
+    pub(super) fn own_message_wakes_of_tail(
+        &mut self,
+        effects: &marmot_session::AccountDeviceEffects,
+    ) {
+        if !self.push_triggers.detached {
+            return;
+        }
+        let mut unowned = marmot_session::AccountDeviceEffects::default();
+        for published in &effects.published_app_messages {
+            let key = (published.group_id.clone(), published.app_event_id.clone());
+            if !self.pending_resumed_message_notifications.contains_key(&key)
+                // An unreadable row is read again before its wake is sent.
+                && self.sent_message_wakes(&key.0, &key.1).unwrap_or(true)
+            {
+                unowned.published_app_messages.push(published.clone());
+            }
+        }
+        self.own_message_wakes(&unowned);
+    }
+
+    /// The source rows of these sends are finalized: their wakes may go out
+    /// after the next account checkpoint.
+    pub(super) fn ready_message_wakes(&mut self, effects: &marmot_session::AccountDeviceEffects) {
+        for published in &effects.published_app_messages {
+            if let Some(ready) = self
+                .pending_resumed_message_notifications
+                .get_mut(&(published.group_id.clone(), published.app_event_id.clone()))
+                && *ready != PendingMessageNotification::Sent
+            {
+                *ready = PendingMessageNotification::Ready;
+            }
+        }
+    }
+
+    /// Whether the stored row of an accepted send still owes a wake.
+    fn sent_message_wakes(&self, group: &GroupId, id: &str) -> Result<bool, AppError> {
+        let group_hex = hex::encode(group.as_slice());
+        let sent = self
+            .app
+            .account_storage(&self.state.label)?
+            .app_storage()
+            .app_message(&group_hex, id)?;
+        Ok(match sent {
+            Some(sent) if super::push::event_wakes_members(sent.kind, &sent.tags, &sent.sender) => {
+                // A new version of an agent item has no row of its own.
+                sent.kind == MARMOT_APP_EVENT_KIND_EDIT
+                    || self
+                        .app
+                        .reaction_target(&self.state.label, &group_hex, id)?
+                        .is_some_and(|message| !message.deleted && !message.invalidated)
+            }
+            _ => false,
+        })
+    }
+
     /// Dispatch only after source finalization and the account checkpoint. A
     /// failed row read retains the obligation for the quiet worker retry.
     async fn publish_checkpointed_resumed_message_notifications(&mut self) -> Result<(), AppError> {
@@ -5700,34 +5797,22 @@ impl AppClient {
         let mut groups = HashSet::new();
         let mut completed = Vec::new();
         for (group, id) in ready {
-            let group_hex = hex::encode(group.as_slice());
-            let sent = self
-                .app
-                .account_storage(&self.state.label)?
-                .app_storage()
-                .app_message(&group_hex, &id)?;
-            let wakes = match sent {
-                Some(sent)
-                    if super::push::event_wakes_members(sent.kind, &sent.tags, &sent.sender) =>
-                {
-                    // A new version of an agent item has no row of its own.
-                    sent.kind == MARMOT_APP_EVENT_KIND_EDIT
-                        || self
-                            .app
-                            .reaction_target(&self.state.label, &group_hex, &id)?
-                            .is_some_and(|message| !message.deleted && !message.invalidated)
-                }
-                _ => false,
-            };
-            if wakes {
+            if self.sent_message_wakes(&group, &id)? {
                 groups.insert(group.clone());
             }
             completed.push((group, id));
         }
         for group in groups {
+            let sends = completed
+                .iter()
+                .filter(|(candidate, _)| candidate == &group)
+                .map(|(_, id)| id.clone())
+                .collect();
             self.publish_notification_trigger_best_effort(
                 &group,
                 notifications::NotificationTrigger::NewMessage,
+                sends,
+                true,
             )
             .await;
             // Remove each dispatched group before awaiting another one.
@@ -5739,14 +5824,78 @@ impl AppClient {
                     .insert(key.clone(), PendingMessageNotification::Sent);
             }
         }
+        let mut without_wake = HashMap::<GroupId, Vec<String>>::new();
         for key in completed {
             if self.pending_resumed_message_notifications.get(&key)
                 != Some(&PendingMessageNotification::Sent)
             {
                 self.pending_resumed_message_notifications.remove(&key);
+                without_wake.entry(key.0).or_default().push(key.1);
             }
         }
+        for (group, ids) in without_wake {
+            self.release_message_wakes(&group, &ids);
+        }
         self.retire_completed_message_notification_ownership()
+    }
+
+    /// Keep the accepted fanout of a send until [`Self::release_message_wakes`],
+    /// so a restart before attempt 1 of its wake has ended makes that attempt.
+    /// A direct client makes it before it returns and needs no hold.
+    pub(super) fn hold_message_wake(&mut self, group: &GroupId, id: &str) {
+        if self.push_triggers.detached {
+            self.runtime.hold_published_app_message(group, id);
+        }
+    }
+
+    /// Take over the wake of the sends `ids` from the client that this one
+    /// replaces: hold their fanouts, `acknowledged` there already or not, and
+    /// choose no second wake for them.
+    pub(super) fn adopt_message_wake(
+        &mut self,
+        group: &GroupId,
+        ids: &[String],
+        acknowledged: &[marmot_session::PublishedApplicationMessage],
+    ) {
+        for id in ids {
+            self.hold_message_wake(group, id);
+            self.pending_resumed_message_notifications.insert(
+                (group.clone(), id.clone()),
+                PendingMessageNotification::Sent,
+            );
+        }
+        let acknowledged = self
+            .runtime
+            .acknowledge_published_app_messages(acknowledged);
+        debug_assert!(acknowledged.is_ok(), "a held message is only noted");
+    }
+
+    /// The sends `ids` owe no wake any more: retire their accepted fanouts.
+    pub(super) fn release_message_wakes(&mut self, group: &GroupId, ids: &[String]) {
+        if !self.push_triggers.detached || ids.is_empty() {
+            return;
+        }
+        // A client that has just replaced another lists no fanouts of a group
+        // that it has not hydrated yet.
+        let hydrated = self
+            .runtime
+            .ensure_group_hydrated(group)
+            .map_err(AppError::from);
+        let released = self
+            .runtime
+            .release_published_app_messages(group, ids)
+            .map_err(AppError::from);
+        if let Err(error) = hydrated.and(released) {
+            // The next pass over the group retires the fanouts.
+            self.pending_convergence_groups.insert(group.clone());
+            tracing::warn!(
+                target: "marmot_app::client::sync",
+                method = "release_message_wakes",
+                error_kind = error.privacy_safe_kind(),
+                "published application-message cleanup deferred",
+            );
+        }
+        self.retire_sent_message_notifications_best_effort();
     }
 
     /// A direct send owns the same wake as its later accepted-fanout cleanup.
@@ -5755,6 +5904,10 @@ impl AppClient {
             (group.clone(), id.to_owned()),
             PendingMessageNotification::Sent,
         );
+        self.retire_sent_message_notifications_best_effort();
+    }
+
+    fn retire_sent_message_notifications_best_effort(&mut self) {
         if self
             .retire_completed_message_notification_ownership()
             .is_err()
@@ -5772,7 +5925,15 @@ impl AppClient {
             .filter(|(_, state)| **state == PendingMessageNotification::Sent)
             .map(|((group, _), _)| group.clone())
             .collect::<HashSet<_>>();
+        if groups.is_empty() {
+            return Ok(());
+        }
+        // An unhydrated group shows no fanouts, but it may still hold some.
+        let unhydrated = self.runtime.unhydrated_group_ids();
         for group in groups {
+            if unhydrated.contains(&group) {
+                continue;
+            }
             let fanouts = match self.runtime.outbound_fanouts_for_group(&group) {
                 Ok(fanouts) => fanouts,
                 Err(error) => {
@@ -11505,6 +11666,8 @@ mod routed_loss_observation_tests {
 
 #[cfg(test)]
 mod projection_retry_tests;
+#[cfg(test)]
+pub(crate) use projection_retry_tests::PushedGroup;
 
 #[cfg(test)]
 mod ingest_product_outcome_tests {
