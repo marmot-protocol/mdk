@@ -2159,11 +2159,21 @@ mod reinit_auto_upgrade {
         assert_eq!(schedule.undeliverable, None);
 
         let database = fixture._dir.path().join("alice.sqlite");
+        storage_sqlite::expect_uncounted_writes_for_test(&database);
         let saved_record = replace_group_maintenance_record(
             &database,
             &fixture.key,
             &group_id,
             b"transient maintenance read failure",
+        );
+        assert!(
+            fixture
+                .alice
+                .runtime
+                .session()
+                .group_maintenance(&group_id)
+                .is_err(),
+            "the corrupted maintenance record must make the read fail"
         );
 
         // Queued lookup intent survives the failed maintenance read.
