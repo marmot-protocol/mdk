@@ -833,16 +833,27 @@ impl AppClient {
     /// for history dispatch's deadline (mdk#2923).
     fn backup_role(&mut self) -> Result<Option<BackupRole>, AppError> {
         let eligibility = self.backup_eligibility();
-        let role = self.read_backup_role()?;
+        let role = match self.read_backup_role() {
+            Ok(role) => role,
+            Err(error) => {
+                // Clear any cached off-state when the read fails so
+                // `backup_eligibility_changed()` cannot spin-wake
+                // `HistoryDispatch` across a scheduled retry backoff.
+                self.backups.found_off = None;
+                return Err(error);
+            }
+        };
         if let Some(eligibility) = eligibility {
             self.backups.found_off = role.is_none().then_some(eligibility);
+        } else {
+            self.backups.found_off = None;
         }
         Ok(role)
     }
 
     /// Reads whether backups are configured, for history dispatch's
-    /// deadline, when no pass may start now. A failed read leaves the last
-    /// answer (mdk#2923).
+    /// deadline, when no pass may start now. A failed read clears any cached
+    /// off-state so unknown counts as configured (mdk#2923).
     pub(crate) fn refresh_backups_configured(&mut self) {
         if !self.runtime.maintenance_is_paused() {
             let _ = self.backup_role();

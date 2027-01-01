@@ -1464,6 +1464,16 @@ impl MemoryInputs {
     }
 }
 
+/// Exponential retry state while `unsettled` or `unsettled_account` is set
+/// (mdk#2923, mdk#3265). Starts at `RETRY_WHILE_OWED` (15 s) and doubles on
+/// each retry that reaches its deadline without settling, capped at
+/// `LONGEST_WALL_SLEEP` (15 m).
+#[derive(Clone, Copy, Debug)]
+struct UnsettledRetry {
+    next_at: tokio::time::Instant,
+    delay: Duration,
+}
+
 /// Builds and publishes A on the account worker. A directly owned client
 /// has none and publishes nothing.
 pub(crate) struct ReadStatePublisher {
@@ -1485,6 +1495,10 @@ pub(crate) struct ReadStatePublisher {
     /// KeyPackage list or recovery read did not settle: every publish then
     /// rebuilds every answer, as before marks, so a transient failure heals.
     unsettled_account: bool,
+    /// Exponential retry deadline while `unsettled || unsettled_account` is
+    /// set so an idle worker heals transient read failures without a host
+    /// command or periodic maintenance tick.
+    unsettled_retry: Option<UnsettledRetry>,
     /// What changed since the last publish (mdk#3805): a publish with no mark
     /// and unchanged [`MemoryInputs`] reads nothing.
     dirty: Dirty,
@@ -1537,12 +1551,22 @@ impl ReadStatePublisher {
     }
 
     /// How long until an answer in the published version can change with no
-    /// write, each bound measured on its own clock: KeyPackage lifetimes (the
-    /// owned list's and the recovery statuses') on the system clock,
-    /// commit-delivery bounds on the account's wall clock.
-    /// Never under a second, the clocks' resolution, so a bound the clock
-    /// does not show as passed yet is waited for rather than spun on.
-    fn deadline(&self, wall_now: Timestamp, system_now: Timestamp) -> Option<Duration> {
+    /// write or needs an unsettled retry:
+    /// - KeyPackage lifetimes (the owned list's and the recovery statuses') on
+    ///   the system clock and commit-delivery bounds on the account's wall
+    ///   clock, never under a second (the clocks' resolution) and capped at
+    ///   `LONGEST_WALL_SLEEP` (15 m) so system suspend delays an overdue
+    ///   wall-clock expiry by at most that bound.
+    /// - While `unsettled` or `unsettled_account` is set, an exponential retry
+    ///   starting at `RETRY_WHILE_OWED` (15 s) and backing off to
+    ///   `LONGEST_WALL_SLEEP` (15 m), measured on the worker's monotonic clock.
+    fn deadline(
+        &self,
+        wall_now: Timestamp,
+        system_now: Timestamp,
+        mono_now: tokio::time::Instant,
+    ) -> Option<Duration> {
+        let max_sleep = crate::runtime::account_worker::LONGEST_WALL_SLEEP;
         let remaining = |until: Timestamp, now: Timestamp| until.0.saturating_sub(now.0);
         let key_packages = self
             .key_packages_until()
@@ -1551,8 +1575,42 @@ impl ReadStatePublisher {
             .groups_window
             .until
             .map(|until| remaining(until, wall_now));
-        let seconds = key_packages.into_iter().chain(groups).min()?;
-        Some(Duration::from_secs(seconds.max(1)))
+        let time_bound = key_packages
+            .into_iter()
+            .chain(groups)
+            .min()
+            .map(|seconds| Duration::from_secs(seconds.max(1)).min(max_sleep));
+        let unsettled = self
+            .unsettled_retry
+            .map(|retry| retry.next_at.saturating_duration_since(mono_now));
+        time_bound.into_iter().chain(unsettled).min()
+    }
+
+    /// Update the exponential retry schedule after `build` refreshes
+    /// `unsettled` and `unsettled_account`. Keeping an already-armed future
+    /// deadline intact ensures unrelated worker turns neither push the retry
+    /// back nor advance its backoff before the deadline is reached.
+    fn update_unsettled_retry(&mut self, now: tokio::time::Instant) {
+        if !self.unsettled && !self.unsettled_account {
+            self.unsettled_retry = None;
+            return;
+        }
+        let base = crate::runtime::account_worker::RETRY_WHILE_OWED;
+        let max_sleep = crate::runtime::account_worker::LONGEST_WALL_SLEEP;
+        self.unsettled_retry = Some(match self.unsettled_retry {
+            Some(retry) if now < retry.next_at => retry,
+            Some(retry) => {
+                let delay = retry.delay.saturating_mul(2).min(max_sleep);
+                UnsettledRetry {
+                    next_at: now + delay,
+                    delay,
+                }
+            }
+            None => UnsettledRetry {
+                next_at: now + base,
+                delay: base,
+            },
+        });
     }
 
     pub(crate) fn new(sender: ReadStateSender, uploads_in_flight: UploadsInFlight) -> Self {
@@ -1571,6 +1629,7 @@ impl ReadStatePublisher {
             groups_key_packages: WallClockWindow::ALWAYS,
             unsettled: false,
             unsettled_account: false,
+            unsettled_retry: None,
             dirty: Dirty {
                 all: true,
                 ..Dirty::default()
@@ -1602,6 +1661,9 @@ impl ReadStatePublisher {
         self.key_packages = None;
         self.entries.clear();
         self.recovery = None;
+        self.unsettled = false;
+        self.unsettled_account = false;
+        self.unsettled_retry = None;
         self.dirty.all = true;
         self.inputs = None;
         self.reinit_lineage_heads_revision = None;
@@ -2085,6 +2147,7 @@ impl ReadStatePublisher {
                 .is_some_and(|validity| validity.reusable)
             || recovery.read().is_err()
             || self.reinit_lineage_heads_revision != revision;
+        self.update_unsettled_retry(tokio::time::Instant::now());
         self.recovery = Some(recovery);
         let valid_until = earliest(self.key_packages_until(), self.groups_window.until);
         // Version 0 is the channel's empty state, never a publish.
@@ -2403,11 +2466,15 @@ impl AppClient {
         self.read_state.as_deref().map(lock_publisher)
     }
 
-    /// How long until the published version's `valid_until` passes, when it
-    /// has one: the worker publishes then (mdk#3273).
+    /// How long until the published version's `valid_until` passes or an
+    /// unsettled retry is due, when either is armed: the worker wakes then
+    /// and republishes at the loop top (mdk#3273, mdk#2923).
     pub(crate) fn read_state_deadline(&self) -> Option<Duration> {
-        self.read_state_publisher()?
-            .deadline(self.runtime.wall_clock_now(), system_clock_now())
+        self.read_state_publisher()?.deadline(
+            self.runtime.wall_clock_now(),
+            system_clock_now(),
+            tokio::time::Instant::now(),
+        )
     }
 
     /// Publish A at a quiescent point: the end of a unit, before a reply or
@@ -3415,15 +3482,18 @@ mod tests {
     }
 
     /// The worker wakes when the first time-bound answer can change, each
-    /// bound measured on its own clock, and never sooner than a second.
+    /// bound measured on its own clock, never sooner than a second and capped
+    /// at `LONGEST_WALL_SLEEP` (15 m) so suspend delays expiries by at most
+    /// that bound.
     #[test]
     fn the_deadline_measures_each_bound_on_its_own_clock() {
         let (sender, _) = read_state_channel();
         let mut publisher = ReadStatePublisher::new(sender, UploadsInFlight::default());
-        assert_eq!(publisher.deadline(Timestamp(0), Timestamp(0)), None);
+        let mono = tokio::time::Instant::now();
+        assert_eq!(publisher.deadline(Timestamp(0), Timestamp(0), mono), None);
         publisher.groups_window.until = Some(Timestamp(1_100));
         assert_eq!(
-            publisher.deadline(Timestamp(1_000), Timestamp(50_000)),
+            publisher.deadline(Timestamp(1_000), Timestamp(50_000), mono),
             Some(Duration::from_secs(100))
         );
         let owned = marmot_session::OwnedKeyPackages {
@@ -3436,25 +3506,108 @@ mod tests {
         let (_, validity) = key_package_answer(Ok(owned), Some(1), ProtocolProfile::Current);
         publisher.key_packages = Some(validity);
         assert_eq!(
-            publisher.deadline(Timestamp(1_000), Timestamp(50_000)),
+            publisher.deadline(Timestamp(1_000), Timestamp(50_000), mono),
             Some(Duration::from_secs(30))
         );
         assert_eq!(
-            publisher.deadline(Timestamp(1_100), Timestamp(50_000)),
+            publisher.deadline(Timestamp(1_100), Timestamp(50_000), mono),
             Some(Duration::from_secs(1)),
             "a bound the clock reached waits a second, not zero"
         );
         publisher.groups_window.until = None;
         assert_eq!(
-            publisher.deadline(Timestamp(0), Timestamp(50_010)),
+            publisher.deadline(Timestamp(0), Timestamp(50_010), mono),
             Some(Duration::from_secs(20))
         );
         // A recovery status's KeyPackage bound is on the system clock too.
         publisher.groups_key_packages.until = Some(Timestamp(50_015));
         assert_eq!(
-            publisher.deadline(Timestamp(50_014), Timestamp(50_010)),
+            publisher.deadline(Timestamp(50_014), Timestamp(50_010), mono),
             Some(Duration::from_secs(5))
         );
+        // Far-future wall/system bounds cap at LONGEST_WALL_SLEEP (15 m) so a
+        // wall-clock jump while the monotonic clock pauses during suspend
+        // rechecks within 15 m.
+        publisher.key_packages = None;
+        publisher.groups_key_packages.until = None;
+        publisher.groups_window.until = Some(Timestamp(10_000));
+        assert_eq!(
+            publisher.deadline(Timestamp(1_000), Timestamp(1_000), mono),
+            Some(crate::runtime::account_worker::LONGEST_WALL_SLEEP)
+        );
+        assert!(
+            publisher.deadline_passed(Timestamp(10_000), Timestamp(1_000)),
+            "once wall time jumps past the expiry during suspend, the recheck rebuilds"
+        );
+    }
+
+    /// While `unsettled` or `unsettled_account` is set, `ReadStatePublisher::deadline`
+    /// retries starting at 15 s and backs off exponentially to `LONGEST_WALL_SLEEP`
+    /// (15 m). Unrelated publishes before the armed retry deadline neither push
+    /// it back nor advance the backoff early, and settling or `forget_inputs`
+    /// clears it immediately (mdk#2923, mdk#3265).
+    #[test]
+    fn unsettled_read_state_deadline_backs_off_exponentially_and_resets_on_settle() {
+        let (sender, _) = read_state_channel();
+        let mut publisher = ReadStatePublisher::new(sender, UploadsInFlight::default());
+        let mut now = tokio::time::Instant::now();
+
+        // Both flags clear -> no retry deadline.
+        publisher.update_unsettled_retry(now);
+        assert_eq!(publisher.deadline(Timestamp(0), Timestamp(0), now), None);
+
+        // `unsettled_account` arms 15 s, then doubles up to LONGEST_WALL_SLEEP (900 s).
+        publisher.unsettled_account = true;
+        let expected_secs = [15, 30, 60, 120, 240, 480, 900, 900];
+        for secs in expected_secs {
+            publisher.update_unsettled_retry(now);
+            assert_eq!(
+                publisher.deadline(Timestamp(0), Timestamp(0), now),
+                Some(Duration::from_secs(secs)),
+                "expected {secs} s backoff step"
+            );
+            // An unrelated publish mid-wait keeps the remaining time and delay intact.
+            let mid = now + Duration::from_secs(5);
+            publisher.update_unsettled_retry(mid);
+            assert_eq!(
+                publisher.deadline(Timestamp(0), Timestamp(0), mid),
+                Some(Duration::from_secs(secs - 5)),
+                "unrelated publish mid-wait must preserve deadline and backoff step"
+            );
+            now += Duration::from_secs(secs);
+        }
+
+        // Settling clears the retry immediately; a later failure starts at 15 s again.
+        publisher.unsettled_account = false;
+        publisher.update_unsettled_retry(now);
+        assert_eq!(publisher.deadline(Timestamp(0), Timestamp(0), now), None);
+
+        // Group-level `unsettled` also arms the 15 s retry and takes `min` with time bounds.
+        publisher.unsettled = true;
+        publisher.update_unsettled_retry(now);
+        assert_eq!(
+            publisher.deadline(Timestamp(0), Timestamp(0), now),
+            Some(Duration::from_secs(15))
+        );
+        publisher.groups_window.until = Some(Timestamp(1_005));
+        assert_eq!(
+            publisher.deadline(Timestamp(1_000), Timestamp(0), now),
+            Some(Duration::from_secs(5)),
+            "an earlier time-bound deadline still wins over the 15 s unsettled retry"
+        );
+        publisher.groups_window.until = Some(Timestamp(1_100));
+        assert_eq!(
+            publisher.deadline(Timestamp(1_000), Timestamp(0), now),
+            Some(Duration::from_secs(15)),
+            "the 15 s unsettled retry wins over a later time-bound deadline"
+        );
+
+        // `forget_inputs` resets unsettled state and backoff on client reopen.
+        publisher.forget_inputs();
+        publisher.groups_window.until = None;
+        assert!(!publisher.unsettled);
+        assert!(!publisher.unsettled_account);
+        assert_eq!(publisher.deadline(Timestamp(0), Timestamp(0), now), None);
     }
 
     /// A skip holds only while both clocks stay inside the window the

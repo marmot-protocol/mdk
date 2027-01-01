@@ -950,3 +950,131 @@ async fn runner_turns_scope_read_state_dirtying_without_full_rebuilds() {
     );
     runtime.shutdown().await;
 }
+
+/// After a transient storage failure causes A to publish a cached error
+/// (`unsettled_account`), an idle worker heals once the fault clears with an
+/// empty command queue, via `ReadStatePublisher::deadline`'s 15 s retry — not
+/// by relying on the 15 s watchdog or a host read waking the worker
+/// (mdk#2923, mdk#3265).
+#[tokio::test(start_paused = true)]
+async fn idle_worker_heals_cached_read_state_error_without_commands_or_watchdog() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(&dir);
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .expect("startup finished");
+
+    let op_count = |operation| {
+        runtime
+            .app_performance_snapshot()
+            .runtime_operations
+            .into_iter()
+            .find(|s| s.operation == operation)
+            .expect("runtime op")
+            .completed
+    };
+
+    // Align right after a 15 s watchdog tick so the next watchdog tick is a
+    // full 15 s away.
+    let ticks_before = op_count(RuntimeOp::WorkerMaintenance);
+    tokio::time::advance(Duration::from_secs(15)).await;
+    for _ in 0..16 {
+        tokio::time::sleep_until(TokioInstant::now() + Duration::from_millis(1)).await;
+        if op_count(RuntimeOp::WorkerMaintenance) > ticks_before {
+            break;
+        }
+    }
+    assert!(
+        op_count(RuntimeOp::WorkerMaintenance) > ticks_before,
+        "aligned on a watchdog tick"
+    );
+
+    // Advance 5 s into the tick interval (next watchdog tick is ~10 s away).
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::sleep_until(TokioInstant::now() + Duration::from_millis(1)).await;
+
+    // Inject a transient storage read failure on `peer_pq_key_alerts` and
+    // flip `maintenance_paused` so A publishes the failure and sets
+    // `unsettled_account`, arming a 15 s unsettled retry (~5 s past the next
+    // watchdog tick).
+    let app_storage = app.account_storage("alice").unwrap().app_storage();
+    app_storage
+        .execute_batch_for_test(
+            "ALTER TABLE peer_pq_key_alerts RENAME TO peer_pq_key_alerts_fault;",
+        )
+        .unwrap();
+    runtime.pause_maintenance("alice").await.unwrap();
+
+    // Host read serves the cached StorageError straight from A without
+    // waking the worker.
+    assert!(
+        matches!(
+            runtime.peer_pq_key_alerts("alice").await,
+            Err(AppError::Storage(_))
+        ),
+        "A must cache and serve the transient storage failure"
+    );
+
+    // Let the next watchdog tick fire at +10 s while the fault is still
+    // active: because `now < next_retry_at`, this unrelated worker turn must
+    // keep the retry armed for +5 s rather than pushing it back or backing
+    // off prematurely.
+    let ticks_mid = op_count(RuntimeOp::WorkerMaintenance);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    for _ in 0..16 {
+        tokio::time::sleep_until(TokioInstant::now() + Duration::from_millis(1)).await;
+        if op_count(RuntimeOp::WorkerMaintenance) > ticks_mid {
+            break;
+        }
+    }
+    let ticks_after_mid = op_count(RuntimeOp::WorkerMaintenance);
+    assert!(
+        ticks_after_mid > ticks_mid,
+        "watchdog tick fired while fault was still active"
+    );
+
+    // Clear the transient storage fault while leaving the command queue empty.
+    app_storage
+        .execute_batch_for_test(
+            "ALTER TABLE peer_pq_key_alerts_fault RENAME TO peer_pq_key_alerts;",
+        )
+        .unwrap();
+
+    // Before the retry fires, host reads still receive the cached error from
+    // A without waking the worker.
+    assert!(
+        matches!(
+            runtime.peer_pq_key_alerts("alice").await,
+            Err(AppError::Storage(_))
+        ),
+        "host read must not wake the worker before the retry deadline"
+    );
+
+    // Advance 5.5 s to cross the 15 s unsettled retry (~9.5 s BEFORE the next
+    // watchdog tick). The idle worker must wake on `read_state_deadline` and
+    // heal A with zero commands sent and zero watchdog ticks.
+    tokio::time::advance(Duration::from_millis(5_500)).await;
+    for _ in 0..16 {
+        tokio::time::sleep_until(TokioInstant::now() + Duration::from_millis(1)).await;
+        if runtime.peer_pq_key_alerts("alice").await.is_ok() {
+            break;
+        }
+    }
+    assert_eq!(
+        op_count(RuntimeOp::WorkerMaintenance),
+        ticks_after_mid,
+        "healing must come from ReadStatePublisher::deadline, not a watchdog tick"
+    );
+    assert_eq!(
+        runtime
+            .peer_pq_key_alerts("alice")
+            .await
+            .expect("idle worker must heal cached read-state error after fault clears"),
+        Vec::new(),
+    );
+
+    drop(app_storage);
+    runtime.shutdown_and_close().await.unwrap();
+}

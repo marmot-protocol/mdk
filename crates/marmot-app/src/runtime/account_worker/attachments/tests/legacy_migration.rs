@@ -315,10 +315,13 @@ async fn the_worker_compacts_only_when_the_maintenance_task_flags_it() {
 /// The housekeeping job's schedule and the watchdog read one answer: owed on
 /// a fresh worker, and nothing at all with cursors frozen, where the batch
 /// never runs, so a frozen worker's watchdog counts no miss on every tick
-/// (mdk#2923 step B).
+/// (mdk#2923 step B). Likewise, a post-commit media-cleanup signal must not
+/// arm 15 s `AttachmentPass` polling on a frozen-cursor runtime where transfer
+/// passes never run `spawn_media_sweep`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn housekeeping_owes_nothing_where_its_batch_cannot_run() {
-    let (_dir, mut client, _storage, _reference) = offline_fixture().await;
+    use media_store::MediaCatalog as _;
+    let (_dir, mut client, storage, _reference) = offline_fixture().await;
     let admission = Admission::default();
     assert!(housekeeping_owed_now(&client, &admission, false));
     assert!(next_housekeeping_at(&client, &admission, false).is_some());
@@ -326,6 +329,73 @@ async fn housekeeping_owes_nothing_where_its_batch_cannot_run() {
     client.app.inner_mut().config.cursor_persistence = crate::CursorPersistence::Frozen;
     assert!(!housekeeping_owed_now(&client, &admission, false));
     assert_eq!(next_housekeeping_at(&client, &admission, false), None);
+
+    // Trigger a post-commit media_cleanup increment on the frozen account and
+    // confirm `next_pass_at` stays on the hourly floor rather than polling
+    // every 15 s.
+    let catalog = storage_sqlite::SqliteMediaCatalog::new(storage.app_storage());
+    let id = media_store::FileId([0x44; 16]);
+    catalog
+        .insert_pending(&media_store::NewFile {
+            id,
+            key: media_store::FileKey::from_bytes([2; 32]),
+            category: Category::Retained,
+            byte_len: 1,
+            digest: [3; 32],
+            created_at: 1,
+        })
+        .unwrap();
+    assert!(catalog.abandon_pending(id).unwrap());
+    assert!(client.app.storage_work_media_cleanup(&client.state.label) > 0);
+    let before = TokioInstant::now();
+    let (at, _wall) = next_pass_at(&client, &admission);
+    assert!(
+        at >= before + HOUSEKEEPING_RECHECK_INTERVAL - Duration::from_secs(1),
+        "frozen-cursor runtime must stay on the hourly floor after media_cleanup"
+    );
+}
+
+/// A leftover `attachment_worker_demand` row (`pending_now`) keeps
+/// `next_pass_at` within `RETRY_WHILE_OWED` (15 s) for a non-frozen,
+/// automatic, app-managed client even when sweep latches are settled, while a
+/// `HostManaged` client stays on the hourly idle floor (mdk#2923, mdk#3265).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn next_pass_at_retries_leftover_pending_now_demand_for_app_managed_only() {
+    use crate::runtime::account_worker::schedule::RETRY_WHILE_OWED;
+    let (_dir, mut client, storage, _reference) = offline_fixture().await;
+    let schedule = storage
+        .app_storage()
+        .attachment_work_schedule(true)
+        .expect("schedule");
+    assert!(
+        schedule.pending_now && !schedule.polling && schedule.next_at.is_none(),
+        "fixture must expose a pure pending_now demand with no timed row or polling flag"
+    );
+
+    let mut admission = Admission::default();
+    admission.latches.sweep_storage_work_seen =
+        client.app.storage_work_media_cleanup(&client.state.label);
+
+    // App-managed (`NativeAutomatic`) non-frozen client retries within 15 s.
+    let before = TokioInstant::now();
+    let (at, wall) = next_pass_at(&client, &admission);
+    assert_eq!(wall, None);
+    assert!(
+        at <= before + RETRY_WHILE_OWED + Duration::from_secs(1),
+        "leftover pending_now demand must arm 15 s retry for app-managed client"
+    );
+
+    // Host-managed client leaves automatic demand to the host and stays on the
+    // hourly idle floor.
+    client.app.inner_mut().config.attachment_acquisition_mode =
+        crate::AttachmentAcquisitionMode::HostManaged;
+    let before = TokioInstant::now();
+    let (at, wall) = next_pass_at(&client, &admission);
+    assert_eq!(wall, None);
+    assert!(
+        at >= before + HOUSEKEEPING_RECHECK_INTERVAL - Duration::from_secs(1),
+        "HostManaged client must stay on the hourly floor despite pending_now demand"
+    );
 }
 
 /// A media row deleted outside the attachment pass, here an abandoned

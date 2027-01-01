@@ -416,6 +416,7 @@ impl AppClient {
                 Ok(Some(events)) => events,
                 Ok(None) => {
                     storage.send_history_delivery_by_blossom(&owed, self.wall_now_seconds())?;
+                    self.note_history_dispatch_changed();
                     continue;
                 }
                 Err(AppError::DeviceGroupRefused(reason)) => {
