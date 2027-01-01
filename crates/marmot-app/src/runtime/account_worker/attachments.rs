@@ -1178,10 +1178,11 @@ fn retry_at(storage: &SqliteAppStorage, job: &AttachmentAcquisition, now: u64) -
 }
 
 /// What the attachment pass next owes (mdk#2923 step B): the earliest timed
-/// row, whether some work has to be polled for, and whether event-created
-/// work waits now. A failed read counts as work to poll for.
+/// row and whether some work has to be polled for. A failed read counts as
+/// work to poll for.
 fn pass_work(client: &AppClient, admission: &Admission) -> PassWork {
     use std::sync::atomic::Ordering;
+    let frozen = client.app.cursor_persistence() == crate::CursorPersistence::Frozen;
     let read = (|| {
         let storage = client.app.account_storage(&client.state.label)?;
         let app_storage = storage.app_storage();
@@ -1191,9 +1192,11 @@ fn pass_work(client: &AppClient, admission: &Admission) -> PassWork {
             ))?
             .automatic;
         let mut work = app_storage.attachment_work_schedule(automatic)?;
-        // The pass admits demands only for automatic, app-managed downloads;
-        // otherwise they wait for the host and are not owed here.
-        work.pending_now &= automatic
+        // The pass admits demands only for automatic, app-managed downloads on
+        // non-frozen runtimes; otherwise they wait for the host and are not
+        // owed here.
+        work.pending_now &= !frozen
+            && automatic
             && client.app.inner.config.attachment_acquisition_mode
                 != crate::AttachmentAcquisitionMode::HostManaged;
         Ok::<_, AppError>(work)
@@ -1203,7 +1206,6 @@ fn pass_work(client: &AppClient, admission: &Admission) -> PassWork {
             now: scheduler_now(client),
             next_at: None,
             polling: true,
-            pending_now: false,
             rescan_at: None,
         };
     };
@@ -1213,19 +1215,21 @@ fn pass_work(client: &AppClient, admission: &Admission) -> PassWork {
     let latches = &admission.latches;
     let storage_work_cleanup = client.app.storage_work_media_cleanup(&client.state.label);
     // A media sweep batch wakes nothing when it ends, a deletion that arrived
-    // while a sweep was running still owes a sweep after it finishes, and a
+    // while a sweep was running still owes a sweep after it finishes (skipped
+    // on Frozen runtimes, where transfer passes never run `spawn_media_sweep`),
+    // a cross-connection demand left behind after a pass retries in 15 s, and a
     // failed sweep batch owes a rescan the next pass schedules: poll for those.
     // An upload promotion's completion wakes the worker itself (#3374).
     let polling = work.polling
+        || work.pending_now
         || running(&admission.media_sweep)
         || latches.sweep_unfinished.load(Ordering::Acquire)
-        || latches.sweep_storage_work_seen != storage_work_cleanup
+        || (!frozen && latches.sweep_storage_work_seen != storage_work_cleanup)
         || (latches.sweep_rescan.load(Ordering::Acquire) && latches.sweep_rescan_due.is_none());
     PassWork {
         now: scheduler_now(client),
         next_at: work.next_at,
         polling,
-        pending_now: work.pending_now,
         rescan_at: latches.sweep_rescan_due,
     }
 }
@@ -1234,7 +1238,6 @@ struct PassWork {
     now: u64,
     next_at: Option<u64>,
     polling: bool,
-    pending_now: bool,
     rescan_at: Option<TokioInstant>,
 }
 
@@ -1276,8 +1279,7 @@ pub(super) fn next_pass_at(
 /// The watchdog's read: whether the attachment pass has work due now.
 pub(super) fn pass_owed_now(client: &AppClient, admission: &Admission) -> bool {
     let work = pass_work(client, admission);
-    work.pending_now
-        || work.polling
+    work.polling
         || work.next_at.is_some_and(|at| at <= work.now)
         || work.rescan_at.is_some_and(|at| at <= TokioInstant::now())
 }

@@ -283,7 +283,9 @@ Nested and sibling module rules:
   pending bundle's `not_before`), and the read fully succeeded, with no bundle skipped as undecodable and no lifetime
   check that disagrees with that reading. `ReadState::valid_until` is the earliest window end;
   a change of it alone publishes a version, and the worker loop wakes when it passes
-  (`AppClient::read_state_deadline`, each bound on its own clock) and publishes at the loop top. A rebuilt entry
+  (`AppClient::read_state_deadline`, each bound on its own clock, capped at `LONGEST_WALL_SLEEP`) or on an exponential
+  retry (`15 s` doubling to `LONGEST_WALL_SLEEP`) while `unsettled` or `unsettled_account` is set, and publishes at
+  the loop top. A rebuilt entry
   whose answers equal the published ones (`GroupAnswers::same_as`, which destructures every field) keeps the
   published entry and the version. A new input of a reused answer must be in its validity or move one of
   its counts (a new table needs a `storage-sqlite` `cross/group_writes.rs` trigger). While a worker runs, write

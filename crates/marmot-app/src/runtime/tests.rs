@@ -7918,6 +7918,94 @@ async fn idle_ticks_with_device_groups_and_no_backups_stop_history_dispatch() {
     idle.runtime.shutdown().await;
 }
 
+/// Enabling backups while a failed Blossom history transfer is backing off
+/// (arming a 1-hour future wall deadline on `Job::HistoryDispatch`) must pull
+/// `HistoryDispatch` forward immediately on the next worker turn rather than
+/// waiting for the backoff deadline or tripping the watchdog (mdk#2923, mdk#3265).
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test(flavor = "current_thread")]
+async fn enabling_backups_during_blossom_backoff_wakes_history_dispatch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![],
+        crate::MarmotAppConfig::white_noise()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_open_ranking_provider(None, Vec::new())
+            .with_device_groups(true),
+    );
+    app.account_home()
+        .create_account("alice")
+        .expect("create alice");
+
+    // Seed an owed history delivery backed off 1 hour into the future so
+    // startup `HistoryDispatch` finds backups off AND arms a future wall
+    // deadline (`schedule.pending(HistoryDispatch) == true`).
+    let now = crate::unix_now_seconds();
+    let app_storage = app.account_storage("alice").expect("storage").app_storage();
+    app_storage
+        .owe_history_delivery("aa", "bb", now)
+        .expect("owe delivery");
+    let owed = app_storage
+        .unsent_history_deliveries()
+        .expect("unsent")
+        .remove(0);
+    app_storage
+        .send_history_delivery_by_blossom(&owed, now)
+        .expect("mark blossom");
+    let owed = app_storage
+        .unsent_history_deliveries()
+        .expect("unsent")
+        .remove(0);
+    app_storage
+        .defer_blossom_history_delivery(&owed, now + 3_600)
+        .expect("defer blossom 1h");
+    assert_eq!(
+        app_storage
+            .history_dispatch_next_at(false)
+            .expect("next_at"),
+        Some(now + 3_600)
+    );
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.expect("reconcile");
+    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenanceHistoryDispatch) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup history dispatch runs and arms 1h wall backoff");
+    crate::worker_fences::worker_round_trip(&runtime, "alice")
+        .await
+        .expect("worker settled after startup dispatch");
+
+    // Enable backups without advancing wall time: the next worker turn must
+    // see `backup_eligibility_changed()` despite the 1h wall deadline and wake
+    // `HistoryDispatch` immediately without waiting for any watchdog tick.
+    let dispatched = count(RuntimeOp::WorkerMaintenanceHistoryDispatch);
+    app_storage
+        .keep_recovery_key(&[7; 32])
+        .expect("keep recovery key");
+    crate::worker_fences::worker_round_trip(&runtime, "alice")
+        .await
+        .expect("worker round trip after keeping key");
+    timeout(Duration::from_secs(5), async {
+        while count(RuntimeOp::WorkerMaintenanceHistoryDispatch) == dispatched {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("enabling backups during Blossom backoff must wake HistoryDispatch immediately");
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeHistoryDispatch),
+        0,
+        "enabling backups during Blossom backoff must wake HistoryDispatch without tripping watchdog"
+    );
+    runtime.shutdown().await;
+}
+
 /// What [`idle_ticks_run_nothing`] saw: history dispatch runs before its
 /// three idle ticks, and the writer transactions those ticks took.
 struct IdleTicks {

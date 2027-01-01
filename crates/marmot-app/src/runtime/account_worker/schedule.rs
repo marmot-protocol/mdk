@@ -16,12 +16,12 @@ use tokio::time::Instant;
 
 /// How soon a job that still has work after it ran runs again: the
 /// maintenance tick's cadence, so nothing waits longer than it did.
-pub(super) const RETRY_WHILE_OWED: Duration = Duration::from_secs(15);
+pub(crate) const RETRY_WHILE_OWED: Duration = Duration::from_secs(15);
 
 /// The longest the worker sleeps toward a wall-clock time before it looks
 /// again. Its clock stops while the device is suspended and wall time does
 /// not, so a longer sleep could wake long after the time it aimed at.
-pub(super) const LONGEST_WALL_SLEEP: Duration = Duration::from_secs(15 * 60);
+pub(crate) const LONGEST_WALL_SLEEP: Duration = Duration::from_secs(15 * 60);
 
 /// When, by the worker's clock, to look again for work due at unix second
 /// `at`: then, or in at most [`LONGEST_WALL_SLEEP`], so a suspend delays it

@@ -2339,3 +2339,91 @@ async fn pq_device_group_uses_mlkem768_history_keys_and_delivers_22_kib_inline_o
     }
     scenario().await;
 }
+
+/// An owed history delivery that could not yet be sent via Blossom when
+/// `HistoryDispatch` ran at startup (because a local `bring_history` settings
+/// edit was still pending recovery) must wake `HistoryDispatch` immediately
+/// once `send_owed_history_deliveries` records `blossom_due_at`, without
+/// relying on the 15 s watchdog or backup-eligibility changes
+/// (mdk#2923, mdk#3265).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_blossom_history_admission_wakes_settled_worker() {
+    let (mut devices, group) = tagging_devices().await;
+    // Enable backups with a 24 h future `backup_schedule` so startup
+    // `HistoryDispatch` leaves `found_off == None` (`backup_eligibility_changed`
+    // stays false even when settings recovery advances the device-group epoch)
+    // and arms only a far-future wall deadline. Only
+    // `note_history_dispatch_changed()` in `send_owed_history_deliveries` can
+    // wake `HistoryDispatch` for the promoted Blossom upload.
+    let shown = devices.phone.begin_recovery_words().unwrap();
+    devices
+        .phone
+        .confirm_recovery_words(&super::backups::answers(&shown))
+        .await
+        .unwrap();
+    let blossom = local_blossom();
+    let chat = create_chat(&mut devices.phone, "deferred-blossom", &[]).await;
+    send_oversized_history(&mut devices.phone, &chat, &blossom.url).await;
+    add_laptop(&mut devices, &chat).await;
+    // Lose the local `bring_history = true` toggle so `history_settings_ready`
+    // holds the owed delivery until session maintenance recovers the edit.
+    lose_phone_edit(&mut devices, &group, Some(true)).await;
+    devices.phone.drive_history_deliveries().await;
+
+    let phone_storage = alice_storage(&devices.phone_app);
+    phone_storage
+        .schedule_backup_pass(storage_sqlite::BackupSchedule {
+            next_pass_at: crate::unix_now_seconds() + 86_400,
+            failed_passes: 0,
+        })
+        .unwrap();
+    let pending = unsent(&phone_storage);
+    assert_eq!(pending.len(), 1);
+    assert!(
+        pending[0].blossom_due_at.is_none(),
+        "blossom upload must not be armed before settings settle"
+    );
+
+    let Devices {
+        _dirs,
+        phone_app,
+        phone,
+        laptop,
+        ..
+    } = devices;
+    drop((phone, laptop));
+
+    // When the worker opens, startup `HistoryDispatch` runs before startup
+    // `SessionMaintenance`, sees `blossom_due_at == NULL` and a 24 h backup
+    // schedule (`found_off == None`), and sleeps on the 24 h wall deadline.
+    // `SessionMaintenance` then recovers the lost settings edit and calls
+    // `send_history_delivery_by_blossom`; its wake must immediately run
+    // `HistoryDispatch` and upload the blob without tripping the watchdog.
+    let (runtime, _events) = start_observed_runtime(&phone_app).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !unsent(&phone_storage).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("deferred Blossom admission must wake HistoryDispatch and send the delivery");
+    assert_eq!(
+        blossom.blobs.lock().unwrap().len(),
+        1,
+        "deferred Blossom upload must reach Blossom immediately"
+    );
+    let missed = runtime
+        .app_performance_snapshot()
+        .runtime_operations
+        .into_iter()
+        .find(|s| {
+            s.operation == crate::RuntimePerformanceOperation::WatchdogMissedWakeHistoryDispatch
+        })
+        .expect("watchdog op")
+        .completed;
+    assert_eq!(
+        missed, 0,
+        "deferred Blossom admission must wake HistoryDispatch without tripping watchdog"
+    );
+    runtime.shutdown().await;
+}

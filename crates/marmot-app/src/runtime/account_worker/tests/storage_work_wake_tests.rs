@@ -883,3 +883,172 @@ async fn engine_storage_draft_confirm_delete_wakes_housekeeping_and_media_sweep_
     drop(storage);
     f.runtime.shutdown_and_close().await.unwrap();
 }
+
+/// On a `CursorPersistence::Frozen` runtime (e.g. an iOS NSE wake process),
+/// post-commit storage-work notifications for `attachment_worker_demand` and
+/// `media_files` deletions must not wake `AttachmentPass` or `Housekeeping`
+/// turns (mdk#2923, mdk#3265).
+#[tokio::test(start_paused = true)]
+async fn frozen_worker_ignores_storage_work_wakes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise()
+            .with_device_groups(false)
+            .with_allow_loopback_relay_endpoints(true)
+            .with_cursor_persistence(crate::CursorPersistence::Frozen),
+    )
+    .with_test_relay_client(relay);
+    app.account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let mut seed_client = app.client("alice").await.expect("open seed client");
+    let group = seed_client
+        .create_group("frozen storage-work chat", &[])
+        .await
+        .expect("create group")
+        .operation
+        .expect("created group id");
+    let group_id_hex = hex::encode(group.as_slice());
+    drop(seed_client);
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime
+        .reconcile_accounts()
+        .await
+        .expect("reconcile frozen alice worker");
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .expect("frozen alice finishes startup");
+
+    // Wait for the initial startup scheduled AttachmentPass and Housekeeping
+    // turns to finish before sampling baselines so delayed startup spans
+    // cannot land after the baseline (command fences have higher priority than
+    // scheduled jobs in the biased worker select!).
+    for _ in 0..64 {
+        if op_count(&runtime, RuntimeOp::WorkerAttachmentPass) > 0
+            && op_count(&runtime, RuntimeOp::WorkerMaintenanceCompaction) > 0
+            && !any_housekeeping_in_flight(&runtime)
+        {
+            break;
+        }
+        tokio::time::sleep_until(tokio::time::Instant::now() + Duration::from_millis(25)).await;
+    }
+    assert!(
+        op_count(&runtime, RuntimeOp::WorkerAttachmentPass) > 0
+            && op_count(&runtime, RuntimeOp::WorkerMaintenanceCompaction) > 0,
+        "startup scheduled AttachmentPass and Housekeeping must finish before sampling baselines"
+    );
+    crate::worker_fences::worker_round_trip(&runtime, "alice")
+        .await
+        .expect("frozen worker settles");
+
+    let storage = app.account_storage("alice").expect("alice storage");
+    let app_storage = storage.app_storage();
+
+    // Seed a pending media file first so we can delete it after recording
+    // baselines.
+    let catalog = SqliteMediaCatalog::new(app_storage.clone());
+    let file_id = media_store::FileId([0x77; 16]);
+    catalog
+        .insert_pending(&media_store::NewFile {
+            id: file_id,
+            key: media_store::FileKey::from_bytes([0x11; 32]),
+            category: Category::Retained,
+            byte_len: 16,
+            digest: [0x22; 32],
+            created_at: 1,
+        })
+        .expect("insert pending media file");
+    crate::worker_fences::worker_round_trip(&runtime, "alice")
+        .await
+        .expect("worker round trip before mutations");
+
+    let storage_work_rx = app.subscribe_storage_work("alice");
+    let pass_before = op_count(&runtime, RuntimeOp::WorkerAttachmentPass);
+    let compact_before = op_count(&runtime, RuntimeOp::WorkerMaintenanceCompaction);
+    let batch_before = op_count(&runtime, RuntimeOp::WorkerMaintenanceHousekeepingBatch);
+    let demand_before = storage_work_rx.borrow().attachment_demand;
+    let cleanup_before = storage_work_rx.borrow().media_cleanup;
+
+    // 1. Trigger a `media_files` deletion (media cleanup wake).
+    assert!(catalog.abandon_pending(file_id).expect("abandon pending"));
+    assert!(
+        storage_work_rx.borrow().media_cleanup > cleanup_before,
+        "abandoning a pending file must advance storage_work media_cleanup"
+    );
+
+    // 2. Trigger an `attachment_worker_demand` insert (attachment demand wake).
+    let (mut reference, _) = crate::media::tests::attachment_worker_fixture(b"frozen-demand");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("https://media.example/{}", reference.ciphertext_sha256),
+    }];
+    let tag = vec![
+        "imeta".into(),
+        format!("v {}", reference.version),
+        format!("locator blossom-v1 {}", reference.locators[0].value),
+        format!("ciphertext_sha256 {}", reference.ciphertext_sha256),
+        format!("plaintext_sha256 {}", reference.plaintext_sha256),
+        format!("nonce {}", reference.nonce_hex),
+        format!("m {}", reference.media_type),
+        format!("filename {}", reference.file_name),
+    ];
+    app.record_account_app_event(
+        "alice",
+        &AppMessageProjection {
+            group_id_hex,
+            message_id_hex: "dd".repeat(32),
+            source_message_id_hex: Some("ee".repeat(32)),
+            source_epoch: Some(0),
+            direction: "received".into(),
+            sender: "33".repeat(32),
+            plaintext: String::new(),
+            kind: 9,
+            tags: vec![tag],
+            recorded_at: Some(crate::unix_now_seconds()),
+            retention: None,
+            origin_commit_id: None,
+            authority: None,
+            moderation_grant: false,
+        },
+    )
+    .expect("record received attachment message");
+    assert!(
+        storage_work_rx.borrow().attachment_demand > demand_before,
+        "recording a received attachment must advance storage_work attachment_demand"
+    );
+
+    // Give the worker several paused timer barriers + round trips: neither
+    // AttachmentPass nor Housekeeping/Compaction may run on a Frozen worker.
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(15)).await;
+        tokio::time::sleep_until(tokio::time::Instant::now() + Duration::from_millis(1)).await;
+        tokio::time::sleep_until(tokio::time::Instant::now() + Duration::from_millis(1)).await;
+        crate::worker_fences::worker_round_trip(&runtime, "alice")
+            .await
+            .expect("frozen worker round trip");
+    }
+
+    assert_eq!(
+        op_count(&runtime, RuntimeOp::WorkerAttachmentPass),
+        pass_before,
+        "Frozen worker must ignore attachment_worker_demand storage-work wakes"
+    );
+    assert_eq!(
+        op_count(&runtime, RuntimeOp::WorkerMaintenanceCompaction),
+        compact_before,
+        "Frozen worker must ignore media_cleanup storage-work wakes for compaction"
+    );
+    assert_eq!(
+        op_count(&runtime, RuntimeOp::WorkerMaintenanceHousekeepingBatch),
+        batch_before,
+        "Frozen worker must not run housekeeping batches after storage-work wakes"
+    );
+
+    drop(app_storage);
+    drop(storage);
+    runtime.shutdown_and_close().await.unwrap();
+}

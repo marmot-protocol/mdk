@@ -13,6 +13,7 @@ mod read_queue;
 pub(crate) mod recovery_credits;
 mod relay_checks;
 mod schedule;
+pub(crate) use schedule::{LONGEST_WALL_SLEEP, RETRY_WHILE_OWED};
 mod sign_in_reads;
 mod welcome_route_lookups;
 mod welcome_runs;
@@ -3601,10 +3602,12 @@ async fn run_app_runtime_account_worker(
                         let media_cleanup =
                             current.media_cleanup != seen_storage_work.media_cleanup;
                         seen_storage_work = current;
-                        if attachment_demand {
+                        let frozen =
+                            client.app.cursor_persistence() == crate::CursorPersistence::Frozen;
+                        if attachment_demand && !frozen {
                             schedule.wake(schedule::Job::AttachmentPass);
                         }
-                        if media_cleanup && !startup_draining {
+                        if media_cleanup && !startup_draining && !frozen {
                             if attachment_admission
                                 .latches
                                 .needs_sweep_for_storage_work(current.media_cleanup)
@@ -3622,9 +3625,10 @@ async fn run_app_runtime_account_worker(
                     }
                     Err(_) => {
                         // Removing the account replaces its AccountContext
-                        // (mdk#5087) and drops this sender while the worker is
-                        // tearing down; stop polling the closed receiver so the
-                        // select loop cannot spin before cancellation fires.
+                        // (mdk#5087) and drops this watch sender while the
+                        // worker is tearing down; disable this arm so select!
+                        // cannot spin before cancellation fires (reconnect
+                        // re-subscribes and resets `storage_work_open = true`).
                         storage_work_open = false;
                     }
                 }
@@ -3641,7 +3645,7 @@ async fn run_app_runtime_account_worker(
             _ = tokio::task::yield_now(), if admission_retry.ready() && native_progress => {
                 continue 'worker;
             }
-            () = sleep(read_state_deadline.unwrap_or_default()), if read_state_deadline.is_some() => {
+            () = sleep(read_state_deadline.unwrap_or_default()), if read_state_deadline.is_some() && !lifecycle.is_stopping() => {
                 continue 'worker;
             }
             () = sleep_until_scheduled(scheduled_at), if scheduled_at.is_some() && !lifecycle.is_stopping() => {
@@ -5154,6 +5158,179 @@ mod maintenance_plan_tests {
         assert!(
             !sched.woken(schedule::Job::KeyPackageCatchUp),
             "unchanged catch-up state on coalesced roster update must keep 15 s retry pacing"
+        );
+    }
+
+    /// Enabling backups while a failed Blossom history transfer is backing off
+    /// on a future wall deadline must wake `Job::HistoryDispatch` immediately
+    /// instead of waiting for the backoff deadline, while active 15 s retry
+    /// deadlines and paused maintenance must not spin-wake (mdk#2923, mdk#3265).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adopt_schedule_signals_wakes_history_dispatch_for_backup_eligibility_across_wall_backoff()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let relay = std::sync::Arc::new(crate::tests::ScriptedPushRelayClient::default());
+        let app = crate::MarmotApp::with_relays_and_config(
+            dir.path(),
+            vec![],
+            crate::MarmotAppConfig::white_noise()
+                .with_allow_loopback_relay_endpoints(true)
+                .with_device_groups(true),
+        )
+        .with_test_relay_client(relay);
+        app.account_home()
+            .create_account("alice")
+            .expect("create alice");
+        let mut client = app.client("alice").await.expect("open alice");
+        // Record that backups were observed off with no kept recovery key.
+        client.refresh_backups_configured();
+        assert!(!client.backup_eligibility_changed());
+
+        let now = Instant::now();
+        let wall_now = client.wall_now_seconds();
+        let mut sched = schedule::Schedule::opened();
+        // Simulate a failed Blossom history transfer backing off for 1 hour.
+        sched.arm_wall(
+            schedule::Job::HistoryDispatch,
+            Some(wall_now + 3_600),
+            wall_now,
+            now,
+        );
+        assert!(sched.pending(schedule::Job::HistoryDispatch));
+        assert!(!sched.has_active_deadline(schedule::Job::HistoryDispatch));
+
+        // Keep a recovery key: eligibility flips while the 1 h wall backoff is armed.
+        app.account_storage("alice")
+            .expect("storage")
+            .app_storage()
+            .keep_recovery_key(&[7; 32])
+            .expect("keep recovery key");
+        assert!(client.backup_eligibility_changed());
+
+        // While maintenance is paused, eligibility change must not wake dispatch.
+        let mut maintenance_due_dirty = false;
+        client.pause_maintenance();
+        super::adopt_schedule_signals(&mut sched, &mut client, &mut maintenance_due_dirty, now);
+        assert!(
+            !sched.woken(schedule::Job::HistoryDispatch),
+            "paused maintenance must not spin-wake HistoryDispatch on eligibility change"
+        );
+        client.resume_maintenance();
+
+        // While an active 15 s retry deadline is already armed, do not spin-wake.
+        sched.arm(
+            schedule::Job::HistoryDispatch,
+            Some(now + schedule::RETRY_WHILE_OWED),
+        );
+        super::adopt_schedule_signals(&mut sched, &mut client, &mut maintenance_due_dirty, now);
+        assert!(
+            !sched.woken(schedule::Job::HistoryDispatch),
+            "active 15 s retry deadline must not spin-wake HistoryDispatch"
+        );
+
+        // With only a future wall-clock backoff armed, eligibility change must
+        // pull HistoryDispatch forward immediately.
+        sched.arm_wall(
+            schedule::Job::HistoryDispatch,
+            Some(wall_now + 3_600),
+            wall_now,
+            now,
+        );
+        super::adopt_schedule_signals(&mut sched, &mut client, &mut maintenance_due_dirty, now);
+        assert!(
+            sched.woken(schedule::Job::HistoryDispatch),
+            "enabling backups during a future wall backoff must wake HistoryDispatch immediately"
+        );
+    }
+
+    /// When backups were previously disabled with a future `backup_schedule`
+    /// still stored, changing backup eligibility while media HTTP permits are
+    /// exhausted must refresh `found_off` during `dispatch_backup_pass` so
+    /// `HistoryDispatch` settles on the future wall deadline after one wake
+    /// instead of hot-looping until a permit frees (mdk#2923, mdk#3265).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_backup_pass_refreshes_found_off_when_permits_are_exhausted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let relay = std::sync::Arc::new(crate::tests::ScriptedPushRelayClient::default());
+        let app = crate::MarmotApp::with_relays_and_config(
+            dir.path(),
+            vec![],
+            crate::MarmotAppConfig::white_noise()
+                .with_allow_loopback_relay_endpoints(true)
+                .with_device_groups(true),
+        )
+        .with_test_relay_client(relay);
+        app.account_home()
+            .create_account("alice")
+            .expect("create alice");
+        let mut client = app.client("alice").await.expect("open alice");
+        let wall_now = client.wall_now_seconds();
+        let future_pass_at = wall_now + 86_400;
+        let app_storage = app.account_storage("alice").expect("storage").app_storage();
+        app_storage
+            .schedule_backup_pass(storage_sqlite::BackupSchedule {
+                next_pass_at: future_pass_at,
+                failed_passes: 0,
+            })
+            .expect("schedule future backup pass");
+        // Backups are off; record `found_off`.
+        client.refresh_backups_configured();
+        assert!(!client.backup_eligibility_changed());
+
+        let now = Instant::now();
+        let mut sched = schedule::Schedule::opened();
+        sched.arm_wall(
+            schedule::Job::HistoryDispatch,
+            client.history_dispatch_next_at(),
+            wall_now,
+            now,
+        );
+        assert!(!sched.pending(schedule::Job::HistoryDispatch));
+
+        // Enable backups while background media permits are exhausted (only
+        // the 1 foreground-reserved permit remains available).
+        app_storage
+            .keep_recovery_key(&[7; 32])
+            .expect("keep recovery key");
+        assert!(client.backup_eligibility_changed());
+
+        let mut maintenance_due_dirty = false;
+        super::adopt_schedule_signals(&mut sched, &mut client, &mut maintenance_due_dirty, now);
+        assert!(
+            sched.woken(schedule::Job::HistoryDispatch),
+            "eligibility change must trigger the initial HistoryDispatch wake"
+        );
+
+        let (media_http, _completions) = super::tests::media_http_context(1);
+        // Both must hold, or dispatch returns before it checks permits.
+        media_http.backup_background_conditions.send_replace(
+            crate::runtime::BackupBackgroundConditions {
+                wifi: true,
+                charging: true,
+            },
+        );
+        super::dispatch_backup_pass(&mut client, &media_http);
+        sched.arm_wall(
+            schedule::Job::HistoryDispatch,
+            client.history_dispatch_next_at(),
+            wall_now,
+            now,
+        );
+        assert_eq!(
+            sched.wall_deadline(schedule::Job::HistoryDispatch),
+            Some(future_pass_at),
+            "dispatch must rearm the future backup wall deadline"
+        );
+        assert!(
+            !client.backup_eligibility_changed(),
+            "dispatch_backup_pass must refresh found_off even when permits are exhausted"
+        );
+
+        // Next turn must NOT spin-wake HistoryDispatch.
+        super::adopt_schedule_signals(&mut sched, &mut client, &mut maintenance_due_dirty, now);
+        assert!(
+            !sched.woken(schedule::Job::HistoryDispatch),
+            "HistoryDispatch must settle after one wake when permits are exhausted"
         );
     }
 }
@@ -7102,6 +7279,12 @@ fn dispatch_backup_pass(client: &mut AppClient, media_http: &MediaHttpContext) {
                 "backup pass deferred")
             }
         }
+    } else {
+        // No pass can start now (already running or media permits are full),
+        // but dispatch's deadline still needs fresh backup-configured state so
+        // an eligibility change cannot spin-wake across a future wall deadline
+        // (mdk#2923, mdk#3265).
+        client.refresh_backups_configured();
     }
 }
 
@@ -9164,7 +9347,8 @@ fn adopt_schedule_signals(
     if client
         .history_dispatch_changed
         .swap(false, std::sync::atomic::Ordering::AcqRel)
-        || (!schedule.pending(schedule::Job::HistoryDispatch)
+        || (!client.runtime.maintenance_is_paused()
+            && !schedule.has_active_deadline(schedule::Job::HistoryDispatch)
             && client.backup_eligibility_changed())
     {
         schedule.wake(schedule::Job::HistoryDispatch);
