@@ -2017,39 +2017,6 @@ CREATE TABLE sibling_recovery_group_commits (
              commit_started_at INTEGER NOT NULL,
              PRIMARY KEY (group_id_hex, reservation_id)
          );
-CREATE TABLE sibling_recovery_episodes (
-             group_id_hex TEXT PRIMARY KEY NOT NULL,
-             request_id BLOB NOT NULL CHECK(length(request_id) = 32),
-             trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('manual', 'unrecoverable', 'automatic')),
-             phase TEXT NOT NULL CHECK(phase IN (
-                 'probing', 'granted', 'awaiting_confirmation', 'healed',
-                 'already_converged', 'requires_admin_resync', 'no_healthy_sibling',
-                 'fallback_nip59', 'failed'
-             )),
-             started_at INTEGER NOT NULL,
-             expires_at INTEGER NOT NULL,
-             settle_deadline_ms INTEGER,
-             local_epoch INTEGER NOT NULL,
-             local_state_token BLOB NOT NULL CHECK(length(local_state_token) = 32),
-             old_device_key_hash BLOB NOT NULL CHECK(length(old_device_key_hash) = 32),
-             probe_sent_own_message_ids_json TEXT NOT NULL DEFAULT '[]',
-             unrecoverable INTEGER NOT NULL DEFAULT 0,
-             attempts_used INTEGER NOT NULL DEFAULT 1,
-             grant_coordinator_slot BLOB CHECK(grant_coordinator_slot IS NULL OR length(grant_coordinator_slot) = 32),
-             grant_coordinator_key_hash BLOB CHECK(grant_coordinator_key_hash IS NULL OR length(grant_coordinator_key_hash) = 32),
-             grant_kp_ref BLOB,
-             grant_expires_at INTEGER,
-             grant_corroborated INTEGER NOT NULL DEFAULT 0,
-             grant_allow_auto_install INTEGER NOT NULL DEFAULT 0,
-             grant_delivery_unverified INTEGER NOT NULL DEFAULT 0,
-             grant_sent INTEGER NOT NULL DEFAULT 0,
-             grant_payload_json TEXT,
-             pending_offer_welcome_id_hex TEXT,
-             candidates_json TEXT NOT NULL DEFAULT '[]',
-             seen_already_converged INTEGER NOT NULL DEFAULT 0,
-             seen_requires_admin INTEGER NOT NULL DEFAULT 0,
-             updated_at INTEGER NOT NULL
-         );
 CREATE TABLE sibling_recovery_coordinator_state (
              group_id_hex TEXT NOT NULL,
              requester_slot_hex TEXT NOT NULL,
@@ -2075,6 +2042,44 @@ CREATE TABLE sibling_recovery_coordinator_state (
 CREATE TABLE cgka_sibling_recovery_grants (
              group_id BLOB PRIMARY KEY REFERENCES cgka_groups(id) ON DELETE CASCADE,
              record BLOB NOT NULL
+         );
+CREATE TABLE "sibling_recovery_episodes" (
+             group_id_hex TEXT PRIMARY KEY NOT NULL,
+             request_id BLOB NOT NULL CHECK(length(request_id) = 32),
+             trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('manual', 'unrecoverable', 'automatic')),
+             phase TEXT NOT NULL CHECK(phase IN (
+                 'probing', 'awaiting_grant_confirmation', 'granted',
+                 'awaiting_confirmation', 'healed', 'already_converged',
+                 'requires_admin_resync', 'no_healthy_sibling', 'fallback_nip59',
+                 'cancelled', 'failed'
+             )),
+             started_at INTEGER NOT NULL,
+             expires_at INTEGER NOT NULL,
+             settle_deadline_ms INTEGER,
+             local_epoch INTEGER NOT NULL,
+             local_state_token BLOB NOT NULL CHECK(length(local_state_token) = 32),
+             old_device_key_hash BLOB NOT NULL CHECK(length(old_device_key_hash) = 32),
+             probe_sent_own_message_ids_json TEXT NOT NULL DEFAULT '[]',
+             probe_baseline_intact INTEGER NOT NULL DEFAULT 1,
+             probe_own_send_count INTEGER NOT NULL DEFAULT 0,
+             probe_has_local_changes INTEGER NOT NULL DEFAULT 0,
+             unrecoverable INTEGER NOT NULL DEFAULT 0,
+             attempts_used INTEGER NOT NULL DEFAULT 1,
+             pending_grant_candidate_json TEXT,
+             grant_coordinator_slot BLOB CHECK(grant_coordinator_slot IS NULL OR length(grant_coordinator_slot) = 32),
+             grant_coordinator_key_hash BLOB CHECK(grant_coordinator_key_hash IS NULL OR length(grant_coordinator_key_hash) = 32),
+             grant_kp_ref BLOB,
+             grant_expires_at INTEGER,
+             grant_corroborated INTEGER NOT NULL DEFAULT 0,
+             grant_allow_auto_install INTEGER NOT NULL DEFAULT 0,
+             grant_delivery_unverified INTEGER NOT NULL DEFAULT 0,
+             grant_sent INTEGER NOT NULL DEFAULT 0,
+             grant_payload_json TEXT,
+             pending_offer_welcome_id_hex TEXT,
+             candidates_json TEXT NOT NULL DEFAULT '[]',
+             seen_already_converged INTEGER NOT NULL DEFAULT 0,
+             seen_requires_admin INTEGER NOT NULL DEFAULT 0,
+             updated_at INTEGER NOT NULL
          );
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);

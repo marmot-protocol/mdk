@@ -2,7 +2,7 @@
 //! history jobs have work, and when, so they run on their own deadlines
 //! instead of on every maintenance tick (mdk#2923 step B). Each reads only.
 use crate::base::connection::CachedSql;
-use crate::{SqliteAppStorage, SqliteResultExt};
+use crate::{SqliteAppStorage, SqliteResultExt, u64_to_i64};
 use cgka_traits::storage::StorageResult;
 
 impl SqliteAppStorage {
@@ -34,13 +34,18 @@ impl SqliteAppStorage {
     /// Whether device-group work is stored that maintenance must retry with
     /// no time of its own (mdk#3265): small state, an invitation decision or
     /// a broadcast request a send left unsent, a history to send inline,
-    /// a sibling Welcome to join that no chat holds back, or a private
-    /// KeyPackage need not yet asked for. A removal's slot withdrawal is
-    /// not counted: one no relay took fails its pass, which retries, and the
-    /// rest wait for the device group to settle or never apply (`not_me`).
-    pub fn device_group_work_owed(&self) -> StorageResult<bool> {
-        self.worker_scalar(
-            "SELECT EXISTS(SELECT 1 FROM small_state_items WHERE unsent = 1)
+    /// a sibling Welcome to join that no chat holds back, an unsent sibling
+    /// recovery grant whose staging deadline has not passed at `now_secs`
+    /// (expired-staging rows stay retained for late delivery without triggering
+    /// 15 s worker wakes), or a private KeyPackage need not yet asked for. A
+    /// removal's slot withdrawal is not counted: one no relay took fails its
+    /// pass, which retries, and the rest wait for the device group to settle or
+    /// never apply (`not_me`).
+    pub fn device_group_work_owed(&self, now_secs: u64) -> StorageResult<bool> {
+        let now_i64 = u64_to_i64(now_secs)?;
+        self.lock()?
+            .query_row_cached(
+                "SELECT EXISTS(SELECT 1 FROM small_state_items WHERE unsent = 1)
                  OR EXISTS(SELECT 1 FROM invitation_decisions WHERE unsent = 1)
                  OR EXISTS(SELECT 1 FROM small_state_sync WHERE request_owed = 1)
                  OR EXISTS(SELECT 1 FROM history_deliveries_owed
@@ -49,13 +54,17 @@ impl SqliteAppStorage {
                             WHERE held_group_id_hex IS NULL)
                  OR EXISTS(SELECT 1 FROM sibling_recovery_welcomes_stashed)
                  OR EXISTS(SELECT 1 FROM sibling_recovery_episodes
-                            WHERE phase = 'granted' AND grant_sent = 0)
+                            WHERE phase = 'granted' AND grant_sent = 0
+                              AND COALESCE(grant_expires_at, expires_at) > ?1)
                  OR EXISTS(SELECT 1 FROM sibling_recovery_coordinator_state
                             WHERE pending_grant_json IS NOT NULL
                                OR (commit_id IS NOT NULL AND delta_history_queued = 0))
                  OR EXISTS(SELECT 1 FROM private_key_package_requests
                             WHERE requested_at IS NULL)",
-        )
+                [now_i64],
+                |row| row.get(0),
+            )
+            .storage()
     }
 
     /// The earliest second an unmet private KeyPackage need was last asked
@@ -184,5 +193,58 @@ mod tests {
         })
         .unwrap();
         assert_eq!(app.history_dispatch_next_at(true).unwrap(), Some(2_000));
+    }
+
+    #[test]
+    fn device_group_work_owed_excludes_expired_unsent_sibling_recovery_grant_staging() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+
+        let episode = crate::SiblingRecoveryEpisodeRecord {
+            group_id_hex: "aa".repeat(16),
+            request_id: [0x11; 32],
+            trigger_kind: crate::SiblingRecoveryTriggerKind::Manual,
+            phase: crate::SiblingRecoveryEpisodePhase::Granted,
+            started_at: 1_000,
+            expires_at: 1_600,
+            settle_deadline_ms: None,
+            local_epoch: 5,
+            local_state_token: [0x22; 32],
+            old_device_key_hash: [0x33; 32],
+            probe_sent_own_message_ids_json: "[]".into(),
+            probe_baseline_intact: true,
+            probe_own_send_count: 0,
+            probe_has_local_changes: false,
+            unrecoverable: false,
+            attempts_used: 1,
+            pending_grant_candidate_json: None,
+            grant_coordinator_slot: Some([0x44; 32]),
+            grant_coordinator_key_hash: Some([0x55; 32]),
+            grant_kp_ref: Some(vec![0x66; 32]),
+            grant_expires_at: Some(1_600),
+            grant_corroborated: true,
+            grant_allow_auto_install: true,
+            grant_delivery_unverified: false,
+            grant_sent: false,
+            grant_payload_json: Some("{}".into()),
+            pending_offer_welcome_id_hex: None,
+            candidates_json: "[]".into(),
+            seen_already_converged: false,
+            seen_requires_admin: false,
+            updated_at: 1_000,
+        };
+        app.put_sibling_recovery_episode(&episode).unwrap();
+
+        // Before `grant_expires_at`, the unsent grant owes immediate retry work.
+        assert!(app.device_group_work_owed(1_599).unwrap());
+        // At/after `grant_expires_at`, the row stays retained for late delivery
+        // without triggering repeated 15s immediate worker wakes.
+        assert!(!app.device_group_work_owed(1_600).unwrap());
+        assert!(!app.device_group_work_owed(2_000).unwrap());
+        assert!(
+            app.sibling_recovery_episode(&episode.group_id_hex)
+                .unwrap()
+                .is_some()
+        );
     }
 }

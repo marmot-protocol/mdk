@@ -3178,6 +3178,32 @@ impl AccountDeviceSession {
             .invalidate_sibling_recovery_probe_baseline(group_id)?)
     }
 
+    pub fn clear_sibling_recovery_matching_welcome_observed(
+        &mut self,
+        group_id: &GroupId,
+        request_id: &[u8; 32],
+    ) -> SessionResult<bool> {
+        Ok(self
+            .engine
+            .clear_sibling_recovery_matching_welcome_observed(group_id, request_id)?)
+    }
+
+    pub fn sibling_recovery_usable_copy_is_clean(&self, group_id: &GroupId) -> SessionResult<bool> {
+        Ok(self
+            .engine
+            .sibling_recovery_usable_copy_is_clean(group_id)?)
+    }
+
+    pub fn resume_sibling_recovery_grant(
+        &self,
+        group_id: &GroupId,
+        request_id: &[u8; 32],
+    ) -> SessionResult<Option<(SiblingRecoveryMessage, ActiveSiblingRecoveryGrant)>> {
+        Ok(self
+            .engine
+            .resume_sibling_recovery_grant(group_id, request_id)?)
+    }
+
     pub fn discard_withdrawn_sibling_recovery_welcome_carrier(
         &mut self,
         carrier_message_id: &MessageId,

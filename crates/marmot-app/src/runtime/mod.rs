@@ -3737,6 +3737,32 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// Explicitly confirm a pending pre-grant sibling chat recovery offer
+    /// (`AwaitingGrantConfirmation`, including superseding an expired grant
+    /// that retained the signer) and sign/send its `grant` (`marmot#574`).
+    pub async fn confirm_sibling_chat_resync(
+        &self,
+        account_ref: &str,
+        group_id: &cgka_traits::GroupId,
+    ) -> Result<crate::GroupRecoveryStatus, AppError> {
+        self.accounts
+            .confirm_sibling_chat_resync(account_ref, group_id)
+            .await
+    }
+
+    /// Cancel an active sibling chat recovery episode (pre-grant or live
+    /// `Granted`), withdrawing prior consent while retaining any live grant's
+    /// private KeyPackages/signers per `marmot#574`.
+    pub async fn cancel_sibling_chat_resync(
+        &self,
+        account_ref: &str,
+        group_id: &cgka_traits::GroupId,
+    ) -> Result<crate::GroupRecoveryStatus, AppError> {
+        self.accounts
+            .cancel_sibling_chat_resync(account_ref, group_id)
+            .await
+    }
+
     /// List incoming invites whose external ratchet tree is hosted only outside
     /// the deployment's media servers and therefore await explicit user consent
     /// before any external host is contacted (`marmot-protocol/mdk#4312`).

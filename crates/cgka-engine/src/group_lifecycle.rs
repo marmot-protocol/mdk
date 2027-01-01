@@ -2138,6 +2138,35 @@ impl<S: StorageProvider> Engine<S> {
                 else {
                     continue;
                 };
+                let carrier_active = match self.stored_sibling_recovery_offer_carrier_active(&offer)
+                {
+                    Ok(active) => active,
+                    Err(_) => {
+                        every_offer_read = false;
+                        tracing::debug!(
+                            target: "cgka_engine::group_lifecycle",
+                            method = "rejoin_offers",
+                            "skipping sibling recovery offer after carrier disposition read failure"
+                        );
+                        continue;
+                    }
+                };
+                let wrapper_withdrawn =
+                    match self.storage.has_ingress_dedup_marker(&candidate.message_id) {
+                        Ok(withdrawn) => withdrawn,
+                        Err(_) => {
+                            every_offer_read = false;
+                            tracing::debug!(
+                                target: "cgka_engine::group_lifecycle",
+                                method = "rejoin_offers",
+                                "skipping sibling recovery offer after dedup marker read failure"
+                            );
+                            continue;
+                        }
+                    };
+                if !carrier_active || wrapper_withdrawn {
+                    continue;
+                }
                 let now = self.wall_clock.now().0;
                 let grant = match self.active_sibling_recovery_grant(&candidate.group_id) {
                     Ok(Some(grant)) => grant,
@@ -2504,6 +2533,15 @@ impl<S: StorageProvider> Engine<S> {
             let offer =
                 crate::sibling_recovery::StoredSiblingRecoveryOffer::decode(&welcome.payload)
                     .map_err(|_| EngineError::InvalidWelcome)?;
+            // A carrier withdrawn by device-group branch selection MUST NOT be
+            // confirmed — return `InvalidWelcome` (not
+            // `GroupRecoverySourceMismatch`) so `active_grant` and its private
+            // KeyPackage stay intact for any valid resend (`marmot#574`).
+            if !self.stored_sibling_recovery_offer_carrier_active(&offer)?
+                || self.storage.has_ingress_dedup_marker(welcome_id)?
+            {
+                return Err(EngineError::InvalidWelcome);
+            }
             let now = self.wall_clock.now().0;
             let active_grant = self.active_sibling_recovery_grant(&candidate.group_id)?;
             let Some(grant) = active_grant else {
@@ -6152,6 +6190,7 @@ mod tests {
                 corroborated_by_other_account: true,
                 welcome: vec![0x01],
                 ratchet_tree: None,
+                carrier_message_id: None,
             }
             .encode()
             .unwrap();

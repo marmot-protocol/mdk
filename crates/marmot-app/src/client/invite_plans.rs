@@ -2255,6 +2255,9 @@ impl AppClient {
             )
             .await
             .map_err(AppError::from);
+        if commit_result.is_ok() {
+            let _ = self.note_local_sibling_recovery_baseline_mutated(group_id, false);
+        }
 
         let adds_leaves = match &commit_result {
             Ok(PreparedSessionSend::Commit(prepared)) => {

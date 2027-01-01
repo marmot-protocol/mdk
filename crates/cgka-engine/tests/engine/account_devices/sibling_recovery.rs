@@ -5716,15 +5716,16 @@ fn negative_grant_and_tentative_welcome_validations_reject_without_mutating_stat
     };
 
     // 1. expires_at > now + 660 (clock skew exceeded) rejected on both probe and grant.
+    let skew_now = now_secs();
     let mut skew_probe = probe.clone();
-    skew_probe.expires_at = now + 661;
+    skew_probe.expires_at = skew_now + 665;
     assert!(matches!(
         bob1.engine
             .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &skew_probe),
         Err(EngineError::GroupRecoverySourceMismatch { .. })
     ));
     let mut skew_grant = valid_grant.clone();
-    skew_grant.expires_at = now + 661;
+    skew_grant.expires_at = skew_now + 665;
     assert!(matches!(
         bob1.engine.stage_sibling_recovery_grant(
             &gid,
@@ -6077,11 +6078,29 @@ fn negative_grant_and_tentative_welcome_validations_reject_without_mutating_stat
                 .as_slice(),
         )
         .into();
-        // Issue a fresh-signer sibling recovery KP so OpenMLS allows adding it
-        // alongside bob2_2's old leaf (distinct signature keys!).
+        // Issue a fresh-signer sibling recovery KP and sign its matching active
+        // grant BEFORE moving `fresh_kp` into `SendIntent::Invite`, so the test
+        // exercises tentative Welcome validation (old leaf still present in the
+        // resulting tree) rather than tripping missing-grant early.
         let (fresh_kp, fresh_kp_ref) = bob2_2
             .engine
             .issue_sibling_recovery_key_package(&gid2, &coord_slot, false)
+            .unwrap();
+        let _active_grant = bob2_2
+            .engine
+            .sign_sibling_recovery_grant(
+                &gid2,
+                coord_slot,
+                coord_kh2,
+                [0x98; 32],
+                exp,
+                &local_tok2,
+                &fresh_kp,
+                SiblingRecoveryGrantOptions {
+                    offer_corroborated: true,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         // Malicious coordinator stages an ordinary Invite (Add ONLY, no Remove of old leaf)!
         let SendResult::GroupEvolution {
@@ -6135,6 +6154,16 @@ fn negative_grant_and_tentative_welcome_validations_reject_without_mutating_stat
             ),
             Err(EngineError::GroupRecoverySourceMismatch { .. })
         ));
+        let retained_grant = bob2_2
+            .engine
+            .active_sibling_recovery_grant(&gid2)
+            .unwrap()
+            .expect("Add-without-Remove tentative rejection must preserve active grant");
+        assert_eq!(retained_grant.request_id, [0x98; 32]);
+        assert!(
+            !retained_grant.matching_welcome_observed,
+            "tentative rejection must not mark matching_welcome_observed"
+        );
         assert_eq!(bob2_2.engine.epoch(&gid2).unwrap(), bob2_old_epoch);
         assert!(
             bob2_2
@@ -8544,6 +8573,7 @@ fn corroboration_loss_refuses_staging_and_welcome_downgrade_forces_confirmation_
                     offer_corroborated: true,
                     user_confirmed: path_kind != "automatic",
                     confirm_supersede_retained_signer: false,
+                    ..Default::default()
                 },
             )
             .unwrap()
@@ -9184,6 +9214,7 @@ fn cancellation_retains_private_keys_across_restart_and_requires_fresh_confirmat
                 offer_corroborated: corroborated_by_other_account,
                 user_confirmed: true,
                 confirm_supersede_retained_signer: false,
+                ..Default::default()
             },
         )
         .unwrap()
@@ -9411,6 +9442,7 @@ fn timeout_supersession_and_chained_retained_public_pairs_conformance_case_8() {
                     offer_corroborated: corr_a,
                     user_confirmed: true,
                     confirm_supersede_retained_signer: false,
+                    ..Default::default()
                 },
             )
             .unwrap()
@@ -9482,6 +9514,7 @@ fn timeout_supersession_and_chained_retained_public_pairs_conformance_case_8() {
                     offer_corroborated: corr_b,
                     user_confirmed: true,
                     confirm_supersede_retained_signer: true,
+                    ..Default::default()
                 },
             ),
             Err(EngineError::SiblingRecoveryGrantActive { .. })
@@ -9503,6 +9536,7 @@ fn timeout_supersession_and_chained_retained_public_pairs_conformance_case_8() {
                     offer_corroborated: corr_b,
                     user_confirmed: true,
                     confirm_supersede_retained_signer: false,
+                    ..Default::default()
                 },
             ),
             Err(EngineError::SiblingRecoverySupersessionConfirmationRequired { .. })
@@ -9541,6 +9575,7 @@ fn timeout_supersession_and_chained_retained_public_pairs_conformance_case_8() {
                     offer_corroborated: corr_b,
                     user_confirmed: true,
                     confirm_supersede_retained_signer: true,
+                    ..Default::default()
                 },
             )
             .unwrap()
@@ -10474,6 +10509,7 @@ fn post_grant_disbanding_leaving_and_reinitializing_three_outcomes_conformance_c
                     offer_corroborated: corroborated_by_other_account,
                     user_confirmed: true,
                     confirm_supersede_retained_signer: false,
+                    ..Default::default()
                 },
             )
             .unwrap()
@@ -12213,6 +12249,7 @@ fn pending_settlement_records_matching_welcome_observed_and_refuses_supersession
                 offer_corroborated: true,
                 user_confirmed: true,
                 confirm_supersede_retained_signer: true,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -12322,6 +12359,7 @@ fn device_group_trust_cut_clears_live_in_memory_leaving_gate_without_reopen() {
                 offer_corroborated: corroborated_by_other_account,
                 user_confirmed: true,
                 confirm_supersede_retained_signer: false,
+                ..Default::default()
             },
         )
         .unwrap()
@@ -12476,6 +12514,7 @@ fn expired_sibling_recovery_commit_with_pending_fanout_abandoned_when_unexposed_
                     offer_corroborated: corroborated_by_other_account,
                     user_confirmed: true,
                     confirm_supersede_retained_signer: false,
+                    ..Default::default()
                 },
             )
             .unwrap()
@@ -12683,6 +12722,7 @@ fn second_convergence_advance_after_covered_removal_preserves_durable_leave_requ
                 offer_corroborated: corroborated_by_other_account,
                 user_confirmed: true,
                 confirm_supersede_retained_signer: false,
+                ..Default::default()
             },
         )
         .unwrap()
@@ -12837,6 +12877,7 @@ fn ratchet_tree_inspection_refuse_and_discard_clears_covered_grant_and_unblocks_
                 offer_corroborated: corroborated_by_other_account,
                 user_confirmed: true,
                 confirm_supersede_retained_signer: false,
+                ..Default::default()
             },
         )
         .unwrap()
@@ -12991,5 +13032,287 @@ fn ratchet_tree_inspection_refuse_and_discard_clears_covered_grant_and_unblocks_
         bob2.storage.disband_request(&gid).unwrap().unwrap().status,
         DisbandRequestStatus::Failed(DisbandFailureReason::NoLongerMember),
         "discarding covered grant on expired external tree inspection MUST unblock Disbanding with NoLongerMember"
+    );
+}
+
+/// Regression (Wave 2A follow-up a — Conformance Case 8):
+/// When a stored `SIBLING_RECOVERY_WELCOME_SOURCE` rejoin offer's device-group
+/// carrier message is withdrawn (`MessageState::EpochInvalidated`) and the
+/// engine reopens before `discard_withdrawn_sibling_recovery_welcome_carrier`
+/// removes the stored offer row:
+/// 1. `rejoin_offers` MUST NOT surface the withdrawn offer after reopen;
+/// 2. `confirm_group_rejoin` MUST reject it with `InvalidWelcome` WITHOUT
+///    discarding `active_grant` or deleting its private KeyPackage;
+/// 3. A fresh valid resend carrier for the same `active_grant` MUST still
+///    install cleanly!
+#[test]
+fn withdrawn_offer_carrier_rejected_on_reopen_and_confirm_while_preserving_grant_for_resend() {
+    use cgka_traits::MessageState;
+    use cgka_traits::storage::{
+        MessageStorage as _, PrivateKeyPackageStorage as _, WelcomeStorage as _,
+    };
+
+    let t0 = now_secs();
+    let clock = Arc::new(AtomicU64::new(t0));
+    let tmp = tempfile::tempdir().unwrap();
+    let bob2_path = tmp.path().join("bob2.sqlite");
+    let bob2_key = SqlCipherKey::raw([0x77; 32]);
+    let bob2_storage = SqliteAccountStorage::open_encrypted(&bob2_path, &bob2_key).unwrap();
+    let bob1_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+
+    let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+        v4_device_with_storage_and_clock(b"bob", bob1_storage, clock.clone()),
+        v4_device_with_storage_and_clock(b"bob", bob2_storage, clock.clone()),
+    ]);
+    let mut bob2 = rest.pop().unwrap();
+    let mut alice = v4_device_with_storage_and_clock(
+        b"alice",
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+        clock.clone(),
+    );
+
+    let kps = vec![
+        bob1.engine.fresh_key_package().unwrap(),
+        bob2.engine.fresh_key_package().unwrap(),
+    ];
+    let gid = found_routed_group_with_admins(
+        &mut alice,
+        kps,
+        true,
+        vec![bob1.engine.self_id()],
+        &mut [&mut bob1, &mut bob2],
+    );
+    let roster = current_roster(&bob1, &device_gid);
+    let coord_slot = slot(1);
+    let req_slot = slot(2);
+
+    // Advance bob1 past bob2 via Alice (corroborated).
+    let c1 = send_commit(&mut alice, self_update(&gid), &gid);
+    assert_accepted(&mut bob1, &c1, &gid);
+
+    let req_id = [0x91; 32];
+    let exp = t0 + 600;
+    let (SiblingRecoveryMessage::Probe(probe), tok, old_kh) = bob2
+        .engine
+        .build_sibling_recovery_probe(&gid, req_id, exp)
+        .unwrap()
+    else {
+        panic!("expected probe");
+    };
+    let SiblingRecoveryProbeEvaluation::Eligible {
+        coordinator_key_hash,
+        corroborated_by_other_account,
+        ..
+    } = bob1
+        .engine
+        .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &probe)
+        .unwrap()
+    else {
+        panic!("expected eligible");
+    };
+    let (kp, kp_ref) = bob2
+        .engine
+        .issue_sibling_recovery_key_package(&gid, &coord_slot, true)
+        .unwrap();
+    let SiblingRecoveryMessage::Grant(grant) = bob2
+        .engine
+        .sign_sibling_recovery_grant(
+            &gid,
+            coord_slot,
+            coordinator_key_hash,
+            req_id,
+            exp,
+            &tok,
+            &kp,
+            SiblingRecoveryGrantOptions {
+                offer_corroborated: corroborated_by_other_account,
+                user_confirmed: false,
+                confirm_supersede_retained_signer: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected grant");
+    };
+    let SiblingRecoveryStageOutcome::Staged(staged) = bob1
+        .engine
+        .stage_sibling_recovery_grant(
+            &gid,
+            &roster,
+            req_slot,
+            probe.tip,
+            corroborated_by_other_account,
+            &grant,
+            OutboundRatchetTreeMode::Inline,
+        )
+        .unwrap()
+    else {
+        panic!("expected staged");
+    };
+    let SendResult::GroupEvolution { pending, .. } = *staged else {
+        panic!("expected evolution");
+    };
+    bob1.engine.confirm_published(pending).unwrap();
+    let (_owed, rw_msg) = take_owed_recovery_welcome_at(&bob1, &gid, Timestamp(t0));
+
+    // Persist a `Processed` device-group carrier message record in bob2's storage
+    // so `StoredSiblingRecoveryOffer` binds `carrier_message_id = Some(carrier_1)`.
+    let carrier_1 = sha256_id(b"dg-carrier-withdrawn-reopen");
+    bob2.storage
+        .put_message(&cgka_traits::MessageRecord {
+            id: carrier_1.clone(),
+            group_id: device_gid.clone(),
+            epoch: EpochId(1),
+            state: MessageState::Processed,
+            payload: vec![],
+            deferred_peel: None,
+        })
+        .unwrap();
+
+    let expected_prompt = ExpectedSiblingRecoveryGrant {
+        group_id: gid.clone(),
+        request_id: req_id,
+        requester_slot: req_slot,
+        local_state_token: tok,
+        old_device_key_hash: old_kh,
+        coordinator_slot: coord_slot,
+        coordinator_key_hash,
+        key_package_ref: kp_ref.clone(),
+        expires_at: exp,
+        corroborated_by_other_account,
+        allow_auto_install: false, // force stored rejoin offer
+    };
+    let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
+        welcome_id,
+        local_state_token,
+        ..
+    } = bob2
+        .engine
+        .join_sibling_recovery_welcome(
+            &carrier_1,
+            coord_slot,
+            &rw_msg,
+            &expected_prompt,
+            None,
+            Some(Timestamp(t0)),
+        )
+        .unwrap()
+    else {
+        panic!("expected AwaitingConfirmation");
+    };
+
+    // Peel the stored offer before withdrawal so we can also prove
+    // `confirm_group_rejoin` directly rejects it after withdrawal + reopen.
+    let pre_withdraw_stored = bob2
+        .engine
+        .stored_welcome(&welcome_id, &local_state_token)
+        .unwrap();
+    let peeled_before_withdraw = bob2
+        .engine
+        .peel_stored_sibling_recovery_welcome(&pre_withdraw_stored)
+        .unwrap()
+        .expect("peel stored offer before withdrawal");
+
+    // Simulate device-group branch withdrawal marking `carrier_1` as
+    // `EpochInvalidated` BEFORE `discard_withdrawn_sibling_recovery_welcome_carrier`
+    // deletes the stored offer row, then REOPEN bob2's engine!
+    let mut carrier_rec = bob2.storage.get_message(&carrier_1).unwrap();
+    carrier_rec.state = MessageState::EpochInvalidated;
+    bob2.storage.put_message(&carrier_rec).unwrap();
+    drop(bob2);
+
+    let reopened_storage = SqliteAccountStorage::open_encrypted(&bob2_path, &bob2_key).unwrap();
+    let mut reopened = v4_device_with_storage_and_clock(b"bob", reopened_storage, clock.clone());
+    reopened.engine.hydrate_all_stored_groups().unwrap();
+    reopened
+        .engine
+        .set_device_tag_group(Some(device_gid.clone()))
+        .unwrap();
+
+    // 1. `rejoin_offers` MUST NOT surface the withdrawn offer after reopen.
+    let raw_welcomes = reopened.storage.list_welcomes().unwrap();
+    assert!(
+        raw_welcomes.iter().any(|w| w.message_id == welcome_id),
+        "stale stored offer row is still in cgka_welcomes before retirement"
+    );
+    let surfaced = reopened.engine.rejoin_offers(raw_welcomes);
+    assert!(surfaced.every_offer_read);
+    assert!(
+        surfaced.offers.is_empty(),
+        "withdrawn carrier offer MUST NOT be surfaced by rejoin_offers after reopen"
+    );
+
+    // 2. Attempting to read OR confirm the withdrawn offer MUST fail with
+    //    `InvalidWelcome` WITHOUT discarding `active_grant` or its private KeyPackage!
+    let stored_err = reopened
+        .engine
+        .stored_welcome(&welcome_id, &local_state_token)
+        .unwrap_err();
+    assert!(
+        matches!(stored_err, EngineError::InvalidWelcome),
+        "withdrawn carrier stored_welcome MUST return InvalidWelcome, got {stored_err:?}"
+    );
+    let confirm_err = reopened
+        .engine
+        .confirm_group_rejoin(&welcome_id, &local_state_token, peeled_before_withdraw)
+        .unwrap_err();
+    assert!(
+        matches!(confirm_err, EngineError::InvalidWelcome),
+        "withdrawn carrier confirm MUST return InvalidWelcome (preserving grant), got {confirm_err:?}"
+    );
+    assert!(
+        reopened
+            .engine
+            .active_sibling_recovery_grant(&gid)
+            .unwrap()
+            .is_some(),
+        "rejecting withdrawn offer MUST preserve active_grant for valid resend"
+    );
+    assert!(
+        reopened
+            .storage
+            .issued_private_key_package(&kp_ref)
+            .unwrap()
+            .is_some(),
+        "rejecting withdrawn offer MUST preserve private KeyPackage for valid resend"
+    );
+
+    // 3. Delivering the same `recovery_welcome` on a fresh `Processed` resend
+    //    carrier heals cleanly!
+    let carrier_2 = sha256_id(b"dg-carrier-valid-resend");
+    reopened
+        .storage
+        .put_message(&cgka_traits::MessageRecord {
+            id: carrier_2.clone(),
+            group_id: device_gid.clone(),
+            epoch: EpochId(2),
+            state: MessageState::Processed,
+            payload: vec![],
+            deferred_peel: None,
+        })
+        .unwrap();
+    let expected_auto = ExpectedSiblingRecoveryGrant {
+        allow_auto_install: true,
+        ..expected_prompt
+    };
+    assert!(matches!(
+        reopened
+            .engine
+            .join_sibling_recovery_welcome(
+                &carrier_2,
+                coord_slot,
+                &rw_msg,
+                &expected_auto,
+                None,
+                Some(Timestamp(t0 + 60)),
+            )
+            .unwrap(),
+        SiblingRecoveryJoinOutcome::Installed { .. }
+    ));
+    assert_eq!(
+        reopened.engine.epoch(&gid).unwrap(),
+        bob1.engine.epoch(&gid).unwrap(),
+        "fresh valid resend carrier MUST heal after withdrawn offer was rejected"
     );
 }

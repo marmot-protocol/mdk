@@ -3922,7 +3922,7 @@ async fn owed_sibling_welcomes_report_due_and_recover_from_epoch_mismatch() {
     devices.laptop.invitation_decisions_changed = false;
     let laptop_app_storage = devices_storage(&devices.laptop);
     assert!(
-        !laptop_app_storage.device_group_work_owed().unwrap(),
+        !laptop_app_storage.device_group_work_owed(0).unwrap(),
         "baseline fixture must have no unrelated storage device-group work owed"
     );
     assert_eq!(

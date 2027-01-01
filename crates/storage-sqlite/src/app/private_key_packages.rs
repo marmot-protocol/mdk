@@ -757,7 +757,7 @@ mod tests {
             store
                 .put_private_key_package_need_for_ciphersuite("aa2", 0x0020, 5, Some(50))
                 .unwrap();
-            assert!(store.device_group_work_owed().unwrap());
+            assert!(store.device_group_work_owed(0).unwrap());
             assert_eq!(
                 store.private_key_package_earliest_request().unwrap(),
                 Some(50)

@@ -1881,6 +1881,18 @@ impl<S: StorageProvider> Engine<S> {
                 })?;
                 private.put_issued_private_key_package(offer_record)?;
             }
+            // Any same-epoch user application send invalidates an active
+            // sibling-recovery grant's probe baseline (`marmot#574`), forcing
+            // fresh confirmation if a `recovery_welcome` arrives.
+            if !cgka_traits::push_notifications::is_push_gossip_kind(app_event.kind)
+                && !matches!(
+                    app_event.kind,
+                    crate::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST
+                        | crate::reinit::KIND_REINIT_KEY_PACKAGE_OFFER
+                )
+            {
+                Self::invalidate_sibling_recovery_probe_baseline_in(storage, &group_id)?;
+            }
             Ok::<_, EngineError>((wrapped, content_id))
         })?;
         self.sent_message_ids.insert(wrapped.id.clone());

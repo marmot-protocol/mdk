@@ -111,6 +111,7 @@ pub struct SiblingRecoveryAutoStateRecord {
 #[serde(rename_all = "snake_case")]
 pub enum SiblingRecoveryEpisodePhase {
     Probing,
+    AwaitingGrantConfirmation,
     Granted,
     AwaitingConfirmation,
     Healed,
@@ -118,6 +119,7 @@ pub enum SiblingRecoveryEpisodePhase {
     RequiresAdminResync,
     NoHealthySibling,
     FallbackNip59,
+    Cancelled,
     Failed,
 }
 
@@ -125,6 +127,7 @@ impl SiblingRecoveryEpisodePhase {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Probing => "probing",
+            Self::AwaitingGrantConfirmation => "awaiting_grant_confirmation",
             Self::Granted => "granted",
             Self::AwaitingConfirmation => "awaiting_confirmation",
             Self::Healed => "healed",
@@ -132,6 +135,7 @@ impl SiblingRecoveryEpisodePhase {
             Self::RequiresAdminResync => "requires_admin_resync",
             Self::NoHealthySibling => "no_healthy_sibling",
             Self::FallbackNip59 => "fallback_nip59",
+            Self::Cancelled => "cancelled",
             Self::Failed => "failed",
         }
     }
@@ -139,6 +143,7 @@ impl SiblingRecoveryEpisodePhase {
     fn parse(s: &str) -> StorageResult<Self> {
         match s {
             "probing" => Ok(Self::Probing),
+            "awaiting_grant_confirmation" => Ok(Self::AwaitingGrantConfirmation),
             "granted" => Ok(Self::Granted),
             "awaiting_confirmation" => Ok(Self::AwaitingConfirmation),
             "healed" => Ok(Self::Healed),
@@ -146,6 +151,7 @@ impl SiblingRecoveryEpisodePhase {
             "requires_admin_resync" => Ok(Self::RequiresAdminResync),
             "no_healthy_sibling" => Ok(Self::NoHealthySibling),
             "fallback_nip59" => Ok(Self::FallbackNip59),
+            "cancelled" => Ok(Self::Cancelled),
             "failed" => Ok(Self::Failed),
             other => Err(StorageError::Backend(format!(
                 "invalid sibling recovery phase: {other}"
@@ -176,8 +182,12 @@ pub struct SiblingRecoveryEpisodeRecord {
     pub local_state_token: [u8; 32],
     pub old_device_key_hash: [u8; 32],
     pub probe_sent_own_message_ids_json: String,
+    pub probe_baseline_intact: bool,
+    pub probe_own_send_count: u64,
+    pub probe_has_local_changes: bool,
     pub unrecoverable: bool,
     pub attempts_used: u32,
+    pub pending_grant_candidate_json: Option<String>,
     pub grant_coordinator_slot: Option<[u8; 32]>,
     pub grant_coordinator_key_hash: Option<[u8; 32]>,
     pub grant_kp_ref: Option<Vec<u8>>,
@@ -233,11 +243,12 @@ pub struct StashedSiblingRecoveryWelcome {
 
 const EPISODE_COLUMNS: &str = "group_id_hex, request_id, trigger_kind, phase, started_at, \
     expires_at, settle_deadline_ms, local_epoch, local_state_token, old_device_key_hash, \
-    probe_sent_own_message_ids_json, unrecoverable, attempts_used, grant_coordinator_slot, \
-    grant_coordinator_key_hash, grant_kp_ref, grant_expires_at, grant_corroborated, \
-    grant_allow_auto_install, grant_delivery_unverified, grant_sent, grant_payload_json, \
-    pending_offer_welcome_id_hex, candidates_json, seen_already_converged, seen_requires_admin, \
-    updated_at";
+    probe_sent_own_message_ids_json, probe_baseline_intact, probe_own_send_count, \
+    probe_has_local_changes, unrecoverable, attempts_used, pending_grant_candidate_json, \
+    grant_coordinator_slot, grant_coordinator_key_hash, grant_kp_ref, grant_expires_at, \
+    grant_corroborated, grant_allow_auto_install, grant_delivery_unverified, grant_sent, \
+    grant_payload_json, pending_offer_welcome_id_hex, candidates_json, seen_already_converged, \
+    seen_requires_admin, updated_at";
 
 const AUTO_STATE_COLUMNS: &str = "group_id_hex, stalled_epoch, local_state_token, \
     gap_revision, attempts_used, next_due_at, active_request_id, parked_reason, updated_at";
@@ -264,17 +275,17 @@ fn decode_episode_row(row: &rusqlite::Row<'_>) -> StorageResult<SiblingRecoveryE
     let phase_str: String = row.get(3).storage()?;
     let local_state_token = blob_32(row.get::<_, Vec<u8>>(8).storage()?, "local_state_token")?;
     let old_device_key_hash = blob_32(row.get::<_, Vec<u8>>(9).storage()?, "old_device_key_hash")?;
+    let attempts_u64 = i64_to_u64(row.get::<_, i64>(15).storage()?)?;
     let grant_coordinator_slot = row
-        .get::<_, Option<Vec<u8>>>(13)
+        .get::<_, Option<Vec<u8>>>(17)
         .storage()?
         .map(|b| blob_32(b, "grant_coordinator_slot"))
         .transpose()?;
     let grant_coordinator_key_hash = row
-        .get::<_, Option<Vec<u8>>>(14)
+        .get::<_, Option<Vec<u8>>>(18)
         .storage()?
         .map(|b| blob_32(b, "grant_coordinator_key_hash"))
         .transpose()?;
-    let attempts_u64 = i64_to_u64(row.get::<_, i64>(12).storage()?)?;
     Ok(SiblingRecoveryEpisodeRecord {
         group_id_hex: row.get(0).storage()?,
         request_id,
@@ -291,26 +302,30 @@ fn decode_episode_row(row: &rusqlite::Row<'_>) -> StorageResult<SiblingRecoveryE
         local_state_token,
         old_device_key_hash,
         probe_sent_own_message_ids_json: row.get(10).storage()?,
-        unrecoverable: row.get::<_, i64>(11).storage()? != 0,
+        probe_baseline_intact: row.get::<_, i64>(11).storage()? != 0,
+        probe_own_send_count: i64_to_u64(row.get::<_, i64>(12).storage()?)?,
+        probe_has_local_changes: row.get::<_, i64>(13).storage()? != 0,
+        unrecoverable: row.get::<_, i64>(14).storage()? != 0,
         attempts_used: u32::try_from(attempts_u64).unwrap_or(u32::MAX),
+        pending_grant_candidate_json: row.get(16).storage()?,
         grant_coordinator_slot,
         grant_coordinator_key_hash,
-        grant_kp_ref: row.get(15).storage()?,
+        grant_kp_ref: row.get(19).storage()?,
         grant_expires_at: row
-            .get::<_, Option<i64>>(16)
+            .get::<_, Option<i64>>(20)
             .storage()?
             .map(i64_to_u64)
             .transpose()?,
-        grant_corroborated: row.get::<_, i64>(17).storage()? != 0,
-        grant_allow_auto_install: row.get::<_, i64>(18).storage()? != 0,
-        grant_delivery_unverified: row.get::<_, i64>(19).storage()? != 0,
-        grant_sent: row.get::<_, i64>(20).storage()? != 0,
-        grant_payload_json: row.get(21).storage()?,
-        pending_offer_welcome_id_hex: row.get(22).storage()?,
-        candidates_json: row.get(23).storage()?,
-        seen_already_converged: row.get::<_, i64>(24).storage()? != 0,
-        seen_requires_admin: row.get::<_, i64>(25).storage()? != 0,
-        updated_at: i64_to_u64(row.get::<_, i64>(26).storage()?)?,
+        grant_corroborated: row.get::<_, i64>(21).storage()? != 0,
+        grant_allow_auto_install: row.get::<_, i64>(22).storage()? != 0,
+        grant_delivery_unverified: row.get::<_, i64>(23).storage()? != 0,
+        grant_sent: row.get::<_, i64>(24).storage()? != 0,
+        grant_payload_json: row.get(25).storage()?,
+        pending_offer_welcome_id_hex: row.get(26).storage()?,
+        candidates_json: row.get(27).storage()?,
+        seen_already_converged: row.get::<_, i64>(28).storage()? != 0,
+        seen_requires_admin: row.get::<_, i64>(29).storage()? != 0,
+        updated_at: i64_to_u64(row.get::<_, i64>(30).storage()?)?,
     })
 }
 
@@ -430,7 +445,8 @@ fn put_sibling_recovery_episode_conn(
         &format!(
             "INSERT INTO sibling_recovery_episodes ({EPISODE_COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27,
+                     ?28, ?29, ?30, ?31)
              ON CONFLICT(group_id_hex) DO UPDATE SET
                  request_id = excluded.request_id,
                  trigger_kind = excluded.trigger_kind,
@@ -442,8 +458,12 @@ fn put_sibling_recovery_episode_conn(
                  local_state_token = excluded.local_state_token,
                  old_device_key_hash = excluded.old_device_key_hash,
                  probe_sent_own_message_ids_json = excluded.probe_sent_own_message_ids_json,
+                 probe_baseline_intact = excluded.probe_baseline_intact,
+                 probe_own_send_count = excluded.probe_own_send_count,
+                 probe_has_local_changes = excluded.probe_has_local_changes,
                  unrecoverable = excluded.unrecoverable,
                  attempts_used = excluded.attempts_used,
+                 pending_grant_candidate_json = excluded.pending_grant_candidate_json,
                  grant_coordinator_slot = excluded.grant_coordinator_slot,
                  grant_coordinator_key_hash = excluded.grant_coordinator_key_hash,
                  grant_kp_ref = excluded.grant_kp_ref,
@@ -471,8 +491,12 @@ fn put_sibling_recovery_episode_conn(
             record.local_state_token.as_slice(),
             record.old_device_key_hash.as_slice(),
             record.probe_sent_own_message_ids_json,
+            i64::from(record.probe_baseline_intact),
+            u64_to_i64(record.probe_own_send_count)?,
+            i64::from(record.probe_has_local_changes),
             i64::from(record.unrecoverable),
             i64::from(record.attempts_used),
+            record.pending_grant_candidate_json.as_deref(),
             record
                 .grant_coordinator_slot
                 .as_ref()
@@ -727,14 +751,14 @@ impl SqliteAppStorage {
                              THEN MIN(expires_at, (settle_deadline_ms + 999) / 1000)
                          WHEN phase = 'probing'
                              THEN expires_at
-                         WHEN phase IN ('granted', 'awaiting_confirmation')
+                         WHEN phase IN ('awaiting_grant_confirmation', 'granted', 'awaiting_confirmation')
                               AND grant_expires_at IS NOT NULL
                              THEN grant_expires_at
                          ELSE expires_at
                      END
                  )
                  FROM sibling_recovery_episodes
-                 WHERE phase IN ('probing', 'granted', 'awaiting_confirmation')",
+                 WHERE phase IN ('probing', 'awaiting_grant_confirmation', 'granted', 'awaiting_confirmation')",
                 [],
                 |row| row.get(0),
             )
@@ -1143,6 +1167,40 @@ impl SqliteAppStorage {
             .storage()?;
         Ok(exists != 0)
     }
+
+    /// Total number of non-invalidated, non-deleted, non-system own sent
+    /// messages in `group_id_hex` across all epochs (including pending sends),
+    /// captured in the probe-time durable baseline so intervening local sends
+    /// are detected even beyond the bounded ID list or across earlier epochs.
+    pub fn own_sent_message_count_for_sibling_recovery(
+        &self,
+        group_id_hex: &str,
+        self_pubkey_hex: &str,
+    ) -> StorageResult<u64> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let conn = self.lock()?;
+        let count: i64 = conn
+            .query_row_cached(
+                "SELECT COUNT(*)
+                 FROM app_events AS event
+                 WHERE event.group_id_hex = ?1
+                   AND event.direction = 'sent'
+                   AND event.sender = ?2
+                   AND event.invalidated = 0
+                   AND event.content_scrubbed = 0
+                   AND event.kind != 1210
+                   AND NOT EXISTS (
+                       SELECT 1 FROM message_timeline AS msg
+                       WHERE msg.group_id_hex = event.group_id_hex
+                         AND msg.message_id_hex = event.message_id_hex
+                         AND msg.deleted != 0
+                   )",
+                params![group_id_hex.as_ref(), self_pubkey_hex],
+                |row| row.get(0),
+            )
+            .storage()?;
+        i64_to_u64(count)
+    }
 }
 
 #[cfg(test)]
@@ -1167,8 +1225,12 @@ mod tests {
             local_state_token: [0x22; 32],
             old_device_key_hash: [0x77; 32],
             probe_sent_own_message_ids_json: "[]".into(),
+            probe_baseline_intact: true,
+            probe_own_send_count: 2,
+            probe_has_local_changes: false,
             unrecoverable: false,
             attempts_used: 1,
+            pending_grant_candidate_json: None,
             grant_coordinator_slot: Some([0x33; 32]),
             grant_coordinator_key_hash: Some([0x88; 32]),
             grant_kp_ref: Some(vec![0x44; 32]),

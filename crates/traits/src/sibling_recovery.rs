@@ -231,6 +231,13 @@ pub struct SiblingRecoveryGrantOptions {
     /// Explicit caller confirmation to supersede an expired active grant that
     /// retained the same chat leaf signing key (`retained_signer == true`).
     pub confirm_supersede_retained_signer: bool,
+    /// Whether the caller's probe-time durable baseline was already dirtied
+    /// before grant signing (for example by an intervening same-epoch local
+    /// chat send). Never reset on grant signing: when `true`, automatic
+    /// (non-confirmed) grant signing is refused and a user-confirmed grant
+    /// records `baseline_intact = false` so installation still requires fresh
+    /// explicit confirmation (`marmot#574`).
+    pub probe_baseline_broken: bool,
 }
 
 /// Public `(coordinator_key_hash, key_package_ref)` pair carried forward from

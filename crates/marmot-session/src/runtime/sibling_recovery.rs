@@ -221,6 +221,14 @@ where
                     }
                 };
                 if let Some(json_bytes) = staged_json_bytes {
+                    if device_group_id.is_some_and(|dg_id| {
+                        !self.has_admitted_device_group_publish_endpoints(dg_id)
+                    }) {
+                        let rb = self.rollback_sealing_commit(ext_pending).await?;
+                        let _ = self.publish_session_effects(rb).await;
+                        self.note_ratchet_tree_custody_changed();
+                        return Ok(StagedExternalOutcome::Undeliverable);
+                    }
                     let raw_equiv = json_bytes.saturating_mul(3) / 4;
                     let (_, relay_oversized, _) = self
                         .evaluate_sibling_welcome_delivery_details(device_group_id, raw_equiv)
@@ -288,6 +296,13 @@ where
                                 }
                             };
                         if let Some(json_bytes) = fallback_json_bytes {
+                            if device_group_id.is_some_and(|dg_id| {
+                                !self.has_admitted_device_group_publish_endpoints(dg_id)
+                            }) {
+                                let rb = self.rollback_sealing_commit(inline_pending).await?;
+                                let _ = self.publish_session_effects(rb).await;
+                                return Ok(StagedExternalOutcome::Undeliverable);
+                            }
                             let raw_equiv = json_bytes.saturating_mul(3) / 4;
                             let (_, relay_oversized, _) = self
                                 .evaluate_sibling_welcome_delivery_details(
@@ -343,6 +358,15 @@ where
             offer_corroborated,
             grant,
         };
+        // Pre-publish deliverability (`marmot#574`): fail closed when the
+        // device group has no adapter-admitted publish endpoints (e.g., all
+        // route endpoints are excluded by relay safety or unavailable) BEFORE
+        // staging or publishing any replacement Commit.
+        if device_group_id
+            .is_some_and(|dg_id| !self.has_admitted_device_group_publish_endpoints(dg_id))
+        {
+            return Ok(SiblingRecoveryPublishOutcome::Undeliverable);
+        }
         let endpoints = self.ratchet_tree_upload_endpoints(Some(group_id));
         let profile = self
             .session
@@ -541,6 +565,13 @@ where
             }
         };
         if let Some(json_bytes) = inline_json_bytes {
+            if device_group_id
+                .is_some_and(|dg_id| !self.has_admitted_device_group_publish_endpoints(dg_id))
+            {
+                let rollback = self.rollback_sealing_commit(pending).await?;
+                let _ = self.publish_session_effects(rollback).await?;
+                return Ok(StagedExternalOutcome::Undeliverable);
+            }
             let raw_equiv = json_bytes.saturating_mul(3) / 4;
             let (needs_external_tree, relay_oversized, inline_explicitly_admitted) = self
                 .evaluate_sibling_welcome_delivery_details(device_group_id, raw_equiv)
@@ -840,6 +871,42 @@ where
         Ok(self
             .session
             .invalidate_sibling_recovery_probe_baseline(group_id)?)
+    }
+
+    /// Clear stale `matching_welcome_observed` on the active grant for
+    /// `(group_id, request_id)` after a terminal external blob failure or
+    /// withdrawn-carrier drop when no viable delivery remains.
+    pub fn clear_sibling_recovery_matching_welcome_observed(
+        &mut self,
+        group_id: &GroupId,
+        request_id: &[u8; 32],
+    ) -> AccountResult<bool> {
+        Ok(self
+            .session
+            .clear_sibling_recovery_matching_welcome_observed(group_id, request_id)?)
+    }
+
+    /// Whether a usable local copy of `group_id` has local assurance that no
+    /// uncorroborated authored group mutations, owed invites, or non-reinvite
+    /// own commit intents would be overwritten (`marmot#574` pre-grant check).
+    pub fn sibling_recovery_usable_copy_is_clean(&self, group_id: &GroupId) -> AccountResult<bool> {
+        Ok(self
+            .session
+            .sibling_recovery_usable_copy_is_clean(group_id)?)
+    }
+
+    /// Resume a durably recorded active `kind 479` sibling recovery grant for
+    /// `(group_id, request_id)` across a crash between the engine's
+    /// active-grant transaction and the app's `Probing -> Granted` episode
+    /// write.
+    pub fn resume_sibling_recovery_grant(
+        &self,
+        group_id: &GroupId,
+        request_id: &[u8; 32],
+    ) -> AccountResult<Option<(SiblingRecoveryMessage, ActiveSiblingRecoveryGrant)>> {
+        Ok(self
+            .session
+            .resume_sibling_recovery_grant(group_id, request_id)?)
     }
 
     /// Discard a withdrawn unconsumed held `kind 479` `recovery_welcome`

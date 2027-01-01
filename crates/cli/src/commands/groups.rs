@@ -1458,6 +1458,7 @@ fn parse_rejoin_token(value: &str) -> Result<Vec<u8>, WnError> {
 fn sibling_recovery_state_label(state: SiblingChatRecoveryState) -> &'static str {
     match state {
         SiblingChatRecoveryState::Probing => "probing",
+        SiblingChatRecoveryState::AwaitingGrantConfirmation => "awaiting_grant_confirmation",
         SiblingChatRecoveryState::Granted => "granted",
         SiblingChatRecoveryState::AwaitingConfirmation => "awaiting_confirmation",
         SiblingChatRecoveryState::Healed => "healed",
@@ -1465,6 +1466,7 @@ fn sibling_recovery_state_label(state: SiblingChatRecoveryState) -> &'static str
         SiblingChatRecoveryState::RequiresAdminResync => "requires_admin_resync",
         SiblingChatRecoveryState::NoHealthySibling => "no_healthy_sibling",
         SiblingChatRecoveryState::FallbackNip59 => "fallback_nip59",
+        SiblingChatRecoveryState::Cancelled => "cancelled",
         SiblingChatRecoveryState::Failed => "failed",
     }
 }

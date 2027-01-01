@@ -1156,13 +1156,9 @@ where
                         found
                     }
                 };
-                let has_device_group_route = device_group_id.as_ref().is_some_and(|dg_id| {
-                    self.routing.group_subscriptions().into_iter().any(|route| {
-                        route.group_id == *dg_id
-                            && route.retained_since.is_none()
-                            && !route.endpoints.is_empty()
-                    })
-                });
+                let has_device_group_route = device_group_id
+                    .as_ref()
+                    .is_some_and(|dg_id| self.has_admitted_device_group_publish_endpoints(dg_id));
                 // Fail closed when deferred hydration or unset routing means
                 // the device group's delivery limits cannot be checked: roll
                 // back the unexposed Commit instead of publishing without a

@@ -1344,6 +1344,11 @@ impl AppClient {
         );
         let Ok(sender_slot) = super::device_group::device_slot(&record.sender_slot_hex) else {
             storage.delete_stashed_sibling_recovery_welcome(&record.message_id_hex)?;
+            self.reconcile_sibling_recovery_welcome_observed_after_terminal_drop(
+                &storage,
+                &expected_grant.group_id,
+                &expected_grant.request_id,
+            )?;
             return Ok(SiblingV4Disposition::Refused);
         };
         let inspection = self
@@ -1367,12 +1372,22 @@ impl AppClient {
             | RatchetTreeFetchInspection::Rejected(_)
             | RatchetTreeFetchInspection::SiblingHeld { .. } => {
                 storage.delete_stashed_sibling_recovery_welcome(&record.message_id_hex)?;
+                self.reconcile_sibling_recovery_welcome_observed_after_terminal_drop(
+                    &storage,
+                    &expected_grant.group_id,
+                    &expected_grant.request_id,
+                )?;
                 return Ok(SiblingV4Disposition::Refused);
             }
         };
 
         if expired {
             storage.delete_stashed_sibling_recovery_welcome(&record.message_id_hex)?;
+            self.reconcile_sibling_recovery_welcome_observed_after_terminal_drop(
+                &storage,
+                &expected_grant.group_id,
+                &expected_grant.request_id,
+            )?;
             self.record_expired_ratchet_tree_notice(
                 &storage,
                 &record.message_id_hex,
@@ -1446,6 +1461,11 @@ impl AppClient {
             }
             CachedBlobLookup::InvalidBlob => {
                 storage.delete_stashed_sibling_recovery_welcome(&record.message_id_hex)?;
+                self.reconcile_sibling_recovery_welcome_observed_after_terminal_drop(
+                    &storage,
+                    &expected_grant.group_id,
+                    &expected_grant.request_id,
+                )?;
                 return Ok(SiblingV4Disposition::Refused);
             }
             CachedBlobLookup::MissOrCorrupt => {}
@@ -1456,6 +1476,11 @@ impl AppClient {
                 .is_empty()
         {
             storage.delete_stashed_sibling_recovery_welcome(&record.message_id_hex)?;
+            self.reconcile_sibling_recovery_welcome_observed_after_terminal_drop(
+                &storage,
+                &expected_grant.group_id,
+                &expected_grant.request_id,
+            )?;
             return Ok(SiblingV4Disposition::Refused);
         }
 
@@ -1809,7 +1834,44 @@ impl AppClient {
             }
             HeldPayloadInspection::DropHeld => {
                 storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                self.reconcile_sibling_recovery_welcome_observed_for_payload(storage, payload)?;
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_held_sibling_recovery_welcome(
+        &self,
+        storage: &SqliteAppStorage,
+        group_id_hex: &str,
+        request_id: &[u8; 32],
+    ) -> Result<bool, AppError> {
+        for held in storage.list_held_ratchet_tree_welcomes()? {
+            if let Ok(HeldRatchetTreePayload::SiblingRecovery {
+                group_id_hex: held_group_hex,
+                expected_grant,
+                ..
+            }) = serde_json::from_str::<HeldRatchetTreePayload>(&held.payload_json)
+                && held_group_hex == group_id_hex
+                && &expected_grant.request_id == request_id
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn reconcile_sibling_recovery_welcome_observed_for_payload(
+        &mut self,
+        storage: &SqliteAppStorage,
+        payload: &HeldRatchetTreePayload,
+    ) -> Result<(), AppError> {
+        if let HeldRatchetTreePayload::SiblingRecovery { expected_grant, .. } = payload {
+            self.reconcile_sibling_recovery_welcome_observed_after_terminal_drop(
+                storage,
+                &expected_grant.group_id,
+                &expected_grant.request_id,
+            )?;
         }
         Ok(())
     }
@@ -1926,6 +1988,9 @@ impl AppClient {
                     }
                     HeldPayloadInspection::DropHeld => {
                         storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                        self.reconcile_sibling_recovery_welcome_observed_for_payload(
+                            &storage, &payload,
+                        )?;
                         progress_made = true;
                         continue;
                     }
@@ -1933,6 +1998,9 @@ impl AppClient {
 
                 if reference.validate().is_err() {
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    self.reconcile_sibling_recovery_welcome_observed_for_payload(
+                        &storage, &payload,
+                    )?;
                     progress_made = true;
                     continue;
                 }
@@ -1945,6 +2013,9 @@ impl AppClient {
 
                 if row.blob_size > max_blob_size {
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    self.reconcile_sibling_recovery_welcome_observed_for_payload(
+                        &storage, &payload,
+                    )?;
                     progress_made = true;
                     continue;
                 }
@@ -1955,7 +2026,7 @@ impl AppClient {
                         peeled,
                         source_received_at,
                         ..
-                    } = payload
+                    } = &payload
                         && !usable_ratchet_tree_blossom_urls(
                             &reference,
                             self.app.allow_loopback_blob_endpoints(),
@@ -1964,9 +2035,9 @@ impl AppClient {
                     {
                         let updated_json =
                             serde_json::to_string(&HeldRatchetTreePayload::External {
-                                transport_message,
-                                peeled,
-                                source_received_at,
+                                transport_message: transport_message.clone(),
+                                peeled: peeled.clone(),
+                                source_received_at: *source_received_at,
                                 unverified_group_id_hex: Some(hex::encode(
                                     inspected_group_id.as_slice(),
                                 )),
@@ -1983,6 +2054,9 @@ impl AppClient {
                         }
                     } else {
                         storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                        self.reconcile_sibling_recovery_welcome_observed_for_payload(
+                            &storage, &payload,
+                        )?;
                     }
                     progress_made = true;
                     continue;
@@ -2190,6 +2264,9 @@ impl AppClient {
                         }
                     }
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    self.reconcile_sibling_recovery_welcome_observed_for_payload(
+                        &storage, &payload,
+                    )?;
                     return Ok(false);
                 }
             };
@@ -2417,6 +2494,11 @@ impl AppClient {
                             self.note_ratchet_tree_fetch_changed();
                         } else {
                             storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                            self.reconcile_sibling_recovery_welcome_observed_after_terminal_drop(
+                                &storage,
+                                &effective_grant.group_id,
+                                &effective_grant.request_id,
+                            )?;
                         }
                         Ok(false)
                     }
@@ -2486,6 +2568,7 @@ impl AppClient {
             self.reconcile_rejoin_offer_changes(offers)?;
         }
         storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+        self.reconcile_sibling_recovery_welcome_observed_for_payload(storage, payload)?;
         if applicable {
             self.record_expired_ratchet_tree_notice(
                 storage,

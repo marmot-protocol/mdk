@@ -1081,6 +1081,26 @@ fn handle_group_command<'a>(
                 true
             })
         }
+        GroupCommand::ConfirmSiblingChatResync { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.confirm_sibling_chat_resync(&group_id).await;
+                if result.is_ok() {
+                    publish.group_with_projections(client, &group_id);
+                }
+                diagnostics.respond(respond, result, client);
+                true
+            })
+        }
+        GroupCommand::CancelSiblingChatResync { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.cancel_sibling_chat_resync(&group_id).await;
+                if result.is_ok() {
+                    publish.group_with_projections(client, &group_id);
+                }
+                diagnostics.respond(respond, result, client);
+                true
+            })
+        }
         GroupCommand::PendingExternalTreeInvites { respond } => {
             crate::client::boxed(move || async move {
                 let result = client.pending_external_tree_invites();

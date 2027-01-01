@@ -2221,6 +2221,36 @@ impl AccountManager {
         .await
     }
 
+    pub async fn confirm_sibling_chat_resync(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+    ) -> Result<crate::GroupRecoveryStatus, AppError> {
+        self.send_command(account_ref, |respond| {
+            GroupCommand::ConfirmSiblingChatResync {
+                group_id: group_id.clone(),
+                respond,
+            }
+            .into()
+        })
+        .await
+    }
+
+    pub async fn cancel_sibling_chat_resync(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+    ) -> Result<crate::GroupRecoveryStatus, AppError> {
+        self.send_command(account_ref, |respond| {
+            GroupCommand::CancelSiblingChatResync {
+                group_id: group_id.clone(),
+                respond,
+            }
+            .into()
+        })
+        .await
+    }
+
     pub async fn pending_external_tree_invites(
         &self,
         account_ref: &str,

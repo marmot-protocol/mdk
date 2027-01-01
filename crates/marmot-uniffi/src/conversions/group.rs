@@ -1972,6 +1972,9 @@ impl From<marmot_app::SiblingChatRecoveryState> for SiblingChatRecoveryStateFfi 
     fn from(value: marmot_app::SiblingChatRecoveryState) -> Self {
         match value {
             marmot_app::SiblingChatRecoveryState::Probing => Self::Probing,
+            marmot_app::SiblingChatRecoveryState::AwaitingGrantConfirmation => {
+                Self::AwaitingConfirmation
+            }
             marmot_app::SiblingChatRecoveryState::Granted => Self::Granted,
             marmot_app::SiblingChatRecoveryState::AwaitingConfirmation => {
                 Self::AwaitingConfirmation
@@ -1981,7 +1984,8 @@ impl From<marmot_app::SiblingChatRecoveryState> for SiblingChatRecoveryStateFfi 
             marmot_app::SiblingChatRecoveryState::RequiresAdminResync => Self::RequiresAdminResync,
             marmot_app::SiblingChatRecoveryState::NoHealthySibling => Self::NoHealthySibling,
             marmot_app::SiblingChatRecoveryState::FallbackNip59 => Self::FallbackNip59,
-            marmot_app::SiblingChatRecoveryState::Failed => Self::Failed,
+            marmot_app::SiblingChatRecoveryState::Cancelled
+            | marmot_app::SiblingChatRecoveryState::Failed => Self::Failed,
         }
     }
 }
