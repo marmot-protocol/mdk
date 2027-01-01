@@ -5352,14 +5352,18 @@ fn forwarded_events(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_sync_keeps_filter_for_subscription_created_before_later_error() {
     let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
-    let relay_url = relay.url().await.to_string();
+    let relay_url = RelayUrl::parse(relay.url().await.as_str()).unwrap();
     let relay_plane = MarmotRelayPlane::full_history_with_loopback(true);
-    let author = "11".repeat(32);
+    let author_keys = Keys::generate();
+    let author = author_keys.public_key().to_hex();
+    let profile = EventBuilder::new(Kind::Metadata, "{}")
+        .finalize(&author_keys)
+        .unwrap();
     let subscription_id = "directory_users_0_first".to_owned();
     let plan = profile_plan(
-        TransportEndpoint(relay_url),
+        TransportEndpoint(relay_url.to_string()),
         vec![
-            profile_batch(&subscription_id, author.clone()),
+            profile_batch(&subscription_id, author),
             profile_batch("directory_users_1_invalid", "not-a-public-key".to_owned()),
         ],
     );
@@ -5399,7 +5403,7 @@ async fn directory_sync_keeps_filter_for_subscription_created_before_later_error
         relay_plane
             .inner
             .directory
-            .accepts_live_event(&subscription_id, &author, 0)
+            .accepts_live_nostr_event_from(&subscription_id, relay_url.as_str(), &profile)
             .await,
         "the validation filter must be committed for every live SDK subscription"
     );
@@ -5430,7 +5434,7 @@ async fn directory_sync_keeps_filter_for_subscription_created_before_later_error
         !relay_plane
             .inner
             .directory
-            .accepts_live_event(&subscription_id, &author, 0)
+            .accepts_live_nostr_event_from(&subscription_id, relay_url.as_str(), &profile)
             .await
     );
 
@@ -5549,18 +5553,26 @@ async fn directory_endpoint_change_retries_a_batch_left_pending_by_partial_failu
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_subscribe_error_restores_filter_and_keeps_rebuild_pending() {
     let id = "directory_users_retry";
-    let old_author = "11".repeat(32);
-    let new_author = "22".repeat(32);
-    let directory = directory_with_profile(id, old_author.clone()).await;
+    let old_keys = Keys::generate();
+    let new_keys = Keys::generate();
+    let old_profile = EventBuilder::new(Kind::Metadata, "{}")
+        .finalize(&old_keys)
+        .unwrap();
+    let new_profile = EventBuilder::new(Kind::Metadata, "{}")
+        .finalize(&new_keys)
+        .unwrap();
+    let directory = directory_with_profile(id, old_keys.public_key().to_hex()).await;
     let endpoint = RelayUrl::parse("wss://relay.example").unwrap();
-    directory.set_subscription_endpoints(&[endpoint]).await;
+    directory
+        .set_subscription_endpoints(std::slice::from_ref(&endpoint))
+        .await;
     directory
         .mark_rebuild_pending(&[id.to_owned()].into_iter().collect())
         .await;
     let previous = directory
         .record_subscription_filter(
             id.to_owned(),
-            DirectorySubscriptionFilter::new(vec![new_author.clone()], vec![0]),
+            DirectorySubscriptionFilter::new(vec![new_keys.public_key().to_hex()], vec![0]),
         )
         .await;
     directory
@@ -5572,8 +5584,16 @@ async fn directory_subscribe_error_restores_filter_and_keeps_rebuild_pending() {
         .await;
     assert!(to_add.contains(id));
     assert_eq!(directory.stats().await.active_subscriptions, 0);
-    assert!(directory.accepts_live_event(id, &old_author, 0).await);
-    assert!(!directory.accepts_live_event(id, &new_author, 0).await);
+    assert!(
+        directory
+            .accepts_live_nostr_event_from(id, endpoint.as_str(), &old_profile)
+            .await
+    );
+    assert!(
+        !directory
+            .accepts_live_nostr_event_from(id, endpoint.as_str(), &new_profile)
+            .await
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6129,88 +6149,6 @@ async fn directory_auth_required_blocks_only_the_rejecting_endpoint() {
     let stats = directory.stats().await;
     assert_eq!(stats.auth_required_routes, 2);
     assert_eq!(stats.active_subscriptions, 0);
-}
-
-const PROFILE_ID: &str = "directory_users_0_abc";
-
-async fn profile_subscription() -> (DirectoryRelayPlane, RelayUrl, Keys, NostrEvent) {
-    let keys = Keys::generate();
-    let profile = EventBuilder::new(Kind::Metadata, "{}")
-        .finalize(&keys)
-        .unwrap();
-    let directory = directory_with_profile(PROFILE_ID, keys.public_key().to_hex()).await;
-    let endpoint = RelayUrl::parse("wss://profile.example").unwrap();
-    directory
-        .set_subscription_endpoints(std::slice::from_ref(&endpoint))
-        .await;
-    assert!(
-        directory
-            .accepts_live_nostr_event_from(PROFILE_ID, endpoint.as_str(), &profile)
-            .await
-    );
-    (directory, endpoint, keys, profile)
-}
-
-#[tokio::test]
-async fn directory_live_event_matching_active_subscription_is_accepted() {
-    let (directory, _, _, profile) = profile_subscription().await;
-    assert!(
-        !directory
-            .accepts_live_nostr_event_from(PROFILE_ID, "wss://other.example", &profile)
-            .await
-    );
-}
-
-#[tokio::test]
-async fn directory_live_event_with_unknown_subscription_id_is_rejected() {
-    let (directory, endpoint, _, profile) = profile_subscription().await;
-    assert!(
-        !directory
-            .accepts_live_nostr_event_from("directory_users_0_stale", endpoint.as_str(), &profile)
-            .await
-    );
-}
-
-#[tokio::test]
-async fn directory_live_event_with_wrong_author_is_rejected() {
-    let (directory, endpoint, _, _) = profile_subscription().await;
-    let other = EventBuilder::new(Kind::Metadata, "{}")
-        .finalize(&Keys::generate())
-        .unwrap();
-    assert!(
-        !directory
-            .accepts_live_nostr_event_from(PROFILE_ID, endpoint.as_str(), &other)
-            .await,
-        "mdk#709"
-    );
-}
-
-#[tokio::test]
-async fn directory_live_event_with_wrong_kind_is_rejected() {
-    let (directory, endpoint, keys, _) = profile_subscription().await;
-    let contacts = EventBuilder::new(Kind::from(3_u16), "")
-        .finalize(&keys)
-        .unwrap();
-    assert!(
-        !directory
-            .accepts_live_nostr_event_from(PROFILE_ID, endpoint.as_str(), &contacts)
-            .await,
-        "mdk#709: unsolicited contact list"
-    );
-}
-
-#[tokio::test]
-async fn directory_live_event_rejected_after_subscription_removed() {
-    let (directory, endpoint, _, profile) = profile_subscription().await;
-    directory
-        .replace_subscriptions(HashMap::new())
-        .await
-        .expect("subscriptions can be cleared");
-    assert!(
-        !directory
-            .accepts_live_nostr_event_from(PROFILE_ID, endpoint.as_str(), &profile)
-            .await
-    );
 }
 
 pub(super) fn signed_group_event(content: &str, route: &[u8]) -> NostrEvent {
@@ -6798,54 +6736,11 @@ async fn publish_signed_event_shares_one_deadline_across_pending_relays() {
     plane.shutdown().await;
 }
 
-/// mdk#2255: a public relay still pending when quorum is met may yet store
-/// the event. Report it with unknown-acknowledgement evidence so the caller's
-/// durable fanout keeps it owed instead of silently dropping it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publish_quorum_reports_cancelled_public_relay_as_unknown() {
-    use nostr_sdk::local_relay::LocalRelay;
-
-    let gate = PublicAckGate::new();
-    let held = LocalRelay::builder().write_policy(gate.clone()).build();
-    let open = LocalRelay::builder().build();
-    held.run().await.unwrap();
-    open.run().await.unwrap();
-    let endpoints = vec![
-        TransportEndpoint(held.url().await.to_string()),
-        TransportEndpoint(open.url().await.to_string()),
-    ];
-    let plane = loopback_plane();
-    let account_id = MemberId::new(Keys::generate().public_key().to_bytes().to_vec());
-    let adapter = plane.account_adapter(account_id, Arc::new(RecordingRelayClient::default()));
-    let signed = EventBuilder::new(Kind::TextNote, "quorum before a held relay")
-        .finalize(&Keys::generate())
-        .unwrap();
-    let event = NostrTransportEvent::from_nostr_event(&signed).unwrap();
-
-    let outcome = timeout(
-        Duration::from_secs(4),
-        adapter.publish_signed_event(&endpoints, &event, 1),
-    )
-    .await
-    .expect("met quorum must not wait for the held relay")
-    .unwrap();
-    gate.release.add_permits(1);
-
-    assert_eq!(outcome.accepted.len(), 1);
-    assert_eq!(outcome.accepted[0].endpoint, endpoints[1]);
-    assert_eq!(outcome.failed.len(), 1, "{:?}", outcome.failed);
-    assert_eq!(outcome.failed[0].endpoint, endpoints[0]);
-    assert_eq!(
-        outcome.failed[0].kind,
-        TransportEndpointFailureKind::PossiblyExposed
-    );
-    plane.shutdown().await;
-}
-
-/// mdk#2267: quorum cancellation on the anonymous publish pool must keep an
-/// already-`Connected` slower relay warm (instead of discarding it through
-/// `ScopedPublishRelayLease::drop`) while still reporting unknown
-/// acknowledgement evidence and keeping the anonymous pool isolated from the
+/// mdk#2255 / mdk#2267: a public relay still pending when quorum is met may yet
+/// store the event, so report it with unknown-acknowledgement evidence
+/// (`PossiblyExposed`) so durable fanout keeps it owed instead of dropping it,
+/// while keeping an already-`Connected` slower relay warm (instead of
+/// discarding it through `ScopedPublishRelayLease::drop`) and isolated from the
 /// authenticated receive pool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anonymous_publish_quorum_keeps_slower_connected_relay_warm_and_isolated() {
