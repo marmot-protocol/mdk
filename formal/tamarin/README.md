@@ -17,6 +17,7 @@ boundary of this convergence model.
 - [Install](#install)
 - [Modeling Notes](#modeling-notes)
 - [How Proofs Map To Tests](#how-proofs-map-to-tests)
+- [Negative Controls](#negative-controls)
 - [Proof Inventory](#proof-inventory)
 - [Policy Cases](#policy-cases)
 - [Next Refinements](#next-refinements)
@@ -74,13 +75,14 @@ are owned by `crates/cgka-engine/src/convergence.rs` and
 
 ## Targets
 
-- `just tamarin` runs this convergence model, then the pairing model and its
-  negative controls. Both require `tamarin-prover` on `PATH` and use
+- `just tamarin` runs this convergence model and its [negative controls](#negative-controls), then the pairing model
+  and its own. Both require `tamarin-prover` on `PATH` and use
   `--quit-on-warning` with an explicit 60-second derivation-check timeout.
   This model's successful run prints Tamarin's `summary of summaries`; prover
   errors, warnings, derivation-check timeouts, or a missing summary print the
   full output and fail the target. The pairing gate additionally requires each
   named property result and preserves its complete logs and control artifacts.
+- `make -C formal/tamarin prove` runs the convergence part alone. `prove-lemmas` and `prove-controls` are its two halves.
 - `just tamarin-interactive` opens the model in Tamarin's interactive UI and requires `tamarin-prover` on `PATH`.
 - `just policy-casegen` emits Tamarin seed rules and executable lemmas from `policy_cases.json`.
 
@@ -97,6 +99,8 @@ To raise the derivation-check timeout on a slower machine without weakening the 
 ```sh
 make -C formal/tamarin prove DERIVCHECK_TIMEOUT=120
 ```
+
+The negative controls keep the 60-second timeout: their theories are small.
 
 To inspect generated policy-case output:
 
@@ -280,6 +284,45 @@ storage behavior, wire parsing, serialization, and pure input-to-output function
 The model has done its job for this subsystem when the lemmas answer the convergence questions under the stated
 assumptions. If someone asks what happens in a case and there is no lemma, scenario, or explicit assumption to point at,
 that is a model gap.
+
+## Negative Controls
+
+A safety lemma also verifies when nothing in the model can violate it. `verify_convergence.py` therefore weakens one
+rule at a time and requires Tamarin to report the named lemma as `falsified`. A lemma that still verifies, a warning, a
+timeout, or a guard that no longer matches the model fails the target and prints the prover's output.
+
+| Control | Defect | Must falsify |
+| --- | --- | --- |
+| `omit-digest-order` | Settle a full tie without comparing digests | `same_input_set_converges` |
+| `omit-effective-depth-order` | Prefer a branch by depth without comparing depths | `no_conflicting_better_for_same_run` |
+| `omit-selection-policy` | Select before the policy is loaded | `selected_branches_require_loaded_policy` |
+| `omit-selection-eligibility` | Select a branch that is not eligible | `stale_branches_are_never_selected` |
+| `apply-unselected-branch` | Apply a viewed branch that was not selected | `applied_branch_requires_prior_selection` |
+| `omit-app-branch-match` | Show an app message that the applied branch cannot decrypt | `invalidated_apps_are_never_application_visible` |
+| `requeue-duplicate-delivery` | Queue a duplicate delivery again instead of ignoring it | `delivery_pending_input_is_deduplicated` |
+| `omit-pending-losing-commit` | Release a view while the losing commit is still undelivered | `delivery_selection_requires_normalized_pending_inputs` |
+| `join-welcome-at-source-epoch` | Join at the invite commit's source epoch | `welcome_acceptance_requires_matching_commit_context` |
+| `omit-fork-local-commit` | Report a fork to a client that committed nothing | `fork_detection_requires_prior_local_commit` |
+| `defer-ineligible-proposal` | Defer a proposal whose branch is not eligible | `deferred_proposal_requires_applied_different_branch` |
+| `drop-eligible-proposal` | Drop a proposal whose branch is not stale | `dropped_proposal_requires_applied_ineligible_branch` |
+| `omit-rewind-limit` | Call a branch stale without comparing its rewind distance to the limit | `stale_rewind_is_derived_from_anchor_and_distance` |
+| `report-available-anchor-missing` | Report an available anchor as missing | `missing_retained_anchor_does_not_apply` |
+| `invalidate-commit-at-anchor` | Invalidate a commit that is not older than the anchor | `beyond_anchor_invalidated_commits_are_never_applied` |
+| `publish-while-syncing` | Publish directly while convergence is syncing | `syncing_outbound_is_never_published_directly` |
+
+Tamarin computes sources for the whole theory before it proves anything, which takes over a CPU minute here whatever
+the lemma. So each control keeps only its lemma, one `Init_*` scenario, and the rules that scenario can enable. That is
+sound: removing rules only removes traces, so a counterexample in the slice is also one in the full mutant, and the
+slice without the mutation is covered by the full proof.
+
+Two parts of the model exist to keep guards falsifiable. `Init_Policy_Not_Loaded` is the only scenario with comparable
+branches and no loaded policy, and `Init_Retained_Anchor_Within_Horizon` sends a branch exactly at the rewind limit
+through the missing-anchor, beyond-anchor, and rewind checks. Without them every scenario satisfies those guards
+already, and deleting one goes unnoticed.
+
+The controls cover each lemma family, not every guard or every lemma. For example, every scenario with a quorum tie
+also allows the boost, so deleting `BoostAllowedState` from `Derive_Better_By_Quorum_Tie` falsifies nothing. They mutate
+this model, not the Rust code; `crates/cgka-conformance-simulator/MUTATION_MATRIX.md` covers selector mutants there.
 
 ## Proof Inventory
 

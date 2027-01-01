@@ -5,8 +5,8 @@
 
   This model starts at the engine convergence boundary. MLS validation,
   signatures, encryption, network delivery, and adversary actions are outside
-  this theory (zero In/Out rules). It checks rule composition over 24 bounded
-  closed scenarios (17 hand-written + 7 generated from policy_cases.json),
+  this theory (zero In/Out rules). It checks rule composition over 25 bounded
+  closed scenarios (18 hand-written + 7 generated from policy_cases.json),
   where candidate sets, scores, eligibility, quorum, and retained anchors are
   supplied by scenario initializers.
 
@@ -206,6 +206,38 @@ rule Init_Stale_Rewind:
     !GtState(~run, 'd7', 'd3'),
     !ProposalMessageState(~run, 'stale_proposal', 'late'),
     !BranchDifferentState(~run, 'late', 'online')
+  ]
+
+/*
+  Scenario 6:
+
+  Two eligible, comparable branches are ready before the group's policy is
+  loaded. Selection must wait for the policy, so this scenario selects nothing.
+  Without it every selectable fixture would load a policy, and the
+  PolicyLoadedState guards could be removed unnoticed.
+*/
+rule Init_Policy_Not_Loaded:
+  [ Fr(~run) ]
+--[
+    Scenario(~run, 'policy_not_loaded'),
+    SameInputSet(~run, 'alice'),
+    SameInputSet(~run, 'bob'),
+    Eligible(~run, 'selected'),
+    Eligible(~run, 'losing'),
+    Score(~run, 'selected', 'd2', 'd2', 'qno', 'w1', 'p1', 'c00', 'gff'),
+    Score(~run, 'losing', 'd1', 'd1', 'qno', 'w1', 'p1', 'c00', 'g00'),
+    ScoreGreater(~run, 'd2', 'd1')
+  ]->
+  [
+    Compare(~run, 'selected', 'losing'),
+    Compare(~run, 'losing', 'selected'),
+    View(~run, 'alice', 'selected', 'losing'),
+    View(~run, 'bob', 'losing', 'selected'),
+    !EligibleState(~run, 'selected'),
+    !EligibleState(~run, 'losing'),
+    !ScoreState(~run, 'selected', 'd2', 'd2', 'qno', 'w1', 'p1', 'c00', 'gff'),
+    !ScoreState(~run, 'losing', 'd1', 'd1', 'qno', 'w1', 'p1', 'c00', 'g00'),
+    !GtState(~run, 'd2', 'd1')
   ]
 
 /*
@@ -543,6 +575,10 @@ rule Init_Generated_Family_DigestPriority:
   After restart, the engine loads the persisted group policy before computing
   the retained anchor. A late branch whose source epoch is still at or after
   the retained anchor can be replayed from that anchor and selected normally.
+
+  The late branch also reaches the missing-anchor, beyond-anchor, and rewind
+  checks. It sits exactly at the limit (tip e2, fork e1, one rewind allowed),
+  so each check must leave it alone.
 */
 rule Init_Retained_Anchor_Within_Horizon:
   [ Fr(~run) ]
@@ -558,6 +594,10 @@ rule Init_Retained_Anchor_Within_Horizon:
     RetainedAnchorAvailable(~run, 'group', 'e1'),
     BranchSourceEpoch(~run, 'late', 'e1'),
     BranchAtOrAfterAnchor(~run, 'late', 'e1'),
+    CandidateNeedsRetainedAnchor(~run, 'group', 'late', 'e1'),
+    BranchForkEpoch(~run, 'late', 'e1'),
+    RewindDistance(~run, 'late', 'd1'),
+    RewindLimit(~run, 'd1'),
     SameInputSet(~run, 'alice'),
     SameInputSet(~run, 'bob'),
     Eligible(~run, 'online'),
@@ -578,6 +618,12 @@ rule Init_Retained_Anchor_Within_Horizon:
     !RetainedAnchorState(~run, 'e1'),
     !RetainedAnchorAvailableState(~run, 'group', 'e1'),
     !BranchAtOrAfterAnchorState(~run, 'late', 'e1'),
+    MissingAnchorInput(~run, 'group', 'late', 'e1'),
+    BeyondAnchorInput(~run, 'group', 'late', 'e1'),
+    !CandidateNeedsRetainedAnchorState(~run, 'group', 'late', 'e1'),
+    !BranchForkEpochState(~run, 'late', 'e1'),
+    !RewindDistanceState(~run, 'late', 'd1'),
+    !RewindLimitState(~run, 'd1'),
     !EligibleState(~run, 'online'),
     !EligibleState(~run, 'late'),
     !ScoreState(~run, 'online', 'd2', 'd2', 'qno', 'w1', 'p1', 'c00', 'gff'),
@@ -1461,8 +1507,16 @@ lemma delivery_selection_requires_normalized_pending_inputs:
       Scenario(run, 'delivery_order_robustness') @ #s
     & Selected(run, client, branch, reason) @ #i
     ==> (
-      Ex #j.
+      Ex #j #selected_commit #selected_app #losing_commit #losing_app.
           DeliveryInputsNormalized(run, client) @ #j
+        & DeliveryPendingInput(run, 'selected_commit') @ #selected_commit
+        & DeliveryPendingInput(run, 'selected_app') @ #selected_app
+        & DeliveryPendingInput(run, 'losing_commit') @ #losing_commit
+        & DeliveryPendingInput(run, 'losing_app') @ #losing_app
+        & #selected_commit < #j
+        & #selected_app < #j
+        & #losing_commit < #j
+        & #losing_app < #j
         & #j < #i
     )"
 
