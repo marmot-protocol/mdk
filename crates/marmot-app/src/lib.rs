@@ -9986,6 +9986,25 @@ impl AppTransportRouting {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Visit every routed group id under the routing read lock, returning the
+    /// routing version observed under the same lock.
+    pub(crate) fn visit_routed_group_ids(&self, mut visit: impl FnMut(&GroupId)) -> u64 {
+        let state = self.read();
+        let version = self.version();
+        for route in &state.group_routes {
+            visit(&route.group_id);
+        }
+        version
+    }
+
+    /// Whether `group_id` currently has at least one installed group route.
+    pub(crate) fn has_group_route(&self, group_id: &GroupId) -> bool {
+        self.read()
+            .group_routes
+            .iter()
+            .any(|route| route.group_id == *group_id)
+    }
+
     pub(crate) fn group_subscriptions_for_group(
         &self,
         group_id: &GroupId,

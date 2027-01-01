@@ -186,7 +186,7 @@ struct LastHousekeepingState {
     connection_serial: u64,
     routing_version: u64,
     data_version: i64,
-    engine_writes: u64,
+    routed_max_committed: u64,
     notice_writes: u64,
     unhydrated_groups: usize,
     quarantined_groups: usize,
@@ -201,7 +201,7 @@ impl LastHousekeepingState {
         quarantined_groups: usize,
         pending_epoch_handoffs: usize,
         data_version: i64,
-        engine_writes: Option<u64>,
+        routed_max_committed: Option<u64>,
         notice_writes: Option<u64>,
     ) -> bool {
         self.ran_epoch_gap_handoffs
@@ -209,9 +209,39 @@ impl LastHousekeepingState {
             && self.quarantined_groups == quarantined_groups
             && self.pending_epoch_handoffs == pending_epoch_handoffs
             && self.data_version == data_version
-            && Some(self.engine_writes) == engine_writes
+            && Some(self.routed_max_committed) == routed_max_committed
             && Some(self.notice_writes) == notice_writes
     }
+}
+
+/// Monotonic upper bound on committed group writes (`cgka_groups` and
+/// commit-derived OpenMLS rows) across all currently routed groups, paired
+/// with the routing version observed under the same routing read lock.
+///
+/// Because `GroupWriteCounter` assigns strictly increasing sequence numbers,
+/// any committed write to a routed group strictly advances this maximum (no
+/// hash collision possible), while recovery-ledger writes
+/// (`account_recovery_coverage`, `account_recovery_units`,
+/// `account_recovery_fences`, etc.) leave it unchanged. Callers must read
+/// `engine_storage.recovery_notice_write_count()` beforehand so unexplained
+/// external commits are folded into `unattributed.committed` first.
+fn routed_groups_committed_snapshot(client: &AppClient) -> Option<(u64, u64)> {
+    use cgka_traits::storage::StorageProvider as _;
+    if client.engine_storage.is_closed() {
+        return None;
+    }
+    let mut closed = false;
+    let mut max_committed = 0u64;
+    let routing_version = client.routing.visit_routed_group_ids(|group_id| {
+        if closed {
+            return;
+        }
+        match client.engine_storage.group_write_generation(group_id) {
+            Some(generation) => max_committed = max_committed.max(generation.committed),
+            None => closed = true,
+        }
+    });
+    (!closed).then_some((routing_version, max_committed))
 }
 
 fn live_captures_hash(counts: &[super::LiveCount]) -> u64 {
@@ -527,25 +557,6 @@ impl AccountRunnerHost {
                         current.non_uncover_fence_revision != expected_post_turn_non_uncover;
                     let mid_turn_uncover = current.coverage_mark != pre_turn_coverage_mark;
                     let mid_turn_external_commit = current.data_version != pre_turn_data_version;
-                    if full_housekeeping
-                        && result.is_ok()
-                        && !mid_turn_external_commit
-                        && !client.engine_storage.is_closed()
-                    {
-                        let post_nw = client.engine_storage.recovery_notice_write_count();
-                        let post_ew = client.engine_storage.write_count();
-                        let mut hk_guard = last_housekeeping
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if let Some(hk) = hk_guard.as_mut()
-                            && hk.connection_serial == connection_serial
-                            && hk.routing_version == routing_version
-                            && hk.data_version == current.data_version
-                            && hk.notice_writes == post_nw
-                        {
-                            hk.engine_writes = post_ew;
-                        }
-                    }
                     let fences = if result.is_ok() {
                         let scoped_changes = if let (Some(_), Some(prev)) =
                             (paused_scope.as_ref(), prev_fenced)
@@ -725,23 +736,26 @@ fn prepare_debt_housekeeping(
 ) -> StorageResult<()> {
     client.settle_recovery_route_changes(app, now)?;
     let connection_serial = app.connection_serial();
-    let routing_version = client.routing.version();
     let data_version = app.data_version()?;
     let engine_open = !client.engine_storage.is_closed();
-    let engine_writes = engine_open.then(|| client.engine_storage.write_count());
     let notice_writes = engine_open.then(|| client.engine_storage.recovery_notice_write_count());
+    let routed_snapshot = engine_open
+        .then(|| routed_groups_committed_snapshot(client))
+        .flatten();
+    let routing_version = routed_snapshot.map_or_else(|| client.routing.version(), |(rv, _)| rv);
+    let routed_max_committed = routed_snapshot.map(|(_, max)| max);
     let unhydrated_groups = client.runtime.unhydrated_group_ids().len();
     let quarantined_groups = client.runtime.quarantined_group_count();
     let pending_epoch_handoffs = client.history_recovery.state.pending_epoch_handoffs.len();
     let prev_hk = *last_housekeeping
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let base_matches = match (prev_hk, engine_writes, notice_writes) {
-        (Some(prev), Some(ew), Some(nw)) => {
+    let base_matches = match (prev_hk, routed_max_committed, notice_writes) {
+        (Some(prev), Some(rc), Some(nw)) => {
             prev.connection_serial == connection_serial
                 && prev.routing_version == routing_version
                 && prev.data_version == data_version
-                && prev.engine_writes == ew
+                && prev.routed_max_committed == rc
                 && prev.notice_writes == nw
         }
         _ => false,
@@ -760,9 +774,13 @@ fn prepare_debt_housekeeping(
         // background wakes so quiet parked/pending epoch gaps are not scanned.
         let post_prune_dv = app.data_version()?;
         let post_prune_open = !client.engine_storage.is_closed();
-        let post_prune_ew = post_prune_open.then(|| client.engine_storage.write_count());
         let post_prune_nw =
             post_prune_open.then(|| client.engine_storage.recovery_notice_write_count());
+        let post_prune_rc = post_prune_open
+            .then(|| routed_groups_committed_snapshot(client))
+            .flatten()
+            .filter(|(rv, _)| *rv == routing_version)
+            .map(|(_, max)| max);
         let skip_queue_handoffs = base_matches
             && prev_hk.is_some_and(|prev| {
                 prev.handoffs_match(
@@ -770,7 +788,7 @@ fn prepare_debt_housekeeping(
                     quarantined_groups,
                     pending_epoch_handoffs,
                     post_prune_dv,
-                    post_prune_ew,
+                    post_prune_rc,
                     post_prune_nw,
                 )
             })
@@ -789,10 +807,13 @@ fn prepare_debt_housekeeping(
     }
     let hk_dv = app.data_version()?;
     let hk_open = !client.engine_storage.is_closed();
-    let hk_ew = hk_open.then(|| client.engine_storage.write_count());
     let hk_nw = hk_open.then(|| client.engine_storage.recovery_notice_write_count());
+    let hk_snapshot = hk_open
+        .then(|| routed_groups_committed_snapshot(client))
+        .flatten();
+    let hk_routing_version = hk_snapshot.map_or_else(|| client.routing.version(), |(rv, _)| rv);
+    let hk_rc = hk_snapshot.map(|(_, max)| max);
     let hk_pending_handoffs = client.history_recovery.state.pending_epoch_handoffs.len();
-    let hk_routing_version = client.routing.version();
     let carried_handoffs = if run_epoch_gap_handoffs {
         handoffs_settled
     } else {
@@ -803,25 +824,30 @@ fn prepare_debt_housekeeping(
                     quarantined_groups,
                     hk_pending_handoffs,
                     hk_dv,
-                    hk_ew,
+                    hk_rc,
                     hk_nw,
                 )
             })
     };
     // Discard the cache entry if a sibling DB connection committed during
-    // housekeeping (between the pre-scan `data_version` sample and this stamp)
-    // or if routing moved mid-housekeeping; stamping `hk_dv` would mark a
-    // post-scan write (such as a resolved epoch gap with a future retry) as
-    // already inspected so the next unchanged turn would skip it.
+    // housekeeping (between the pre-scan `data_version` sample and this stamp),
+    // if routing moved mid-housekeeping, or if a routed group received a
+    // committed write mid-housekeeping; stamping the post-scan counters would
+    // mark an uninspected write as already settled so the next unchanged turn
+    // would skip it.
     *last_housekeeping
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = match (hk_ew, hk_nw) {
-        (Some(ew), Some(nw)) if hk_dv == data_version && hk_routing_version == routing_version => {
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = match (hk_rc, hk_nw) {
+        (Some(rc), Some(nw))
+            if hk_dv == data_version
+                && hk_routing_version == routing_version
+                && Some(rc) == routed_max_committed =>
+        {
             Some(LastHousekeepingState {
                 connection_serial,
                 routing_version,
                 data_version: hk_dv,
-                engine_writes: ew,
+                routed_max_committed: rc,
                 notice_writes: nw,
                 unhydrated_groups: client.runtime.unhydrated_group_ids().len(),
                 quarantined_groups: client.runtime.quarantined_group_count(),

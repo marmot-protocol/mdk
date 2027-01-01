@@ -179,8 +179,8 @@ Module paths below are relative to `crates/marmot-app/`.
   `SqliteAppStorage::recovery_fence_revision` / `recovery_non_uncover_fence_revision`, `recovery_coverage_mark`,
   live-count captures, and route/tail fingerprints, no backward clock jump, and no expired `clock_sensitive` entry),
   and caches account-level rejoin and epoch-gap housekeeping across unchanged `debt_turn`s via `LastHousekeepingState`
-  keyed on connection serial, pre-rejoin routing version, `PRAGMA data_version`, engine/notice write counters, and
-  unhydrated/quarantined/pending-handoff counts (per-lane `begin_batch` and `recheck::begin` still use `begin_turn` to
+  keyed on connection serial, pre-rejoin routing version, `PRAGMA data_version`, routed-group committed-generation and notice write counters, and
+  unhydrated/quarantined/pending-handoff counts (keeping non-terminal unrouted epoch-gap intents uncached; per-lane `begin_batch` and `recheck::begin` still use `begin_turn` to
   skip account-level housekeeping while pushing live fences whenever an input moved or `Admission` invalidated, so
   caps-change rearming and saturation clears never leave an unfenced window).
   Runner-owned startup completes fallible conversion and `enable_live_fences` before any native input or REQ.
