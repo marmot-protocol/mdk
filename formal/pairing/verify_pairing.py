@@ -2,28 +2,16 @@
 """Check every pairing lemma and thirteen falsifications from twelve model mutations."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import datetime
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import sys
-import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tamarin"))
-from prove_tamarin import MAX_ATTEMPTS, SUMMARY_MARKER, is_ghc_loop_crash  # noqa: E402
-
-TERMINATION_GRACE_SECONDS = 2
-
-
-def replace_once(source, before, after):
-    if source.count(before) != 1:
-        raise ValueError(f"mutation requires one exact source match: {before!r}")
-    return source.replace(before, after, 1)
+from prover_check import check, print_receipt, replace_once, run_controls  # noqa: E402
 
 
 def mutations(source):
@@ -211,100 +199,6 @@ def mutations(source):
     )
 
 
-def check(tamarin, model, folder, name, expected, timeout):
-    command = [
-        tamarin,
-        str(model),
-        "--prove" if name is None else f"--prove={name}",
-        "--quit-on-warning",
-        "--derivcheck-timeout=60",
-    ]
-    start = time.monotonic()
-    deadline = start + timeout
-    timed_out = False
-    termination = None
-    status = None
-    text = ""
-    attempt = 0
-    log = folder / "prover.log"
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        timed_out = False
-        termination = None
-        remaining = max(0.0, deadline - time.monotonic())
-        with log.open("w") as output:
-            process = subprocess.Popen(
-                command, stdout=output, stderr=subprocess.STDOUT, start_new_session=True
-            )
-            try:
-                status = process.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                termination = "SIGTERM"
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    status = process.wait(timeout=TERMINATION_GRACE_SECONDS)
-                except subprocess.TimeoutExpired:
-                    termination = "SIGKILL"
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        status = process.wait(timeout=TERMINATION_GRACE_SECONDS)
-                    except subprocess.TimeoutExpired:
-                        termination = "SIGKILL-unreaped"
-                        status = None
-        text = log.read_text(errors="replace")
-        # Narrow crash-only retry for GHC 9.6.7 RTS <<loop>> abort before any summary
-        # (mdk#3033, tamarin-prover#973, GHC#26324), bounded by the check deadline.
-        if (
-            not timed_out
-            and attempt < MAX_ATTEMPTS
-            and is_ghc_loop_crash(status, text)
-            and deadline - time.monotonic() > 0
-        ):
-            print(
-                "warning: tamarin-prover aborted with GHC RTS <<loop>> before summary; "
-                f"retrying once (attempt {attempt}/{MAX_ATTEMPTS}, mdk#3033, tamarin-prover#973, GHC#26324)",
-                file=sys.stderr,
-                flush=True,
-            )
-            continue
-        break
-    summary = text.split(SUMMARY_MARKER, 1)[1] if SUMMARY_MARKER in text else ""
-    outcomes = dict(
-        re.findall(r"^  (\w+) \((?:all-traces|exists-trace)\): (.+)$", summary, re.M)
-    )
-    passed = (
-        status == 0
-        and not timed_out
-        and bool(summary)
-        and all(outcomes.get(lemma, "").startswith(result) for lemma, result in expected.items())
-    )
-    if name is None:
-        passed = passed and outcomes.keys() == expected.keys()
-    result = {
-        "command": command,
-        "attempts": attempt,
-        "exit": status,
-        "timed_out": timed_out,
-        "termination": termination,
-        "termination_grace_seconds": TERMINATION_GRACE_SECONDS,
-        "timeout_seconds": timeout,
-        "elapsed_seconds": round(time.monotonic() - start, 3),
-        "model_sha256": hashlib.sha256(model.read_bytes()).hexdigest(),
-        "log_sha256": hashlib.sha256(log.read_bytes()).hexdigest(),
-        "expected": expected,
-        "outcomes": outcomes,
-        "passed": passed,
-    }
-    (folder / "result.json").write_text(json.dumps(result, indent=2) + "\n")
-    return result
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
@@ -335,29 +229,12 @@ def main():
 
     def record(label, result):
         results[label] = result
-        print(
-            json.dumps(
-                {
-                    "check": label,
-                    "exit": result["exit"],
-                    "timed_out": result["timed_out"],
-                    "elapsed_seconds": result["elapsed_seconds"],
-                    "model_sha256": result["model_sha256"],
-                    "log_sha256": result["log_sha256"],
-                    "outcomes": {
-                        name: result["outcomes"].get(name, "missing")
-                        for name in result["expected"]
-                    },
-                    "passed": result["passed"],
-                }
-            ),
-            flush=True,
-        )
+        print_receipt(label, result)
 
     record(
         "baseline",
         check(
-            args.tamarin,
+            [args.tamarin],
             model,
             baseline,
             None,
@@ -367,26 +244,16 @@ def main():
     )
     selected_mutations = mutations(source)
 
-    def run_control(control):
-        label, mutant, lemma = control
-        folder = output / label
-        folder.mkdir()
-        variant = folder / "device_pairing_v1.spthy"
-        variant.write_text(mutant)
-        return label, check(
-            args.tamarin,
-            variant,
-            folder,
-            lemma,
-            {lemma: "falsified"},
-            args.control_timeout_seconds,
-        )
-
     if results["baseline"]["passed"]:
-        # map preserves inventory order even when the provers finish out of order.
-        with ThreadPoolExecutor(max_workers=args.control_jobs) as pool:
-            for label, result in pool.map(run_control, selected_mutations):
-                record(label, result)
+        for label, result in run_controls(
+            [args.tamarin],
+            selected_mutations,
+            output,
+            model.name,
+            args.control_timeout_seconds,
+            args.control_jobs,
+        ):
+            record(label, result)
     passed = (
         len(results) == 1 + len(selected_mutations)
         and all(result["passed"] for result in results.values())
