@@ -2527,3 +2527,226 @@ async fn settle_ready_group_convergence_only_runs_handoff_and_returns_timed_out_
     drop(alice_direct);
     relay.shutdown();
 }
+
+/// Regression for #3351 (rank #13 flake in #5130 catch-up): when a newly
+/// admitted Commit opens a collecting convergence pass (`pass_delay > 0`) while
+/// un-swept deferred-peel rows also report `deferred_peel_cutoff_delay_ms ==
+/// Some(0)` (e.g. after restart), `convergence_schedule_state` folds the
+/// deferred-peel check into `Ready`. `settle_group_convergence_within` must
+/// still wait out the active convergence pass and settle the Commit instead of
+/// returning `StillBehind` after an unprogressed deferred-peel scan at the old
+/// epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settle_group_convergence_within_waits_for_collecting_pass_despite_ready_deferred_peels() {
+    let write = RecordGroupWrites::default();
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .write_policy(write.clone())
+        .build();
+    relay.run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let alice_acc = crate::AccountHome::open(alice_dir.path())
+        .create_account("alice")
+        .unwrap();
+    let bob_acc = crate::AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+
+    // Long enough that `pass_delay` stays strictly positive across setup and
+    // any immediate deferred-peel sweep, while well inside the catch-up budget.
+    let config = MarmotAppConfig::white_noise()
+        .with_allow_loopback_relay_endpoints(true)
+        .with_dev_settlement_quiescence_ms(150);
+    let alice_app = MarmotApp::with_relay_and_config(alice_dir.path(), &relay_url, config.clone());
+    let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), &relay_url, config);
+
+    let mut bob_direct = bob_app.client(&bob_acc.label).await.unwrap();
+    bob_direct.publish_key_package().await.unwrap();
+    let mut alice_direct = alice_app.client(&alice_acc.label).await.unwrap();
+    alice_direct.publish_key_package().await.unwrap();
+    let group_id = alice_direct
+        .create_group_with_options(
+            "collecting-with-deferred-peels",
+            &[bob_acc.account_id_hex.as_str()],
+            crate::AppCreateGroupOptions {
+                initial_admins: vec![bob_acc.account_id_hex.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+
+    let joined = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let _ = bob_direct.sync().await;
+            if bob_direct.runtime.group_record(&group_id).is_ok() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(joined.is_ok(), "Bob joins the group");
+    let _ = bob_direct.accept_group_invite(&group_id);
+
+    let epoch_n = alice_direct
+        .runtime
+        .group_record(&group_id)
+        .unwrap()
+        .epoch
+        .0;
+    let before_commit = write.accepted_group_events.lock().unwrap().len();
+    bob_direct
+        .update_group_profile(&group_id, Some("bob-commit-1"), Some(""))
+        .await
+        .unwrap();
+    let commit_event = write
+        .accepted_group_events
+        .lock()
+        .unwrap()
+        .get(before_commit)
+        .cloned()
+        .expect("Commit 1 event");
+
+    let before_messages = write.accepted_group_events.lock().unwrap().len();
+    for idx in 0..9 {
+        bob_direct
+            .send(&group_id, format!("deferred-msg-{idx}").as_bytes())
+            .await
+            .unwrap();
+    }
+    drop(bob_direct);
+
+    let future_events: Vec<nostr_sdk::prelude::Event> = write
+        .accepted_group_events
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(before_messages)
+        .cloned()
+        .collect();
+    let ingest = |client: &crate::AppClient, event: &nostr_sdk::prelude::Event| {
+        let transport_event: transport_nostr_peeler::NostrTransportEvent =
+            serde_json::from_str(&serde_json::to_string(event).unwrap()).unwrap();
+        cgka_traits::TransportDelivery {
+            account_id: client.runtime.session().self_id(),
+            group_id_hint: None,
+            message: transport_event.to_transport_message().unwrap(),
+            received_at: cgka_traits::Timestamp(unix_now_seconds()),
+            source: cgka_traits::TransportDeliverySource {
+                transport: cgka_traits::transport::TransportSource("nostr".into()),
+                plane: cgka_traits::TransportDeliveryPlane::Group,
+                endpoint: Some(cgka_traits::TransportEndpoint(relay_url.clone())),
+                subscription_id: None,
+                wire: None,
+            },
+        }
+    };
+    for event in &future_events {
+        let delivery = ingest(&alice_direct, event);
+        assert!(matches!(
+            alice_direct
+                .runtime
+                .ingest_delivery(&delivery)
+                .await
+                .unwrap()
+                .outcome,
+            cgka_traits::ingest::IngestOutcome::TransportDeferred { .. }
+        ));
+    }
+
+    let storage = alice_app
+        .account_storage(&alice_acc.label)
+        .unwrap()
+        .app_storage();
+    storage
+        .arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group_id.as_slice()),
+            stalled_epoch: epoch_n,
+        }])
+        .unwrap();
+
+    // Reopen Alice so the deferred-peel sweep continuation starts fresh
+    // (`deferred_peel_cutoff_delay_ms == Some(0)`), matching a restarted
+    // session.
+    drop(alice_direct);
+    let mut alice_direct = alice_app.client(&alice_acc.label).await.unwrap();
+
+    // Ingest Commit 1 into the collecting convergence pass (`pass_delay > 0`)
+    // while deferred peels are also due (`deferred_peel_cutoff_delay_ms ==
+    // Some(0)`), so `convergence_schedule_state` reports `Ready`.
+    let commit_delivery = ingest(&alice_direct, &commit_event);
+    alice_direct
+        .runtime
+        .ingest_delivery(&commit_delivery)
+        .await
+        .unwrap();
+    let pass_delay = alice_direct
+        .runtime
+        .prepare_convergence_cutoff_delay_ms(&group_id)
+        .unwrap();
+    assert!(
+        pass_delay.is_some_and(|ms| ms > 0),
+        "Commit 1 must open an active collecting pass, got {pass_delay:?}"
+    );
+    assert_eq!(
+        alice_direct
+            .runtime
+            .deferred_peel_cutoff_delay_ms(&group_id)
+            .unwrap(),
+        Some(0),
+        "reopened deferred peels must report ready ahead of the collecting pass"
+    );
+    assert_eq!(
+        alice_direct.convergence_schedule_state(&group_id).unwrap(),
+        crate::client::sync::ConvergenceScheduleState::Ready,
+        "ready deferred peels fold the collecting pass into Ready"
+    );
+
+    let bound = super::PassBound {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        stop: tokio_util::sync::CancellationToken::new(),
+        repair_until: Some(unix_now_seconds()),
+    };
+    let outcome = alice_direct
+        .settle_group_convergence_within(&group_id, &bound)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        GroupCatchUpOutcome::CaughtUp,
+        "settle_group_convergence_within must wait out the collecting pass and settle Commit 1"
+    );
+    assert_eq!(
+        alice_direct
+            .runtime
+            .group_record(&group_id)
+            .unwrap()
+            .epoch
+            .0,
+        epoch_n + 1,
+        "Alice must advance to N + 1"
+    );
+    let messages = alice_app.messages(&alice_acc.label).unwrap();
+    for idx in 0..9 {
+        let expected = format!("deferred-msg-{idx}");
+        assert!(
+            messages.iter().any(|message| message.plaintext == expected),
+            "deferred N + 1 message {expected} must decrypt after Commit 1 settles"
+        );
+    }
+    assert!(
+        storage
+            .recovery_epoch_gap(group_id.as_slice())
+            .unwrap()
+            .is_none(),
+        "resolved epoch gap must clear after settlement"
+    );
+
+    drop(alice_direct);
+    relay.shutdown();
+}

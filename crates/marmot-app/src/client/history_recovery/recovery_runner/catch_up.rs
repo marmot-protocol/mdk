@@ -238,7 +238,8 @@ impl AppClient {
         bound: &PassBound,
     ) -> Result<GroupCatchUpOutcome, AppError> {
         loop {
-            let (_, schedule, caught_up) = self.check_catch_up_convergence_state(group_id)?;
+            let (pass_delay, schedule, caught_up) =
+                self.check_catch_up_convergence_state(group_id)?;
             if caught_up {
                 return Ok(GroupCatchUpOutcome::CaughtUp);
             }
@@ -248,7 +249,9 @@ impl AppClient {
             if Instant::now() >= bound.deadline {
                 return Ok(GroupCatchUpOutcome::TimedOut);
             }
-            if !matches!(schedule, ConvergenceScheduleState::Ready) {
+            if pass_delay.is_some_and(|ms| ms > 0)
+                || !matches!(schedule, ConvergenceScheduleState::Ready)
+            {
                 return Ok(GroupCatchUpOutcome::TimedOut);
             }
             let outcome = self
@@ -297,6 +300,35 @@ impl AppClient {
                     GroupCatchUpOutcome::TimedOut
                 });
             }
+            // Wait out an active MLS convergence pass before running
+            // `advance_convergence_pass_for_catch_up` or deciding
+            // `StillBehind`. `convergence_schedule_state` folds a ready
+            // deferred-peel sweep (`deferred_peel_cutoff_delay_ms == Some(0)`)
+            // into `Ready` ahead of a collecting pass's cutoff; advancing on
+            // that `Ready` while `pass_delay > 0` only scans deferred rows at
+            // the old epoch (`!progressed`) and would otherwise return
+            // `StillBehind` before the newly admitted Commit settles.
+            if matches!(
+                schedule,
+                ConvergenceScheduleState::Ready | ConvergenceScheduleState::Collecting { .. }
+            ) && let Some(remaining_ms) = pass_delay.filter(|&ms| ms > 0)
+            {
+                if caught_up {
+                    return Ok(GroupCatchUpOutcome::CaughtUp);
+                }
+                let wake_at = (now + Duration::from_millis(remaining_ms)).min(bound.deadline);
+                tokio::select! {
+                    biased;
+                    () = bound.stop.cancelled() => {
+                        return Ok(GroupCatchUpOutcome::Cancelled);
+                    }
+                    () = tokio::time::sleep_until(wake_at) => {}
+                }
+                if Instant::now() >= bound.deadline {
+                    return Ok(GroupCatchUpOutcome::TimedOut);
+                }
+                continue;
+            }
             match schedule {
                 ConvergenceScheduleState::Ready => {
                     // Yield dispensable secondary relay retries and optional
@@ -331,27 +363,8 @@ impl AppClient {
                         });
                     }
                 }
-                ConvergenceScheduleState::Collecting { .. } => {
-                    if caught_up {
-                        return Ok(GroupCatchUpOutcome::CaughtUp);
-                    }
-                    let Some(remaining_ms) = pass_delay else {
-                        return Ok(GroupCatchUpOutcome::StillBehind);
-                    };
-                    let wake_at =
-                        (now + Duration::from_millis(remaining_ms.max(1))).min(bound.deadline);
-                    tokio::select! {
-                        biased;
-                        () = bound.stop.cancelled() => {
-                            return Ok(GroupCatchUpOutcome::Cancelled);
-                        }
-                        () = tokio::time::sleep_until(wake_at) => {}
-                    }
-                    if Instant::now() >= bound.deadline {
-                        return Ok(GroupCatchUpOutcome::TimedOut);
-                    }
-                }
-                ConvergenceScheduleState::Idle
+                ConvergenceScheduleState::Collecting { .. }
+                | ConvergenceScheduleState::Idle
                 | ConvergenceScheduleState::PendingOutbound { .. }
                 | ConvergenceScheduleState::PendingUnopenable => {
                     return Ok(if caught_up {
