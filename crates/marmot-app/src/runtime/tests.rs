@@ -12343,16 +12343,16 @@ async fn pause_maintenance_keeps_hourly_keep_media_expiry_running() {
     runtime.reconcile_accounts().await.unwrap();
     let count = |op| startup_stage_snapshot(&runtime, op).completed;
     let _ = runtime.maintenance_status("alice", &group).await;
-    for _ in 0..500 {
-        if count(RuntimeOp::WorkerMaintenanceHousekeepingBatch) > 0 {
-            break;
+    // Use paused `sleep` (not `advance`) so Tokio inhibits auto-advance while
+    // `WorkerMaintenanceHousekeepingBatch`'s `spawn_blocking` work runs on a
+    // real OS thread.
+    timeout(Duration::from_secs(5), async {
+        while count(RuntimeOp::WorkerMaintenanceHousekeepingBatch) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::advance(Duration::from_millis(10)).await;
-    }
-    assert!(
-        count(RuntimeOp::WorkerMaintenanceHousekeepingBatch) > 0,
-        "startup housekeeping batch must complete before pausing"
-    );
+    })
+    .await
+    .expect("startup housekeeping batch must complete before pausing");
 
     runtime.pause_maintenance("alice").await.unwrap();
     let compaction_before = count(RuntimeOp::WorkerMaintenanceCompaction);
