@@ -1760,9 +1760,8 @@ async fn a_runner_turn_records_into_the_accounts_audit() {
 /// live subscription covers the window before the prune does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retention_prune_records_the_remainder_it_parks() {
-    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let relay_url = format!("ws://{}", silent.local_addr().unwrap());
-    drop(silent);
+    // Unreachable privileged loopback port so parallel tests cannot recycle it.
+    let relay_url = "ws://127.0.0.1:9/retention-prune-dead";
     let dir = tempfile::tempdir().unwrap();
     crate::AccountHome::open(dir.path())
         .create_account("alice")
@@ -4032,10 +4031,8 @@ async fn paused_worker_wake_keeps_sqlite_work_bounded_as_quiet_fenced_ledger_gro
     let server = published_relay::app_relay().await;
     let url = server.url().await.to_string();
     let relay = transport_nostr::canonical_relay(&url);
-    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_port = dead_listener.local_addr().unwrap().port();
-    drop(dead_listener);
-    let dead_url = format!("ws://127.0.0.1:{dead_port}/");
+    // Unreachable privileged loopback port so parallel tests cannot recycle it.
+    let dead_url = "ws://127.0.0.1:9/paused-wake-dead".to_owned();
     let dead_relay = transport_nostr::canonical_relay(&dead_url);
     let dir = tempfile::tempdir().unwrap();
     crate::AccountHome::open(dir.path())
