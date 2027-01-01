@@ -43,7 +43,7 @@ use storage_sqlite::{
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use transport_nostr_adapter::compare::CompareEnd;
+use transport_nostr_adapter::compare::{CompareEnd, CompareScope};
 use transport_nostr_adapter::sweep::{
     ClosedReason, CoveredSlice, GroupBatchSliceQuery, INTERRUPT_GRACE, RelayCaps, SecondReply,
     SliceBudget, SliceQuery, SliceReply, SweepCursor, SweepCursorStore, SweepEnd, SweepRange,
@@ -172,6 +172,10 @@ struct BudgetStop {
     max_events: u64,
     max_bytes: u64,
     cancel: CancellationToken,
+    /// Unproven events returned by a budget-exhausted `Answered { more: true }`
+    /// slice before cancelling `run_sweep`, staged after `run_sweep` returns so
+    /// the window stays owed and `cursor.delta` stays un-narrowed.
+    unproven: Mutex<Option<(SweepRange, Vec<Event>)>>,
 }
 
 /// What the quantum's relay replies told it.
@@ -302,12 +306,28 @@ impl SweepRelay for Metered<'_> {
         if hit_clamped {
             budget.cancel.cancel();
         }
-        if budget.cancel.is_cancelled() && matches!(&reply, SliceReply::Answered { more: true, .. })
+        if budget.cancel.is_cancelled()
+            && let SliceReply::Answered {
+                events, more: true, ..
+            } = reply
         {
+            if !events.is_empty() {
+                *budget
+                    .unproven
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+                    SweepRange {
+                        since: query.since,
+                        until: query.until,
+                    },
+                    events,
+                ));
+            }
             // An unproven `more: true` reply that spent the remaining local
             // allowance cancels cleanly before `run_sweep` can halve
-            // `cursor.delta` or enter `saturated_second`, so settlement maps
-            // to `Unanswered` and refunds the hourly attempt without narrowing
+            // `cursor.delta` or enter `saturated_second`, while `quantum::run`
+            // stages any returned events as unproven so settlement maps to
+            // `Unanswered` and refunds the hourly attempt without narrowing
             // the next turn.
             tokio::task::yield_now().await;
             return SliceReply::Partial(Vec::new());
@@ -358,6 +378,18 @@ impl SweepRelay for Metered<'_> {
         self.meter.interrupted.store(true, Ordering::Relaxed);
         self.relay.interrupt()
     }
+}
+
+/// `events` of `route` in `range`, oldest first, each once.
+fn wanted_events(route: SweepRoute, range: SweepRange, mut events: Vec<Event>) -> Vec<Event> {
+    let scope = CompareScope::from(&route);
+    events.retain(|event| {
+        let at = event.created_at.as_secs();
+        at >= range.since && at <= range.until && scope.matches(event)
+    });
+    events.sort_by_key(|event| (event.created_at, event.id));
+    events.dedup_by_key(|event| event.id);
+    events
 }
 
 fn is_rate_limit(reason: &ClosedReason) -> bool {
@@ -546,6 +578,7 @@ pub(super) async fn run<H: RunnerHost>(
             max_events,
             max_bytes,
             cancel: sweep_cancel.clone(),
+            unproven: Mutex::new(None),
         }),
         ..Meter::default()
     };
@@ -609,6 +642,18 @@ pub(super) async fn run<H: RunnerHost>(
     meter
         .events
         .fetch_add(relay.relay.take_fetched_events(), Ordering::Relaxed);
+    if let Some((range, events)) = meter.budget.as_ref().and_then(|budget| {
+        budget
+            .unproven
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }) {
+        let events = wanted_events(route, range, events);
+        if !events.is_empty() && sink.admit_partial(range, events).await.is_err() {
+            report.end = SweepEnd::SinkFailed;
+        }
+    }
     report.newly_covered_seconds = sink.newly_covered_seconds;
     report.events_fetched = meter.events.load(Ordering::Relaxed);
     report.events_staged = sink.staged_events;

@@ -4041,6 +4041,7 @@ async fn explicit_pass_quiet_batch_sweep_fallback_respects_remaining_unit_budget
         "partially-spent chats must not enter an unbounded quiet-sweep batch"
     );
     let audited = host.take_audited();
+    let mut pass1_fetched = Vec::with_capacity(routes.len());
     for (idx, route) in routes.iter().enumerate() {
         let byte = (idx + 1) as u8;
         let solo_queries: Vec<SliceQuery> = relay
@@ -4079,6 +4080,7 @@ async fn explicit_pass_quiet_batch_sweep_fallback_respects_remaining_unit_budget
             events_fetched > 32 && events_fetched <= 64,
             "chat g{byte} cumulative fetched events must stay within group_events=64 (got {events_fetched})"
         );
+        pass1_fetched.push(events_fetched);
         assert!(
             !account.debt(route, RELAY, t0 - 1).is_empty(),
             "chat g{byte} remaining debt must stay owed for the next pass"
@@ -4091,14 +4093,46 @@ async fn explicit_pass_quiet_batch_sweep_fallback_respects_remaining_unit_budget
         );
     }
 
-    // A fresh pass resets per-pass allowances so the two quiet chats can now
-    // share a quiet-sweep batch and finish their remaining debt.
-    runner.run_pass(Duration::from_secs(30)).await;
+    // Because Pass 1 staged its unproven solo-sweep events rather than
+    // discarding them, a fresh pass resets per-pass allowances and batches
+    // the two chats in a combined comparison over those newly staged local
+    // items, fetching only the remaining un-staged events to finish debt.
+    let pass1_batches = sizes(&relay);
     assert!(
-        !relay.batch_queries().is_empty(),
-        "fresh pass should batch the two quiet chats once remaining budgets reset"
+        !pass1_batches.is_empty() && pass1_batches.iter().all(|&n| n == 2),
+        "first pass should batch both chats in combined comparisons before budgeted solo fallback (got {pass1_batches:?})"
     );
-    for route in &routes {
+    runner.run_pass(Duration::from_secs(30)).await;
+    let all_batches = sizes(&relay);
+    assert!(
+        all_batches.len() > pass1_batches.len()
+            && all_batches[pass1_batches.len()..].iter().all(|&n| n == 2),
+        "fresh pass should batch the two chats in a combined comparison once remaining budgets reset (pass1={pass1_batches:?}, all={all_batches:?})"
+    );
+    assert!(
+        relay.batch_queries().is_empty(),
+        "chats with staged unproven items should compare rather than re-fetching all 60 events in a quiet-sweep batch"
+    );
+    let pass2_audited = host.take_audited();
+    for (idx, route) in routes.iter().enumerate() {
+        let obligation = route_obligation(route);
+        let pass2_fetched: u64 = pass2_audited
+            .iter()
+            .filter_map(|(_, kind)| match kind {
+                AuditEventKind::RecoveryRunnerFetched {
+                    obligation_id,
+                    events_fetched,
+                    ..
+                } if *obligation_id == obligation => Some(*events_fetched),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(
+            pass1_fetched[idx] + pass2_fetched,
+            92,
+            "fresh pass should fetch only the remaining un-staged events for {route:?} (pass1={}, pass2={pass2_fetched})",
+            pass1_fetched[idx]
+        );
         assert!(
             account.debt(route, RELAY, t0 - 1).is_empty(),
             "fresh pass must finish remaining debt for {route:?}"
@@ -4407,10 +4441,11 @@ async fn quiet_batch_taken_back_first_window_and_capped_later_window_refunds_att
 
 /// Across an explicit `run_pass`, a budgeted solo sweep whose remembered-page
 /// probe + budget-clamped retry spends the remaining event allowance on a first
-/// unproven window must settle as `Unanswered` (`Cancelled`), refund the hourly
-/// attempt, and leave the next turn's slice width un-narrowed (both when
-/// `remaining_events > relay_cap` so only the probe clamped the retry and when
-/// `remaining_events < relay_cap`).
+/// unproven window must stage the returned retry events as unproven, leave the
+/// window owed, settle as `Unanswered` (`Cancelled`), refund the hourly
+/// attempt, charge fetched bytes once, and leave the next turn's slice width
+/// un-narrowed (both when `remaining_events > relay_cap` so only the probe
+/// clamped the retry and when `remaining_events < relay_cap`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_pass_solo_sweep_budget_clamped_retry_settles_unanswered_and_refunds_attempt() {
     type BudgetedCalls = Arc<Mutex<Vec<(SliceQuery, transport_nostr_adapter::sweep::SliceBudget)>>>;
@@ -4614,17 +4649,26 @@ async fn explicit_pass_solo_sweep_budget_clamped_retry_settles_unanswered_and_re
         // Batch 1 certifies `[floor, split]` (40 events for g2 + 8 each for
         // g1/g3/g4 == 64 == `group_events`), leaving g2 with 24 remaining
         // events and zero local items in `[split + 1, t0 - 1]`.
+        let mut batch1_bytes = 0u64;
+        let mut g2_batch1_bytes = 0u64;
         for offset in 0..40u64 {
-            relay_events.push(event([2; 32], floor + 1 + offset));
+            let ev = event([2; 32], floor + 1 + offset);
+            let bytes = ev.as_json().len() as u64;
+            batch1_bytes += bytes;
+            g2_batch1_bytes += bytes;
+            relay_events.push(ev);
         }
         for (byte, base) in [(1u8, 41u64), (3u8, 49u64), (4u8, 57u64)] {
             for offset in 0..8u64 {
-                relay_events.push(event([byte; 32], floor + base + offset));
+                let ev = event([byte; 32], floor + base + offset);
+                batch1_bytes += ev.as_json().len() as u64;
+                relay_events.push(ev);
             }
         }
         let late_events: Vec<Event> = (0..15u64)
             .map(|offset| event([2; 32], split + 1 + offset))
             .collect();
+        let expected_solo_bytes = 24 * late_events[0].as_json().len() as u64;
         relay_events.extend(late_events.iter().cloned());
 
         let relay = ModelRelay::new(RELAY, caps(relay_cap, true))
@@ -4655,7 +4699,7 @@ async fn explicit_pass_solo_sweep_budget_clamped_retry_settles_unanswered_and_re
             inner: Arc::clone(&inner_host),
             target_route,
             probe_events: 10,
-            retry_pool: late_events,
+            retry_pool: late_events.clone(),
             budgeted_calls: Arc::clone(&budgeted_calls),
         });
         let mut policy = test_policy();
@@ -4686,26 +4730,32 @@ async fn explicit_pass_solo_sweep_budget_clamped_retry_settles_unanswered_and_re
             "cap={relay_cap}: first unproven solo window must span multiple seconds: {pass1_query:?}"
         );
 
-        let all_audits: Vec<(String, RecoveryRunnerOutcome, RecoveryRunnerFetchEnd, u64)> =
-            inner_host
-                .take_audited()
-                .into_iter()
-                .filter_map(|(_, kind)| match kind {
-                    AuditEventKind::RecoveryRunnerFetched {
-                        obligation_id,
-                        outcome,
-                        end,
-                        events_fetched,
-                        ..
-                    } => Some((obligation_id, outcome, end, events_fetched)),
-                    _ => None,
-                })
-                .collect();
+        let all_audits: Vec<(
+            String,
+            RecoveryRunnerOutcome,
+            RecoveryRunnerFetchEnd,
+            u64,
+            u64,
+        )> = inner_host
+            .take_audited()
+            .into_iter()
+            .filter_map(|(_, kind)| match kind {
+                AuditEventKind::RecoveryRunnerFetched {
+                    obligation_id,
+                    outcome,
+                    end,
+                    events_fetched,
+                    events_staged,
+                    ..
+                } => Some((obligation_id, outcome, end, events_fetched, events_staged)),
+                _ => None,
+            })
+            .collect();
         let g2_obligation = route_obligation(&routes[1]);
-        let g2_audits: Vec<(RecoveryRunnerOutcome, RecoveryRunnerFetchEnd, u64)> = all_audits
+        let g2_audits: Vec<(RecoveryRunnerOutcome, RecoveryRunnerFetchEnd, u64, u64)> = all_audits
             .iter()
-            .filter_map(|(id, outcome, end, events)| {
-                (*id == g2_obligation).then_some((*outcome, *end, *events))
+            .filter_map(|(id, outcome, end, fetched, staged)| {
+                (*id == g2_obligation).then_some((*outcome, *end, *fetched, *staged))
             })
             .collect();
         assert_eq!(
@@ -4714,22 +4764,39 @@ async fn explicit_pass_solo_sweep_budget_clamped_retry_settles_unanswered_and_re
                 RecoveryRunnerOutcome::Unanswered,
                 RecoveryRunnerFetchEnd::Cancelled,
                 24,
+                14,
             )),
-            "cap={relay_cap}: budget-capped solo retry must settle Unanswered/Cancelled: {g2_audits:?}"
+            "cap={relay_cap}: budget-capped solo retry must stage its 14 retry events and settle Unanswered/Cancelled: {g2_audits:?}"
         );
-        let g2_events_fetched: u64 = g2_audits.iter().map(|(_, _, events)| *events).sum();
+        let g2_events_fetched: u64 = g2_audits.iter().map(|(_, _, events, _)| *events).sum();
         assert_eq!(
             g2_events_fetched, 64,
             "cap={relay_cap}: g2 must stay within group_events=64"
         );
+        assert_eq!(
+            account.staged_events(&routes[1]),
+            14,
+            "cap={relay_cap}: first pass must retain the 14 returned retry events as unproven"
+        );
         let non_unanswered = all_audits
             .iter()
-            .filter(|(_, outcome, _, _)| *outcome != RecoveryRunnerOutcome::Unanswered)
+            .filter(|(_, outcome, _, _, _)| *outcome != RecoveryRunnerOutcome::Unanswered)
             .count() as u64;
         assert_eq!(
             account.usage(clock.now()).attempts,
             non_unanswered,
             "cap={relay_cap}: hourly attempt for Unanswered budget-capped solo retry must be refunded"
+        );
+        assert_eq!(
+            account.usage(clock.now()).event_bytes,
+            batch1_bytes + expected_solo_bytes,
+            "cap={relay_cap}: staged retry bytes must be charged once with no double-charging"
+        );
+        assert_route_bytes(
+            &account,
+            &routes[1],
+            clock.now(),
+            g2_batch1_bytes + expected_solo_bytes,
         );
         let unit = account.unit(&routes[1], RELAY);
         assert_eq!(
@@ -4737,17 +4804,15 @@ async fn explicit_pass_solo_sweep_budget_clamped_retry_settles_unanswered_and_re
             (0, 0),
             "cap={relay_cap}: budget-capped solo retry must not strike g2"
         );
-        if relay_cap == 500 {
-            assert_eq!(
-                (pass1_query.since, pass1_query.until),
-                (split + 1, t0 - 1),
-                "cap=500: solo sweep should ask for the full remaining range"
-            );
-            assert_eq!(
-                unit.slice_width_seconds, None,
-                "cap=500: budget-capped solo retry must not persist a narrowed slice width"
-            );
-        }
+        assert_eq!(
+            (pass1_query.since, pass1_query.until),
+            (split + 1, t0 - 1),
+            "cap={relay_cap}: solo sweep should ask for the full remaining range"
+        );
+        assert_eq!(
+            unit.slice_width_seconds, None,
+            "cap={relay_cap}: budget-capped solo retry must not persist a narrowed slice width"
+        );
         assert_eq!(
             account
                 .schedule(&routes[1], &policy.unit, clock.now())
@@ -4763,30 +4828,56 @@ async fn explicit_pass_solo_sweep_budget_clamped_retry_settles_unanswered_and_re
         );
 
         // Pass 2 (fresh pass, unbudgeted): starts with the exact same
-        // un-narrowed window and finishes g2's remaining debt cleanly.
+        // un-narrowed window, reuses the 14 staged events so only the single
+        // remaining event is fetched, and finishes g2's remaining debt cleanly.
+        let comparisons_before_pass2 = relay.comparisons().len();
+        let fetched_ids_before_pass2 = relay.fetched_ids().len();
         runner.run_pass(Duration::from_secs(30)).await;
         assert_eq!(
             budgeted_calls.lock().unwrap().len(),
             1,
             "cap={relay_cap}: fresh pass must run unbudgeted"
         );
-        let pass2_queries: Vec<SliceQuery> = relay
-            .queries()
+        let pass2_comparisons: Vec<SweepRange> = relay
+            .comparisons()
             .into_iter()
-            .filter(|q| q.route == target_route)
+            .skip(comparisons_before_pass2)
             .collect();
-        assert!(
-            !pass2_queries.is_empty(),
-            "cap={relay_cap}: fresh pass must sweep g2's remaining window"
-        );
         assert_eq!(
-            (pass2_queries[0].since, pass2_queries[0].until),
-            (pass1_query.since, pass1_query.until),
+            pass2_comparisons,
+            vec![SweepRange {
+                since: pass1_query.since,
+                until: pass1_query.until,
+            }],
             "cap={relay_cap}: next turn must not be narrowed by the prior budget-capped retry"
+        );
+        let pass2_fetched: Vec<_> = relay
+            .fetched_ids()
+            .into_iter()
+            .skip(fetched_ids_before_pass2)
+            .collect();
+        assert_eq!(
+            pass2_fetched,
+            vec![late_events[14].id],
+            "cap={relay_cap}: next turn must fetch only the remaining unseen event instead of refetching the 14 staged retry events"
         );
         assert!(
             account.debt(&routes[1], RELAY, t0 - 1).is_empty(),
             "cap={relay_cap}: fresh pass must finish g2's remaining debt"
         );
+        assert_eq!(
+            account.staged_events(&routes[1]),
+            0,
+            "cap={relay_cap}: fresh pass must admit all staged events once the window is proved"
+        );
+        let admitted_ids: BTreeSet<Vec<u8>> =
+            account.admitted().into_iter().map(|(_, id)| id).collect();
+        for ev in &late_events {
+            assert!(
+                admitted_ids.contains(ev.id.as_bytes().as_slice()),
+                "cap={relay_cap}: expected late event {} to be admitted",
+                ev.id
+            );
+        }
     }
 }
