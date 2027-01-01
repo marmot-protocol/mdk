@@ -85,11 +85,6 @@ pub(crate) const LINK_CHAT_ADDS_PER_PASS: usize = 1;
 pub(crate) const LINK_CHAT_ADD_PACE_MIN_SECS: u64 = 2;
 pub(crate) const LINK_CHAT_ADD_PACE_MAX_SECS: u64 = 10;
 
-/// Per-`(chat, device)` retry backoff after a failed onboarding Add so a single
-/// persistently failing chat cannot monopolize `LINK_CHAT_ADDS_PER_PASS = 1`
-/// and hold back later chats or sibling gap filling.
-pub(crate) const LINK_CHAT_ADD_FAILURE_BACKOFF_SECS: u64 = 60;
-
 /// How long after a link is made the approving device keeps adding the new
 /// device to its chats: as long as it owes the device a chat's history
 /// (D76), which each Add sends.
@@ -141,8 +136,7 @@ impl AppClient {
             return 0;
         }
         let now = self.wall_now_seconds();
-        self.link_chat_add_failed_until
-            .retain(|_, until| *until > now);
+        self.sibling_add_retries.end_waits(now);
         if let Err(error) = self.prune_link_chat_progress(now) {
             self.device_group_work_changed = true;
             tracing::warn!(
@@ -281,8 +275,7 @@ impl AppClient {
                         }
                     }
                     Ok(LinkMembership::Present) => {
-                        self.link_chat_add_failed_until
-                            .remove(&(chat.clone(), device.slot));
+                        self.sibling_add_retries.added(chat, &device.slot);
                         expected.push(chat);
                     }
                     Ok(LinkMembership::Ineligible) => {}
@@ -297,10 +290,9 @@ impl AppClient {
             let mut actionable_remaining = owed
                 .iter()
                 .filter(|chat| {
-                    !self
-                        .link_chat_add_failed_until
-                        .get(&((*chat).clone(), device.slot))
-                        .is_some_and(|&until| now < until)
+                    self.sibling_add_retries
+                        .waits_until(chat, &device.slot, now)
+                        .is_none()
                 })
                 .count();
             for (ciphersuite, count) in stock_wanted {
@@ -315,9 +307,9 @@ impl AppClient {
                     break;
                 }
                 if self
-                    .link_chat_add_failed_until
-                    .get(&(chat.clone(), device.slot))
-                    .is_some_and(|&until| now < until)
+                    .sibling_add_retries
+                    .waits_until(&chat, &device.slot, now)
+                    .is_some()
                 {
                     continue;
                 }
@@ -360,31 +352,22 @@ impl AppClient {
                 *budget -= 1;
                 selection.record_attempt(&device.slot, &candidate.key_package_ref_hex);
                 let result = self
-                    .add_sibling_to_chat(&chat, &device.slot, candidate)
+                    .add_sibling_to_chat_or_wait(&chat, &device.slot, candidate)
                     .await;
                 if let Err(error) = result {
-                    let retry_at = self
-                        .wall_now_seconds()
-                        .saturating_add(LINK_CHAT_ADD_FAILURE_BACKOFF_SECS);
-                    self.link_chat_add_failed_until
-                        .insert((chat.clone(), device.slot), retry_at);
                     actionable_remaining = actionable_remaining.saturating_sub(1);
                     first_error.get_or_insert(error);
-                } else {
-                    self.link_chat_add_failed_until
-                        .remove(&(chat.clone(), device.slot));
-                    if complete {
-                        // Spending stock or queuing the Add is not confirmation.
-                        match self.link_chat_membership(&exchange.roster, &device, &chat) {
-                            Ok(LinkMembership::Present) => {
-                                remaining -= 1;
-                                actionable_remaining = actionable_remaining.saturating_sub(1);
-                            }
-                            Ok(_) => {}
-                            Err(error) => {
-                                complete = false;
-                                first_error.get_or_insert(error);
-                            }
+                } else if complete {
+                    // Spending stock or queuing the Add is not confirmation.
+                    match self.link_chat_membership(&exchange.roster, &device, &chat) {
+                        Ok(LinkMembership::Present) => {
+                            remaining -= 1;
+                            actionable_remaining = actionable_remaining.saturating_sub(1);
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            complete = false;
+                            first_error.get_or_insert(error);
                         }
                     }
                 }

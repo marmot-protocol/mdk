@@ -514,7 +514,7 @@ impl AppClient {
                 .chain(self.device_group_retry_at)
                 .chain(self.link_chat_progress.next_due())
                 .chain(self.link_chat_add_due_at)
-                .chain(self.link_chat_add_failed_until.values().copied())
+                .chain(self.sibling_add_retries.next_due())
                 .chain(self.account_pq_seed.next_due())
             {
                 at(next);

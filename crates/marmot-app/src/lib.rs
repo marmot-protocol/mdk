@@ -3096,7 +3096,7 @@ impl MarmotApp {
             device_link_activity_changed: true,
             link_chat_progress: Box::default(),
             link_chat_add_due_at: None,
-            link_chat_add_failed_until: HashMap::new(),
+            sibling_add_retries: Default::default(),
             account_pq_seed: Box::default(),
             chat_history_imports_changed: true,
             history_imports_inputs: None,
