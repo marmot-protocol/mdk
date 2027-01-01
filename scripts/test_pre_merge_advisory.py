@@ -68,7 +68,13 @@ def _init_workspace_repo(root: Path) -> tuple[Path, str]:
         ),
         "crates/engine/Cargo.toml": (
             '[package]\nname = "demo-engine"\nversion = "0.1.0"\nedition = "2021"\n\n'
-            '[features]\ntest-crash-hooks = []\n'
+            '[features]\ntest-crash-hooks = []\nbench-extra = []\n\n'
+            '[[bench]]\nname = "perf"\npath = "benches/perf.rs"\nrequired-features = ["bench-extra"]\n'
+        ),
+        "crates/engine/benches/perf.rs": (
+            "pub fn bench_helper(n: usize) -> usize { n }\n"
+            "// sep 1\n// sep 2\n// sep 3\n// sep 4\n// sep 5\n"
+            "fn main() { let _ = bench_helper(1); }\n"
         ),
         "crates/engine/src/lib.rs": (
             "pub mod decl;\npub mod other;\n"
@@ -83,6 +89,16 @@ def _init_workspace_repo(root: Path) -> tuple[Path, str]:
             "    b: u32,\n"
             ") -> bool {\n"
             "    a == b\n"
+            "}\n\n"
+            "pub const SQL: &str = r#\"\n"
+            "-- sql comment line\n"
+            "SELECT 1;\n"
+            "\"#;\n\n"
+            "pub fn check_array_sig(\n"
+            "    key: &[u8; 32],\n"
+            "    a: u32,\n"
+            ") -> bool {\n"
+            "    key[0] as u32 == a\n"
             "}\n\n"
             "pub fn untouched_body(v: u32) -> u32 {\n"
             "    v + 1\n"
@@ -356,9 +372,11 @@ class PreMergeAdvisoryTests(unittest.TestCase):
             caller_target.mkdir()
             sentinel = caller_target / "sentinel.txt"
             sentinel.write_text("keep", encoding="utf-8")
-            checked, check_rc = pre_merge_advisory.evaluate_pre_merge(
-                self.repo, target="master", state_dir=self.state_dir, run_check=True
-            )
+            no_ci = {k: v for k, v in os.environ.items() if k not in ("CI", "GITHUB_ACTIONS")}
+            with mock.patch.dict(os.environ, no_ci, clear=True):
+                checked, check_rc = pre_merge_advisory.evaluate_pre_merge(
+                    self.repo, target="master", state_dir=self.state_dir, run_check=True
+                )
             self.assertEqual(check_rc, 1)
             self.assertEqual(checked["status"], "check_failed")
             self.assertIn("E0061", checked["check_results"][0]["output_excerpt"])
@@ -394,9 +412,11 @@ class PreMergeAdvisoryTests(unittest.TestCase):
         self.assertIn("--features", plan["command"])
 
         if shutil.which("cargo"):
-            checked, check_rc = pre_merge_advisory.evaluate_pre_merge(
-                self.repo, target="master", state_dir=self.state_dir, run_check=True
-            )
+            no_ci = {k: v for k, v in os.environ.items() if k not in ("CI", "GITHUB_ACTIONS")}
+            with mock.patch.dict(os.environ, no_ci, clear=True):
+                checked, check_rc = pre_merge_advisory.evaluate_pre_merge(
+                    self.repo, target="master", state_dir=self.state_dir, run_check=True
+                )
             self.assertEqual(check_rc, 1)
             self.assertEqual(checked["status"], "check_failed")
             self.assertIn("E0425", checked["check_results"][0]["output_excerpt"])
@@ -577,20 +597,89 @@ class PreMergeAdvisoryTests(unittest.TestCase):
         self.assertEqual(shared_rep["status"], "shared_inputs_changed")
         self.assertIn("Cargo.toml", shared_rep["shared_inputs_changed"])
 
-        # Git scanning failure MUST return `error` (rc=2), NEVER `no_hits` (both diff and blob-read errors).
+        # Git scanning failure MUST return `error` (rc=2), NEVER `no_hits` (real git show failure on missing blob).
         _git(self.repo, "checkout", "master")
         _commit(self.repo, {"crates/engine/src/decl.rs": (self.repo / "crates/engine/src/decl.rs").read_text(encoding="utf-8").replace("v + 1", "v + 3")}, "master overlap")
         _git(self.repo, "checkout", "feat/shared")
-        with mock.patch.object(pre_merge_advisory, "_scan_touched_decls", side_effect=pre_merge_advisory.AdvisoryError("simulated git show I/O error")):
+        real_git = pre_merge_advisory._git
+
+        def _failing_show(root: Path, *args: str, **kwargs):
+            if args and args[0] == "show" and args[1].endswith(":crates/engine/src/decl.rs"):
+                raise pre_merge_advisory.AdvisoryError("git show failed (exit 128): fatal: bad object")
+            return real_git(root, *args, **kwargs)
+
+        with mock.patch.object(pre_merge_advisory, "_git", side_effect=_failing_show):
             err_rep, rc_e = pre_merge_advisory.evaluate_pre_merge(self.repo, target="master", verified_base=self.base_sha)
         self.assertEqual(rc_e, 2)
         self.assertEqual(err_rep["status"], "error")
-        self.assertIn("simulated git show", err_rep["error"])
+        self.assertIn("bad object", err_rep["error"])
+
+        # `.config/nextest.toml`-only master change does NOT trigger shared_inputs_changed (matches land-change.md §2).
+        _git(self.repo, "checkout", "-b", "feat/nextest-only", self.base_sha)
+        _commit(self.repo, {"crates/engine/src/other.rs": (self.repo / "crates/engine/src/other.rs").read_text(encoding="utf-8") + "\n// ok\n"}, "pr")
+        _git(self.repo, "checkout", "-b", "nextest-target", self.base_sha)
+        _commit(self.repo, {".config/nextest.toml": "[profile.ci]\nretries = 0\n"}, "nextest config")
+        _git(self.repo, "checkout", "feat/nextest-only")
+        nxt_rep, nxt_rc = pre_merge_advisory.evaluate_pre_merge(self.repo, target="nextest-target", verified_base=self.base_sha)
+        self.assertEqual(nxt_rc, 0)
+        self.assertEqual(nxt_rep["status"], "no_hits")
+        self.assertEqual(nxt_rep["shared_inputs_changed"], [])
 
         # Invalid --verified-base returns error (rc=2).
-        bad_vb, rc_vb = pre_merge_advisory.evaluate_pre_merge(self.repo, target="master", verified_base="deadbeefdeadbeef")
+        bad_vb, rc_vb = pre_merge_advisory.evaluate_pre_merge(self.repo, target="nextest-target", verified_base="deadbeefdeadbeef")
         self.assertEqual(rc_vb, 2)
         self.assertEqual(bad_vb["status"], "error")
+
+    def test_array_param_sql_diff_line_rename_and_required_features(self) -> None:
+        """Covers `[u8; 32]` fn params, removed `-- ` lines in diffs, cleanly merged file moves, and `required-features`."""
+        # A. Parameter added after `[u8; 32]` AND a removed `-- sql comment line` in an earlier hunk of the same file.
+        _git(self.repo, "checkout", "-b", "feat/array-sql")
+        pr_decl = (
+            (self.repo / "crates/engine/src/decl.rs").read_text(encoding="utf-8")
+            .replace("-- sql comment line\n", "")
+            .replace("    a: u32,\n) -> bool {\n    key[0] as u32 == a", "    a: u32,\n    b: bool,\n) -> bool {\n    (key[0] as u32 == a) && b")
+        )
+        _commit(self.repo, {"crates/engine/src/decl.rs": pr_decl}, "remove sql comment and add param after [u8; 32]")
+        _git(self.repo, "checkout", "master")
+        master_decl = (self.repo / "crates/engine/src/decl.rs").read_text(encoding="utf-8").replace("v + 1", "v + 7")
+        master_other = (self.repo / "crates/engine/src/other.rs").read_text(encoding="utf-8") + "\npub fn call_arr(k: &[u8; 32]) -> bool { crate::decl::check_array_sig(k, 1) }\n"
+        _commit(self.repo, {"crates/engine/src/decl.rs": master_decl, "crates/engine/src/other.rs": master_other}, "master adds array caller")
+        _git(self.repo, "checkout", "feat/array-sql")
+
+        arr_rep, arr_rc = pre_merge_advisory.evaluate_pre_merge(self.repo, target="master", verified_base=self.base_sha)
+        self.assertEqual(arr_rc, 0)
+        self.assertEqual(arr_rep["status"], "advisory_hit")
+        self.assertTrue(any(h["symbol"] == "check_array_sig" for h in arr_rep["hits"]), arr_rep["hits"])
+
+        # B. Cleanly merged file move (`decl.rs` -> `moved_decl.rs`): surfaces advisory_hit instead of AdvisoryError.
+        _git(self.repo, "checkout", "-b", "feat/move-file", self.base_sha)
+        _git(self.repo, "mv", "crates/engine/src/decl.rs", "crates/engine/src/moved_decl.rs")
+        (self.repo / "crates/engine/src/lib.rs").write_text("pub mod moved_decl;\npub mod other;\n", encoding="utf-8")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-m", "move decl.rs")
+        move_rep, move_rc = pre_merge_advisory.evaluate_pre_merge(self.repo, target="master", verified_base=self.base_sha)
+        self.assertEqual(move_rc, 0)
+        self.assertEqual(move_rep["status"], "advisory_hit")
+        self.assertTrue(any(h["symbol"] == "check_array_sig" for h in move_rep["hits"]), move_rep["hits"])
+
+        # C. Bench target with `required-features = ["bench-extra"]` includes `demo-engine/bench-extra`.
+        _git(self.repo, "checkout", "-b", "feat/bench-req", self.base_sha)
+        _commit(
+            self.repo,
+            {"crates/engine/benches/perf.rs": (self.repo / "crates/engine/benches/perf.rs").read_text(encoding="utf-8").replace("n: usize", "n: usize, m: usize").replace("{ n }", "{ n + m }")},
+            "pr changes bench_helper",
+        )
+        _git(self.repo, "checkout", "-b", "bench-target", self.base_sha)
+        _commit(
+            self.repo,
+            {"crates/engine/benches/perf.rs": (self.repo / "crates/engine/benches/perf.rs").read_text(encoding="utf-8") + "fn extra() { let _ = bench_helper(2); }\n"},
+            "master adds bench caller",
+        )
+        _git(self.repo, "checkout", "feat/bench-req")
+        b_rep, b_rc = pre_merge_advisory.evaluate_pre_merge(self.repo, target="bench-target", verified_base=self.base_sha)
+        self.assertEqual(b_rc, 0)
+        self.assertEqual(b_rep["status"], "advisory_hit")
+        self.assertIn("demo-engine/bench-extra", ",".join(b_rep["check_plans"][0]["command"]))
 
     def test_run_check_isolation_ci_refusal_cleanup_and_stale_ref_detection(self) -> None:
         """`--run-check` refuses CI, isolates CARGO_TARGET_DIR/CARGO_BUILD_BUILD_DIR on same volume, cleans up, and flags stale refs."""
@@ -687,6 +776,76 @@ class PreMergeAdvisoryTests(unittest.TestCase):
         self.assertEqual(stale_rc, 2)
         self.assertEqual(stale_rep["status"], "stale")
         self.assertTrue(stale_rep["stale"])
+
+        # 4. Timeout returns `error` (rc=2) and tears down sleeping child process group cleanly.
+        slow_cargo = fake_bin / "cargo"
+        slow_cargo.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n", encoding="utf-8")
+        os.chmod(slow_cargo, 0o755)
+        with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(pre_merge_advisory, "CHECK_TIMEOUT_SECS", 0.1):
+            to_rep, to_rc = pre_merge_advisory.evaluate_pre_merge(
+                self.repo, target="master", verified_base=self.base_sha, run_check=True
+            )
+        self.assertEqual(to_rc, 2)
+        self.assertEqual(to_rep["status"], "error")
+        self.assertIn("timed out", to_rep["error"])
+
+    def test_same_volume_tmp_fallback_fetch_and_crate_subset_reporting(self) -> None:
+        """Validates same-volume temp fallback/error, bare-remote `--fetch`, and `--crate` unchecked-crate reporting."""
+        # A. Same-volume fallback: when gettempdir() has a different st_dev, falls back to root.parent; if neither matches, raises AdvisoryError.
+        real_stat = os.stat
+        root_resolved = self.repo.resolve()
+        fake_other_tmp = self.tmp / "other-fs-tmp"
+        fake_other_tmp.mkdir()
+
+        def _fake_stat(path, *args, **kwargs):
+            st = real_stat(path, *args, **kwargs)
+            if Path(path).resolve() == fake_other_tmp.resolve():
+                return mock.Mock(st_dev=st.st_dev + 999, st_mode=st.st_mode)
+            return st
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "MDK_ADVISORY_TMPDIR"}
+        with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch("tempfile.gettempdir", return_value=str(fake_other_tmp)), mock.patch("os.stat", side_effect=_fake_stat):
+            self.assertEqual(pre_merge_advisory._pick_same_volume_tmp(self.repo), root_resolved.parent)
+
+        with mock.patch.dict(os.environ, {**clean_env, "MDK_ADVISORY_TMPDIR": str(fake_other_tmp)}, clear=True), mock.patch("os.stat", side_effect=_fake_stat):
+            with self.assertRaises(pre_merge_advisory.AdvisoryError):
+                pre_merge_advisory._pick_same_volume_tmp(self.repo)
+
+        # B. Local bare remote `--fetch` + multi-crate `--crate` subset names unchecked hit crates.
+        bare = self.tmp / "origin.git"
+        _git(self.tmp, "init", "--bare", str(bare))
+        _git(self.repo, "remote", "add", "origin", str(bare))
+        _git(self.repo, "push", "origin", "master")
+
+        # Create hits in BOTH demo-engine and demo-cli.
+        _git(self.repo, "checkout", "-b", "feat/two-crates")
+        pr_decl = (self.repo / "crates/engine/src/decl.rs").read_text(encoding="utf-8").replace("b: u32,\n)", "b: u32,\n    c: bool,\n)").replace("a == b", "a == b && c")
+        pr_cli = (self.repo / "crates/cli/src/lib.rs").read_text(encoding="utf-8").replace("    // test sep 4\n}", "    // test sep 4\n    #[test]\n    fn extra_t() { assert!(groups_helper(false)); }\n}")
+        _commit(self.repo, {"crates/engine/src/decl.rs": pr_decl, "crates/cli/src/lib.rs": pr_cli}, "pr edits two crates")
+
+        _git(self.repo, "checkout", "master")
+        m_decl = (self.repo / "crates/engine/src/decl.rs").read_text(encoding="utf-8").replace("v + 1", "v + 4")
+        m_other = (self.repo / "crates/engine/src/other.rs").read_text(encoding="utf-8") + "\npub fn m3() -> bool { check_origin(1, 2) }\n"
+        m_cli = (self.repo / "crates/cli/src/lib.rs").read_text(encoding="utf-8").replace("groups_helper", "groups_v9")
+        _commit(self.repo, {"crates/engine/src/decl.rs": m_decl, "crates/engine/src/other.rs": m_other, "crates/cli/src/lib.rs": m_cli}, "master touches two crates")
+        _git(self.repo, "push", "origin", "master")
+        _git(self.repo, "checkout", "feat/two-crates")
+
+        fake_bin = self.tmp / "fake-bin-2"
+        fake_bin.mkdir()
+        (fake_bin / "cargo").write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+        os.chmod(fake_bin / "cargo", 0o755)
+        run_env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+        run_env.pop("CI", None)
+        run_env.pop("GITHUB_ACTIONS", None)
+        with mock.patch.dict(os.environ, run_env, clear=True):
+            sub_rep, sub_rc = pre_merge_advisory.evaluate_pre_merge(
+                self.repo, target="origin/master", verified_base=self.base_sha, fetch=True, run_check=True, crates=["demo-engine"]
+            )
+        self.assertEqual(sub_rc, 0)
+        self.assertEqual(sub_rep["status"], "check_passed")
+        self.assertEqual(sub_rep.get("unchecked_crates"), ["demo-cli"])
+        self.assertIn("demo-cli", sub_rep["next_action"])
 
 
 if __name__ == "__main__":

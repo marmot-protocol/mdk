@@ -44,7 +44,7 @@ import with_verify_lock  # noqa: E402
 FN_DECL_RE = re.compile(
     r'(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?'
     r'(?:(?:const|async|unsafe|extern(?:\s+"[^"]+")?)\s+)*'
-    r'fn\s+(\w+)\b[^;{]*[;{]'
+    r'fn\s+(\w+)\b(?:\[[^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*\]|[^;{\[])*[;{]'
 )
 CALL_RE = re.compile(r'\b(\w+)\s*(?:::\s*<[^;(){}]*>)?\s*\(')
 FN_PREFIX_RE = re.compile(r'\bfn\s+$')
@@ -52,6 +52,8 @@ HUNK_RE = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
 FEATURE_CFG_RE = re.compile(r'(?:feature|marmot_app_feature)\s*=\s*"([A-Za-z0-9_-]+)"')
 TEST_MARKER_RE = re.compile(r'#\[(?:cfg\([^)]*\btest\b[^)]*\)|(?:tokio::)?test\b)')
 JUST_TEST_FEATURES_RE = re.compile(r'(?m)^test-features\s*:=\s*"([^"]+)"')
+# Matches `.agents/land-change.md` §2 rebase shared build inputs (excludes `.config/nextest.toml`).
+REBASE_SHARED_INPUTS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", "vendor/")
 RUST_KEYWORDS = frozenset({
     "as", "break", "continue", "for", "if", "in", "let", "loop", "match",
     "mut", "ref", "return", "where", "while", "yield",
@@ -81,6 +83,12 @@ class _CheckCancelled(BaseException):
     def __init__(self, signum: int) -> None:
         super().__init__(signum)
         self.signum = signum
+
+
+def _is_rebase_shared_input(rel_path: str) -> bool:
+    return rel_path in REBASE_SHARED_INPUTS or any(
+        rel_path.startswith(p) for p in REBASE_SHARED_INPUTS if p.endswith("/")
+    )
 
 
 def _is_ci_env() -> bool:
@@ -181,6 +189,12 @@ def load_workspace_packages(root: Path, tree_oid: str) -> tuple[dict[str, dict[s
             for k, spec in sec.items()
         }
         prefix = "" if member == "." else f"{member}/"
+        req_feats_by_path: dict[str, tuple[str, ...]] = {}
+        for section, default_dir in (("test", "tests"), ("bench", "benches"), ("example", "examples"), ("bin", "src/bin")):
+            for entry in doc.get(section, []):
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str) and isinstance(entry.get("required-features"), list):
+                    tpath = entry["path"].lstrip("./") if isinstance(entry.get("path"), str) else f"{default_dir}/{entry['name']}.rs"
+                    req_feats_by_path[tpath] = tuple(str(f) for f in entry["required-features"] if isinstance(f, str))
         raw[pkg["name"]] = {
             "dir": Path(member),
             "features": frozenset(doc.get("features", {}).keys()) if isinstance(doc.get("features"), dict) else frozenset(),
@@ -189,6 +203,7 @@ def load_workspace_packages(root: Path, tree_oid: str) -> tuple[dict[str, dict[s
                 (e["path"].lstrip("./") if isinstance(e.get("path"), str) else f"tests/{e['name']}.rs"): e["name"]
                 for e in doc.get("test", []) if isinstance(e, dict) and isinstance(e.get("name"), str)
             },
+            "required_features": req_feats_by_path,
             "autotests": bool(pkg.get("autotests", True)),
             "has_lib": isinstance(doc.get("lib"), dict) or (bool(pkg.get("autolib", True)) and f"{prefix}src/lib.rs" in tree_paths),
             "has_bins": (isinstance(doc.get("bin"), list) and bool(doc["bin"])) or (
@@ -285,10 +300,17 @@ def _scan_touched_decls(root: Path, base_oid: str, tip_oid: str, overlap_files: 
     ).stdout
     touched: dict[str, set[tuple[str, int]]] = collections.defaultdict(set)
     before: str | None = None
+    in_header = False
     for line in diff.splitlines():
-        if line.startswith("--- "):
+        if line.startswith("diff --git "):
+            before = None
+            in_header = True
+        elif in_header and line.startswith("--- "):
             before = line[4:]
-        elif line.startswith("@@ ") and before and before.startswith("a/"):
+        elif line.startswith("@@ "):
+            in_header = False
+            if not (before and before.startswith("a/")):
+                continue
             m = HUNK_RE.match(line)
             if not m:
                 continue
@@ -312,16 +334,19 @@ def _scan_added_calls(root: Path, base_oid: str, tip_oid: str, crate_dirs: list[
         "--src-prefix=a/", "--dst-prefix=b/", "-U0", base_oid, tip_oid, "--", *(crate_dirs or ["."]),
     ).stdout
     calls: dict[str, set[tuple[str, int]]] = collections.defaultdict(set)
-    after_path, in_scope, new_line = None, False, 0
+    after_path, in_scope, in_header, new_line = None, False, False, 0
     for line in diff.splitlines():
-        if line.startswith("+++ "):
+        if line.startswith("diff --git "):
+            after_path, in_scope, in_header = None, False, True
+        elif in_header and line.startswith("+++ "):
             raw = line[4:]
             after_path = raw[2:] if raw.startswith("b/") and raw.endswith(".rs") else None
             in_scope = bool(after_path and owner_package(after_path, packages) in allowed_crates)
         elif line.startswith("@@ "):
+            in_header = False
             m = HUNK_RE.match(line)
             new_line = int(m.group(3)) if m else 0
-        elif in_scope and after_path and line.startswith("+"):
+        elif not in_header and in_scope and after_path and line.startswith("+"):
             body = line[1:]
             for m in CALL_RE.finditer(body):
                 name = m.group(1)
@@ -410,8 +435,12 @@ def build_check_plans(
                 needs_all |= a
                 if it:
                     int_targets.add(it)
-            for path in (h["declaration_path"], h["caller_path"]):
-                ref_feats.update(f"{crate}/{f}" for f in FEATURE_CFG_RE.findall(_show_blob(root, tree_oid, path)) if f in pkg["features"])
+                rel_posix = (Path(path) if pkg["dir"] == Path(".") else Path(path).relative_to(pkg["dir"])).as_posix()
+                for target_path, req_feats in pkg["required_features"].items():
+                    if rel_posix == target_path or (target_path.endswith("/main.rs") and Path(target_path).parent in Path(rel_posix).parents):
+                        ref_feats.update(f"{crate}/{f}" for f in req_feats if f in pkg["features"])
+                blob_rev = tree_oid if path in tree_paths else rev
+                ref_feats.update(f"{crate}/{f}" for f in FEATURE_CFG_RE.findall(_show_blob(root, blob_rev, path)) if f in pkg["features"])
         tests_in_scope = needs_unit_tests or bool(int_targets)
         features = dependents_nextest._kept_features([crate], deps_map, just_features, full=True) if (tests_in_scope and just_features) else []
         features.extend(f for f in sorted(ref_feats) if f not in features)
@@ -437,17 +466,27 @@ def build_check_plans(
 
 def _pick_same_volume_tmp(root: Path) -> Path:
     """Place ephemeral checkouts/targets on the checkout's volume (e.g. RAID, never off-volume /tmp)."""
+    root_resolved = root.resolve()
+    root_dev = os.stat(root_resolved).st_dev
     override = os.environ.get("MDK_ADVISORY_TMPDIR", "").strip()
     if override:
         base = Path(override).expanduser().resolve()
-        base.mkdir(parents=True, exist_ok=True)
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            st = os.stat(base)
+        except OSError as exc:
+            raise AdvisoryError(f"MDK_ADVISORY_TMPDIR {base} is unusable: {exc}") from exc
+        if st.st_dev != root_dev or not os.access(base, os.W_OK):
+            raise AdvisoryError(f"MDK_ADVISORY_TMPDIR {base} must be writable and on the same volume as {root_resolved}")
         return base
-    root_dev = os.stat(root.resolve()).st_dev
-    sys_tmp = Path(tempfile.gettempdir()).resolve()
-    with suppress(OSError):
-        if sys_tmp.is_dir() and os.stat(sys_tmp).st_dev == root_dev and os.access(sys_tmp, os.W_OK):
-            return sys_tmp
-    return root.resolve().parent
+    for candidate in (Path(tempfile.gettempdir()).resolve(), root_resolved.parent):
+        with suppress(OSError):
+            if candidate.is_dir() and os.stat(candidate).st_dev == root_dev and os.access(candidate, os.W_OK):
+                return candidate
+    raise AdvisoryError(
+        f"no writable same-volume temp directory found for {root_resolved}; "
+        "set MDK_ADVISORY_TMPDIR to a writable directory on the checkout's volume"
+    )
 
 
 def _run_isolated(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> dict[str, Any]:
@@ -463,11 +502,15 @@ def _run_isolated(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> dict[str
             rc = proc.returncode if proc.returncode is not None else 1
         except subprocess.TimeoutExpired:
             timed_out, rc = True, 124
+            for s in handled:
+                signal.signal(s, signal.SIG_IGN)
             with_verify_lock._stop_process_group(proc, proc.pid, signal.SIGTERM, grace_secs=5.0)
             with suppress(Exception):
                 output, _ = proc.communicate(timeout=2.0)
     except _CheckCancelled as exc:
         cancelled_sig, rc = exc.signum, 128 + exc.signum
+        for s in handled:
+            signal.signal(s, signal.SIG_IGN)
         if proc is not None:
             with_verify_lock._stop_process_group(proc, proc.pid, signal.SIGTERM if (sighup and exc.signum == sighup) else exc.signum, grace_secs=5.0)
     except OSError as exc:
@@ -482,10 +525,13 @@ def _run_isolated(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> dict[str
 
 def run_targeted_checks(root: Path, *, tree_oid: str, plans: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool, str | None]:
     """Materialize `tree_oid` into a private 0o700 checkout/target on the same volume and run `cargo check --locked`."""
-    work_root = Path(tempfile.mkdtemp(prefix=".mdk-pre-merge-advisory-", dir=str(_pick_same_volume_tmp(root)))).resolve()
-    os.chmod(work_root, 0o700)
-    results, infra_error, cleanup_ok = [], None, True
+    work_root: Path | None = None
+    results: list[dict[str, Any]] = []
+    infra_error: str | None = None
+    cleanup_ok = True
     try:
+        work_root = Path(tempfile.mkdtemp(prefix=".mdk-pre-merge-advisory-", dir=str(_pick_same_volume_tmp(root)))).resolve()
+        os.chmod(work_root, 0o700)
         src_dir, target_dir, build_dir = (work_root / "src").resolve(), (work_root / "target").resolve(), (work_root / "build").resolve()
         for d in (src_dir, target_dir, build_dir):
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -516,10 +562,11 @@ def run_targeted_checks(root: Path, *, tree_oid: str, plans: list[dict[str, Any]
     except Exception as exc:  # noqa: BLE001 - report infra failures as advisory unknown
         infra_error = str(exc)
     finally:
-        try:
-            shutil.rmtree(work_root)
-        except OSError:
-            cleanup_ok = False
+        if work_root is not None:
+            try:
+                shutil.rmtree(work_root)
+            except OSError:
+                cleanup_ok = False
     return results, cleanup_ok, infra_error
 
 
@@ -559,15 +606,15 @@ def evaluate_pre_merge(
 
         pr_files = _changed_files(root, git_merge_base, head_oid)
         packages, tree_paths = load_workspace_packages(root, merge_tree_oid)
-        if not any(p.endswith(".rs") and owner_package(p, packages) for p in pr_files) and not any(dependents_nextest._is_shared_input(p) for p in pr_files):
+        if not any(p.endswith(".rs") and owner_package(p, packages) for p in pr_files) and not any(_is_rebase_shared_input(p) for p in pr_files):
             return {**report, "status": "no_rust_changes", "next_action": "PR touches no workspace Rust files or shared build inputs."}, 0
 
         master_base = prov["verified_base_oid"] if prov["status"] == "confirmed" and prov["verified_base_oid"] else git_merge_base
         master_files = _changed_files(root, master_base, target_oid)
         post_base_files = _changed_files(root, git_merge_base, target_oid) if master_base != git_merge_base else master_files
         pre_base_files = _changed_files(root, master_base, git_merge_base) if master_base != git_merge_base else []
-        shared_after = sorted(p for p in post_base_files if dependents_nextest._is_shared_input(p))
-        shared_before = sorted(p for p in pre_base_files if dependents_nextest._is_shared_input(p))
+        shared_after = sorted(p for p in post_base_files if _is_rebase_shared_input(p))
+        shared_before = sorted(p for p in pre_base_files if _is_rebase_shared_input(p))
         overlap_rs, hits = screen_narrow_hits(
             root, master_base=master_base, target_oid=target_oid, pr_base=git_merge_base, head_oid=head_oid,
             packages=packages, master_files=master_files, pr_files=pr_files,
@@ -614,12 +661,18 @@ def evaluate_pre_merge(
                 return {**report, "status": "stale", "stale": True, "next_action": "Target or head moved during check; re-run against updated refs."}, 2
             if failed := [r["crate"] for r in results if r["exit_code"] != 0]:
                 return {**report, "status": "check_failed", "next_action": f"Prospective merge failed `cargo check` for {', '.join(failed)}; investigate before landing."}, 1
+            unchecked = [p["crate"] for p in plans if p not in selected]
+            if unchecked:
+                report["unchecked_crates"] = unchecked
             if shared_after:
                 return {**report, "status": "shared_inputs_changed", "next_action": "Targeted check passed, but new shared build inputs landed after merge-base; follow existing rebase rule."}, 0
             if shared_before:
                 return {**report, "status": "shared_inputs_reverify", "next_action": "Targeted check passed, but rebase absorbed shared build-input changes since verification; re-verify under land-change.md §3 without rebasing again."}, 0
             if prov["status"] != "confirmed":
                 return {**report, "status": "incomplete", "next_action": "Targeted check passed for post-base hits, but provenance was incomplete; pass --verified-base <sha>."}, 0
+            if unchecked:
+                checked_names = ", ".join(p["crate"] for p in selected)
+                return {**report, "status": "check_passed", "next_action": f"Targeted check passed for {checked_names}; unchecked hit crate(s) remain: {', '.join(unchecked)}."}, 0
             return {**report, "status": "check_passed", "next_action": "Targeted prospective-merge check passed and refs stayed unchanged."}, 0
 
         if shared_after:
