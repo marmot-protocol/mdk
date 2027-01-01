@@ -3580,10 +3580,10 @@ mod group_roster_api_tests {
             &dm_projection,
             GroupConfirmationProjection::Accepted,
         );
-        let dm = state.groups.get(&dm_id).expect("dm group added");
-        assert_eq!(dm.profile, AppGroupProfileComponent::absent());
-        assert_eq!(dm.presentation_member_ids_hex, pair);
-        assert_eq!(dm.direct_member_ids_hex, pair);
+        let direct_group = state.groups.get(&dm_id).expect("direct group added");
+        assert_eq!(direct_group.profile, AppGroupProfileComponent::absent());
+        assert_eq!(direct_group.presentation_member_ids_hex, pair);
+        assert_eq!(direct_group.direct_member_ids_hex, pair);
 
         // Named projection profile suppresses direct_member_ids_hex even when MLS name is empty.
         let mut unnamed_metadata = metadata;
