@@ -61,7 +61,10 @@ pub struct DirectoryCache {
     put_count: Arc<AtomicUsize>,
 }
 
-const PUBLIC_SEARCH_ALL_SQL: &str = "WITH candidates AS (
+macro_rules! public_search_sql {
+    ($id_filter:literal, $tail:literal) => {
+        concat!(
+            "WITH candidates AS (
          SELECT account_id_hex, npub, profile_json
          FROM directory_users AS promoted
          WHERE NOT EXISTS (
@@ -72,7 +75,9 @@ const PUBLIC_SEARCH_ALL_SQL: &str = "WITH candidates AS (
                AND COALESCE(json_extract(graph.profile_json, '$.created_at'), 0)
                  > CASE WHEN promoted.profile_json IS NULL THEN -1
                    ELSE COALESCE(json_extract(promoted.profile_json, '$.created_at'), 0) END
-         )
+         )",
+            $id_filter,
+            "
          UNION ALL
          SELECT account_id_hex, npub, profile_json
          FROM directory_search_graph_users AS graph
@@ -84,7 +89,9 @@ const PUBLIC_SEARCH_ALL_SQL: &str = "WITH candidates AS (
                  AND CASE WHEN promoted.profile_json IS NULL THEN -1
                      ELSE COALESCE(json_extract(promoted.profile_json, '$.created_at'), 0) END
                    >= COALESCE(json_extract(graph.profile_json, '$.created_at'), 0)
-           )
+           )",
+            $id_filter,
+            "
      ), ranked AS (
          SELECT account_id_hex, npub, profile_json,
              CASE WHEN profile_json IS NULL THEN NULL
@@ -100,48 +107,21 @@ const PUBLIC_SEARCH_ALL_SQL: &str = "WITH candidates AS (
          FROM candidates
      )
      SELECT account_id_hex, npub, profile_json, created_at, search_rank
-     FROM ranked WHERE search_rank < 18 ORDER BY account_id_hex LIMIT 10000";
+     FROM ranked ",
+            $tail,
+        )
+    };
+}
 
-const PUBLIC_SEARCH_BY_IDS_SQL: &str = "WITH candidates AS (
-         SELECT account_id_hex, npub, profile_json
-         FROM directory_users AS promoted
-         WHERE NOT EXISTS (
-             SELECT 1 FROM directory_search_graph_users AS graph
-             WHERE graph.account_id_hex = promoted.account_id_hex
-               AND graph.profile_json IS NOT NULL
-               AND (graph.metadata_expires_at IS NULL OR graph.metadata_expires_at > ?1)
-               AND COALESCE(json_extract(graph.profile_json, '$.created_at'), 0)
-                 > CASE WHEN promoted.profile_json IS NULL THEN -1
-                   ELSE COALESCE(json_extract(promoted.profile_json, '$.created_at'), 0) END
-         ) AND account_id_hex IN (SELECT value FROM json_each(?3))
-         UNION ALL
-         SELECT account_id_hex, npub, profile_json
-         FROM directory_search_graph_users AS graph
-         WHERE profile_json IS NOT NULL
-           AND (metadata_expires_at IS NULL OR metadata_expires_at > ?1)
-           AND NOT EXISTS (
-               SELECT 1 FROM directory_users AS promoted
-               WHERE promoted.account_id_hex = graph.account_id_hex
-                 AND CASE WHEN promoted.profile_json IS NULL THEN -1
-                     ELSE COALESCE(json_extract(promoted.profile_json, '$.created_at'), 0) END
-                   >= COALESCE(json_extract(graph.profile_json, '$.created_at'), 0)
-           ) AND account_id_hex IN (SELECT value FROM json_each(?3))
-     ), ranked AS (
-         SELECT account_id_hex, npub, profile_json,
-             CASE WHEN profile_json IS NULL THEN NULL
-                 ELSE COALESCE(profile_json -> '$.created_at', '0') END AS created_at,
-             min(
-                 marmot_search_rank(json_extract(profile_json, '$.name'), ?2) * 6,
-                 marmot_search_rank(json_extract(profile_json, '$.nip05'), ?2) * 6 + 1,
-                 marmot_search_rank(json_extract(profile_json, '$.display_name'), ?2) * 6 + 2,
-                 marmot_search_rank(json_extract(profile_json, '$.about'), ?2) * 6 + 3,
-                 marmot_search_rank(npub, ?2) * 6 + 4,
-                 marmot_search_rank(account_id_hex, ?2) * 6 + 5
-             ) AS search_rank
-         FROM candidates
-     )
-     SELECT account_id_hex, npub, profile_json, created_at, search_rank
-     FROM ranked ORDER BY account_id_hex";
+const PUBLIC_SEARCH_ALL_SQL: &str = public_search_sql!(
+    "",
+    "WHERE search_rank < 18 ORDER BY account_id_hex LIMIT 10000"
+);
+
+const PUBLIC_SEARCH_BY_IDS_SQL: &str = public_search_sql!(
+    " AND account_id_hex IN (SELECT value FROM json_each(?3))",
+    "ORDER BY account_id_hex"
+);
 
 impl DirectoryCache {
     pub fn open(path: PathBuf, key: &SqlCipherKey) -> Result<Self, DirectoryError> {
