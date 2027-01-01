@@ -221,10 +221,20 @@ async fn a_sibling_send_during_a_long_search_does_not_hold_up_a_stop() {
         .await
         .unwrap();
 
-    // The send wakes alice's worker, which stops at the top of its loop, before
-    // it looks at its own queue.
+    // Hold alice's worker at the top of its loop before bob submits, so bob's
+    // shared wake cannot be consumed at the loop top before the hold is hit
+    // (mdk#5381).
     let (entered, release) =
         super::welcome_wave_tests::hold_after_notice_drain(&alice.account_id_hex);
+    let (respond, _nudge) = oneshot::channel();
+    worker
+        .send(LifecycleCommand::Drain { respond }.into())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("alice's worker reaches the top of its loop");
+
     runtime
         .submit_text(
             &bob.label,
@@ -234,9 +244,6 @@ async fn a_sibling_send_during_a_long_search_does_not_hold_up_a_stop() {
         )
         .await
         .unwrap();
-    timeout(Duration::from_secs(10), entered.notified())
-        .await
-        .expect("the sibling's send wakes the worker");
     let search = hold_reader(&app.account_storage(&alice.label).unwrap().app_storage());
 
     runtime.shared_services().lifecycle().begin_shutdown();
