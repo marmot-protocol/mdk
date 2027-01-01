@@ -52,7 +52,7 @@ def run_make_prove(
             "--no-print-directory",
             "-C",
             str(TAMARIN_DIR),
-            "prove",
+            "prove-lemmas",
             f"TAMARIN={tamarin_arg}",
             f"MODEL={model_path}",
             "DERIVCHECK_TIMEOUT=42",
