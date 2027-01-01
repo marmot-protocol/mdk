@@ -742,6 +742,62 @@ struct OnboardingCheckpoint {
     // The pauses this attempt has counted in usage diagnostics (mdk#3440).
     #[serde(default)]
     reported_pauses: Vec<analytics::OnboardingPauseKey>,
+    #[serde(skip)]
+    relay_answers: RelayAnswers,
+}
+
+/// What relays answered during the current host call. Never saved: cancel,
+/// restart and Retry start without it (mdk#4836).
+#[derive(Clone, Default)]
+struct RelayAnswers {
+    /// When the first of these answers was asked for.
+    since: u64,
+    /// The relays asked for the account's relay list, and what they answered.
+    relay_list: Option<(Vec<String>, OnboardingInspection)>,
+    /// Relays that did not answer while another one did, by canonical URL.
+    unanswered: HashMap<String, OnboardingFinding>,
+    /// Relays that accepted a repair, by canonical URL. They hold the new
+    /// record, so the next checks ask them even if a lookup on them failed.
+    accepted_write: HashSet<String>,
+}
+
+impl RelayAnswers {
+    fn drop_expired(&mut self) {
+        let now = unix_now_seconds();
+        if now.abs_diff(self.since) > CHECK_MAX_AGE {
+            *self = Self {
+                since: now,
+                ..Self::default()
+            };
+        }
+    }
+
+    /// The kept lookup, if it asked exactly `sources`.
+    fn relay_list_from(&self, sources: &[String]) -> Option<&OnboardingInspection> {
+        self.relay_list
+            .as_ref()
+            .filter(|(asked, _)| asked == sources)
+            .map(|(_, inspection)| inspection)
+    }
+
+    fn note_unanswered(&mut self, inspection: &OnboardingInspection) {
+        // When no relay answered, our own connection may be down.
+        if inspection.completed.is_empty() {
+            return;
+        }
+        for failure in &inspection.failures {
+            if let Some(endpoint) = &failure.endpoint
+                && is_transport_failure(failure.issue)
+                && !inspection
+                    .record_endpoints
+                    .values()
+                    .any(|sources| sources.contains(endpoint))
+            {
+                self.unanswered
+                    .insert(canonical_relay(endpoint), failure.clone());
+            }
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -908,6 +964,7 @@ impl OnboardingCheckpoint {
             attempt_start_revision: 0,
             explicit_discovery: false,
             reported_pauses: Vec::new(),
+            relay_answers: RelayAnswers::default(),
         }
     }
     fn new_attempt(
@@ -2785,6 +2842,11 @@ impl AccountSetup<'_> {
             self.ingest_onboarding_directory_event(c, self.onboarding_discovery(c).0, event)?;
         }
         c.set(step, status, findings);
+        if step == OnboardingStep::Relays && c.relay_answers.relay_list.is_some() {
+            // This check is as old as the lookup it reused.
+            let checked_at = &mut c.snapshot.steps[step.index()].checked_at;
+            *checked_at = checked_at.map(|at| at.min(c.relay_answers.since));
+        }
         Ok(())
     }
     /// Run pending checks until a decision or retry is needed. Cancelling this
@@ -3180,11 +3242,31 @@ struct CompletedInspectionSource {
     event_ids: Vec<String>,
 }
 
+#[derive(Clone)]
 struct OnboardingInspection {
     records: Vec<NostrTransportEvent>,
     record_endpoints: HashMap<String, Vec<String>>,
     failures: Vec<OnboardingFinding>,
     completed: HashMap<String, CompletedInspectionSource>,
+}
+
+impl OnboardingInspection {
+    /// The newest record that is not dated in the future.
+    fn newest_record(&self) -> Option<&NostrTransportEvent> {
+        let max_created_at = unix_now_seconds().saturating_add(FUTURE_CLOCK_SKEW);
+        self.records.iter().find(|e| e.created_at <= max_created_at)
+    }
+
+    /// Add the records of an earlier lookup of the same kind.
+    fn add_records(&mut self, earlier: Self) {
+        self.records.extend(earlier.records);
+        self.records.sort_by(|a, b| b.version().cmp(&a.version()));
+        self.records.dedup_by(|a, b| a.id == b.id);
+        for (id, endpoints) in earlier.record_endpoints {
+            let known = self.record_endpoints.entry(id).or_default();
+            known.extend(endpoints);
+        }
+    }
 }
 
 fn is_transport_failure(issue: OnboardingIssue) -> bool {
@@ -3908,7 +3990,7 @@ impl AccountSetup<'_> {
     }
     async fn onboarding_sources(
         &self,
-        c: &OnboardingCheckpoint,
+        c: &mut OnboardingCheckpoint,
         step: OnboardingStep,
     ) -> Vec<String> {
         let (sources, mut indexers) = self.onboarding_discovery(c);
@@ -3921,21 +4003,31 @@ impl AccountSetup<'_> {
     }
     async fn onboarding_sources_with(
         &self,
-        c: &OnboardingCheckpoint,
+        c: &mut OnboardingCheckpoint,
         step: OnboardingStep,
         mut sources: Vec<String>,
         indexers: &[TransportEndpoint],
     ) -> Vec<String> {
+        c.relay_answers.drop_expired();
         let list = if let Some(event) = &c.records[OnboardingStep::Relays.index()] {
             Some(event.clone())
         } else if step.optional() {
             let mut lookup = sources.clone();
             append_public_indexers(&mut lookup, &c.options, indexers);
-            self.inspect_onboarding_relays(&c.snapshot.account_id_hex, 10002, lookup)
-                .await
-                .records
-                .into_iter()
-                .find(|e| e.created_at <= unix_now_seconds().saturating_add(FUTURE_CLOCK_SKEW))
+            if c.relay_answers.relay_list_from(&lookup).is_none() {
+                let inspection = self
+                    .inspect_onboarding_relays(&c.snapshot.account_id_hex, 10002, lookup.clone())
+                    .await;
+                c.relay_answers.note_unanswered(&inspection);
+                // A list can arrive from a relay that was then cut off.
+                let answered =
+                    !inspection.completed.is_empty() || inspection.newest_record().is_some();
+                c.relay_answers.relay_list = answered.then(|| (lookup.clone(), inspection));
+            }
+            c.relay_answers
+                .relay_list_from(&lookup)
+                .and_then(OnboardingInspection::newest_record)
+                .cloned()
         } else {
             None
         };
@@ -3981,6 +4073,59 @@ impl AccountSetup<'_> {
             .iter()
             .any(|f| f.issue == OnboardingIssue::TooManyRelays)
     }
+    /// Inspect `sources` for one step's record, reusing what this host call
+    /// already learned. A skipped relay keeps its failure, so the lookup stays
+    /// incomplete. Only the optional steps skip relays: the relay list and
+    /// inbox checks test every declared relay.
+    async fn inspect_onboarding_step_sources(
+        &self,
+        c: &mut OnboardingCheckpoint,
+        step: OnboardingStep,
+        mut sources: Vec<String>,
+    ) -> OnboardingInspection {
+        if step == OnboardingStep::Relays {
+            if let Some(kept) = c.relay_answers.relay_list_from(&sources).cloned() {
+                if kept.failures.is_empty()
+                    || (!kept.completed.is_empty() && kept.newest_record().is_some())
+                {
+                    return kept;
+                }
+                // Relays that failed get another chance to answer.
+                let mut inspection = self
+                    .inspect_onboarding_relays_reusing(
+                        &c.snapshot.account_id_hex,
+                        10002,
+                        sources,
+                        Some(&kept.completed),
+                    )
+                    .await;
+                inspection.add_records(kept);
+                return inspection;
+            }
+            c.relay_answers.relay_list = None;
+        }
+        let mut skipped = Vec::new();
+        if step.optional() {
+            sources.retain(|relay| {
+                let relay = canonical_relay(relay);
+                let failure = c
+                    .relay_answers
+                    .unanswered
+                    .get(&relay)
+                    .filter(|_| !c.relay_answers.accepted_write.contains(&relay));
+                skipped.extend(failure.cloned());
+                failure.is_none()
+            });
+        }
+        let mut inspection = self
+            .inspect_onboarding_relays(&c.snapshot.account_id_hex, step.kind(), sources)
+            .await;
+        if step.optional() {
+            c.relay_answers.note_unanswered(&inspection);
+        }
+        inspection.failures.extend(skipped);
+        inspection
+    }
     async fn check_onboarding_step_outcome(
         &self,
         c: &mut OnboardingCheckpoint,
@@ -4008,7 +4153,7 @@ impl AccountSetup<'_> {
             mut failures,
             completed: discovery_completed,
         } = self
-            .inspect_onboarding_relays(&c.snapshot.account_id_hex, step.kind(), sources.clone())
+            .inspect_onboarding_step_sources(c, step, sources.clone())
             .await;
         let now = unix_now_seconds();
         let max_created_at = now.saturating_add(FUTURE_CLOCK_SKEW);
@@ -4826,7 +4971,7 @@ impl AccountSetup<'_> {
             .await_while_onboarding_live(
                 &locked.account_id,
                 locked.attempt,
-                self.onboarding_sources(&c, proposal.step),
+                self.onboarding_sources(&mut c, proposal.step),
             )
             .await?;
         self.require_live_onboarding_attempt(&c)?;
@@ -5131,6 +5276,11 @@ impl AccountSetup<'_> {
         event: NostrTransportEvent,
         accepted_endpoints: Vec<String>,
     ) -> Result<bool, AppError> {
+        c.relay_answers.drop_expired();
+        c.relay_answers.accepted_write = accepted_endpoints
+            .iter()
+            .map(|endpoint| canonical_relay(endpoint))
+            .collect();
         self.ingest_onboarding_directory_event(c, accepted_endpoints, event.clone())?;
         c.records[proposal.step.index()] = Some(event);
         if proposal.step == OnboardingStep::InboxRelays {
@@ -5253,9 +5403,10 @@ impl AccountSetup<'_> {
         // Repairs use the effective saved list and the account's declarations.
         // Extra public indexers are for lookup only.
         let (sources, _) = self.onboarding_discovery(c);
+        let account_id = c.snapshot.account_id_hex.clone();
         let mut endpoints = self
             .await_while_onboarding_live(
-                &c.snapshot.account_id_hex,
+                &account_id,
                 c.attempt(),
                 self.onboarding_sources_with(c, proposal.step, sources, &[]),
             )

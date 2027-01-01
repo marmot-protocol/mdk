@@ -105,7 +105,7 @@ impl AccountSetup<'_> {
     /// `(all_sources_with_indexers, non_indexer_candidates)`.
     pub(super) async fn inbox_discovery_sources(
         &self,
-        c: &OnboardingCheckpoint,
+        c: &mut OnboardingCheckpoint,
         recommended: Option<&str>,
     ) -> (Vec<String>, Vec<String>) {
         let (discovery, indexers) = self.onboarding_discovery(c);
@@ -444,13 +444,9 @@ impl AccountSetup<'_> {
                 }
                 // Retry the exact event, but only on previously checked targets
                 // that are still selected or declared by the account.
+                let selected = self.restricted_discovery_relays(c);
                 let sources = self
-                    .onboarding_sources_with(
-                        c,
-                        OnboardingStep::InboxRelays,
-                        self.restricted_discovery_relays(c),
-                        &[],
-                    )
+                    .onboarding_sources_with(c, OnboardingStep::InboxRelays, selected, &[])
                     .await;
                 let permitted: HashSet<_> = sources
                     .iter()
