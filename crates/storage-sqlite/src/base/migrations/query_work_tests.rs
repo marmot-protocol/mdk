@@ -2569,3 +2569,192 @@ fn keep_media_empty_sweep_and_backlog_query_work() {
         assert_eq!(post_empty_steps, empty_steps);
     }
 }
+
+/// Staging recovery proofs and recording multi-slice coverage since a mark must
+/// seek only account-wide and target-route rows in
+/// `account_recovery_coverage_uncovers`, keeping VM work flat as unrelated
+/// post-mark routes grow up to the 4,096-row uncover log cap (mdk#5211).
+#[test]
+fn record_coverage_since_and_stage_slice_query_work() {
+    use crate::{
+        RecoveryCoverageProof, RecoveryCoverageRange, RecoveryCoverageSlice, RecoveryStagedSlice,
+        TransportReconciliationRoute,
+    };
+
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    let target_route = TransportReconciliationRoute::Group([0xdd; 32]);
+    let inbox_route = TransportReconciliationRoute::Inbox;
+    let (target_kind, target_id) = target_route.storage_key();
+    let (inbox_kind, inbox_id) = inbox_route.storage_key();
+
+    let mut prev_stage_steps = None;
+    let mut prev_inbox_steps = None;
+    let mut prev_uncovered_routes_steps = None;
+
+    for unrelated_rows in [100_i64, 1_000_i64, 4_000_i64] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+
+        // Advance generation to 1 with a pre-mark uncover on `target_route`,
+        // then capture `mark` so generation 1 is excluded while 2.. are post-mark.
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "INSERT INTO account_recovery_coverage_uncovers
+                     (generation, route_kind, route_id, since_seconds, until_seconds, recorded_at_seconds)
+                 VALUES (1, ?1, ?2, 100, 199, 1000)",
+                rusqlite::params![target_kind, target_id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE account_recovery_coverage_uncover_state
+                 SET generation = 1, pruned_through = 0 WHERE singleton = 1",
+                [],
+            )
+            .unwrap();
+        }
+        let mark = app.recovery_coverage_mark().unwrap();
+
+        {
+            let conn = store.lock().unwrap();
+            // Post-mark relevant rows:
+            //   gen 2: target_route bounded [300, 399]
+            //   gen 3: account-wide bounded [700, 749]
+            //   gen 4: account-wide open [900, ∞)
+            //   gen 5: inbox bounded [450, 499]
+            conn.execute(
+                "INSERT INTO account_recovery_coverage_uncovers
+                     (generation, route_kind, route_id, since_seconds, until_seconds, recorded_at_seconds)
+                 VALUES
+                     (2, ?1, ?2, 300, 399, 1000),
+                     (3, NULL, NULL, 700, 749, 1000),
+                     (4, NULL, NULL, 900, NULL, 1000),
+                     (5, ?3, ?4, 450, 499, 1000)",
+                rusqlite::params![target_kind, target_id, inbox_kind, inbox_id],
+            )
+            .unwrap();
+            // Unrelated post-mark group routes scaling from 100 to 4,000 rows.
+            conn.execute(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < ?1)
+                 INSERT INTO account_recovery_coverage_uncovers
+                     (generation, route_kind, route_id, since_seconds, until_seconds, recorded_at_seconds)
+                 SELECT 5 + x, 1, CAST(printf('other-uncov-%020d', x) AS BLOB), 100, 999, 1000
+                 FROM n",
+                [unrelated_rows],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE account_recovery_coverage_uncover_state
+                 SET generation = ?1, pruned_through = 0 WHERE singleton = 1",
+                [5 + unrelated_rows],
+            )
+            .unwrap();
+        }
+
+        let stage_covered = [
+            RecoveryCoverageRange {
+                since_seconds: 100,
+                until_seconds: 199,
+            },
+            RecoveryCoverageRange {
+                since_seconds: 250,
+                until_seconds: 500,
+            },
+            RecoveryCoverageRange {
+                since_seconds: 650,
+                until_seconds: 950,
+            },
+        ];
+        let (staged, stage_steps) = measure(&store, || {
+            app.stage_recovery_slice(
+                &RecoveryStagedSlice {
+                    route: &target_route,
+                    relay: "wss://relay.example",
+                    events: &[],
+                    fetched_bytes: 0,
+                    covered: &stage_covered,
+                    proof: RecoveryCoverageProof::SweepSlice,
+                    mark,
+                },
+                2_000,
+            )
+            .unwrap()
+        });
+        assert!(staged.covered);
+        assert_eq!(
+            app.recovery_coverage_ranges(&target_route, "wss://relay.example")
+                .unwrap()
+                .into_iter()
+                .map(|proved| (proved.range.since_seconds, proved.range.until_seconds))
+                .collect::<Vec<_>>(),
+            vec![(100, 199), (250, 299), (400, 500), (650, 699), (750, 899)],
+            "target route must subtract post-mark target + account-wide uncovers only"
+        );
+
+        let inbox_slices = [
+            RecoveryCoverageSlice {
+                route: &inbox_route,
+                relay: "wss://relay-a.example",
+                since_seconds: 400,
+                until_seconds: 950,
+                proof: RecoveryCoverageProof::Comparison,
+            },
+            RecoveryCoverageSlice {
+                route: &inbox_route,
+                relay: "wss://relay-b.example",
+                since_seconds: 400,
+                until_seconds: 950,
+                proof: RecoveryCoverageProof::Comparison,
+            },
+        ];
+        let (inbox_ok, inbox_steps) = measure(&store, || {
+            app.record_recovery_coverage_since(&inbox_slices, 2_000, mark)
+                .unwrap()
+        });
+        assert!(inbox_ok);
+        for relay in ["wss://relay-a.example", "wss://relay-b.example"] {
+            assert_eq!(
+                app.recovery_coverage_ranges(&inbox_route, relay)
+                    .unwrap()
+                    .into_iter()
+                    .map(|proved| (proved.range.since_seconds, proved.range.until_seconds))
+                    .collect::<Vec<_>>(),
+                vec![(400, 449), (500, 699), (750, 899)],
+                "inbox route on {relay} must subtract post-mark inbox + account-wide uncovers only"
+            );
+        }
+
+        // Verify `recovery_coverage_uncovered_routes_since` at a recent mark
+        // continues seeking `account_recovery_coverage_uncovers_generation`
+        // rather than scanning the new route index.
+        let recent_mark = app.recovery_coverage_mark().unwrap();
+        let (recent_routes, uncovered_routes_steps) = measure(&store, || {
+            app.recovery_coverage_uncovered_routes_since(recent_mark)
+                .unwrap()
+        });
+        assert_eq!(recent_routes, Some(Vec::new()));
+
+        assert!(
+            stage_steps < 1_500 && inbox_steps < 1_500 && uncovered_routes_steps < 300,
+            "VM work must stay bounded (unrelated_rows={unrelated_rows}, stage_steps={stage_steps}, inbox_steps={inbox_steps}, uncovered_routes_steps={uncovered_routes_steps})"
+        );
+        if let Some(prev) = prev_stage_steps.replace(stage_steps) {
+            assert_eq!(
+                stage_steps, prev,
+                "stage_recovery_slice VM work must not grow with unrelated post-mark uncovers"
+            );
+        }
+        if let Some(prev) = prev_inbox_steps.replace(inbox_steps) {
+            assert_eq!(
+                inbox_steps, prev,
+                "record_recovery_coverage_since VM work must not grow with unrelated post-mark uncovers"
+            );
+        }
+        if let Some(prev) = prev_uncovered_routes_steps.replace(uncovered_routes_steps) {
+            assert_eq!(
+                uncovered_routes_steps, prev,
+                "recovery_coverage_uncovered_routes_since VM work must stay flat at the tip"
+            );
+        }
+    }
+}

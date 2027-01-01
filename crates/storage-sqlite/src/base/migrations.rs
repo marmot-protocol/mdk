@@ -578,6 +578,8 @@ register_migrations! {
     mod migration_0278_sibling_recovery_active_grants;
     #[path = "migrations/0279_sibling_recovery_pre_grant_consent.rs"]
     mod migration_0279_sibling_recovery_pre_grant_consent;
+    #[path = "migrations/0280_recovery_coverage_uncover_indexes.rs"]
+    mod migration_0280_recovery_coverage_uncover_indexes;
 }
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,
