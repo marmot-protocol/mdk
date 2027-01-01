@@ -7652,6 +7652,70 @@ async fn hung_detached_pairing_publish_times_out_and_unblocks_subsequent_start()
     boxed(|| runtime.shutdown()).await;
 }
 
+/// After signing completes, a hung relay publish must time out at
+/// `PAIRING_OUTBOX_PUBLISH_TIMEOUT` (30 s) rather than waiting for
+/// `PAIRING_OUTBOX_SIGN_TIMEOUT` (180 s) or the 10-minute session TTL, then
+/// clear the single-flight slot and succeed on the next retry.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn detached_pairing_relay_publish_times_out_at_publish_timeout_not_sign_timeout() {
+    let clock = ManualSessionClock::from_system_now();
+    let (relay, [phone]) =
+        boxed(|| alice_devices_with_options::<1>(0, false, false, None, Some(clock.clone()))).await;
+    let (_dir, _app, account_label, _account_id_hex, runtime) = reopen_pairing_phone(phone).await;
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+
+    let count_published_1059 = || {
+        relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+            .count()
+    };
+
+    // Hold the first relay publish indefinitely after signing finishes.
+    let (entered, _never_release) = relay.hold_next_publish_of_kind(1059);
+    let before_published = count_published_1059();
+    boxed(|| runtime.start_device_link(&account_label))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("detached PairingRequest must reach held relay publish");
+
+    // Advance just past PAIRING_OUTBOX_PUBLISH_TIMEOUT (30 s) — well below
+    // PAIRING_OUTBOX_SIGN_TIMEOUT (180 s) — so the hung relay attempt times out
+    // and backs off 5 s.
+    let publish_timeout_secs =
+        crate::client::device_pairing::PAIRING_OUTBOX_PUBLISH_TIMEOUT.as_secs() + 1;
+    assert!(
+        publish_timeout_secs < crate::client::device_pairing::PAIRING_OUTBOX_SIGN_TIMEOUT.as_secs()
+    );
+    clock.advance_ms(publish_timeout_secs * 1_000);
+    tokio::time::advance(Duration::from_secs(publish_timeout_secs)).await;
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+
+    // Advance past the 5 s retry backoff: the second attempt is not held and
+    // lands promptly.
+    clock.advance_ms(6_000);
+    tokio::time::advance(Duration::from_secs(6)).await;
+    wait_for_relay_kind_count(
+        &relay,
+        transport_nostr_peeler::KIND_NIP59_GIFT_WRAP,
+        before_published + 1,
+        false,
+        "retried PairingRequest must publish after 30 s relay timeout clears the single-flight slot",
+    )
+    .await;
+
+    boxed(|| runtime.shutdown()).await;
+}
+
 /// A slow manual external-signer approval (e.g. 100 s on Amber/NIP-46, past
 /// the 30 s relay timeout but within `PAIRING_OUTBOX_SIGN_TIMEOUT`) must still
 /// complete and publish on the first signer request without timing out.

@@ -430,6 +430,24 @@ impl Drop for CancelOnDrop {
 }
 
 /// This device's pairing state. One per open account.
+/// Detached-worker hooks installed by `detach_pairing_outbox` so
+/// `DevicePairing::send` acquires `cancel_shutdown_hold` and stamps each
+/// entry's `wipe_token` synchronously at enqueue time — closing any window
+/// between enqueue and the worker's first outbox flush (mdk#5229).
+#[derive(Clone)]
+struct DetachedOutboxHooks {
+    welcome_waves_in_flight: crate::client::welcome_waves::WelcomeWavesInFlight,
+    app: crate::MarmotApp,
+    account_id_hex: String,
+}
+
+/// Keeps the runtime relay plane alive across graceful shutdown (`L3`)
+/// whenever `detached_outbox` has any unexpired `PairingCancel` or new-device
+/// `PairingConfirm` queued or in flight. Held on `DevicePairing` rather than on
+/// a single `PreparedPairingOutboxPublish` so `welcome_waves_in_flight` cannot
+/// drop to zero between consecutive shutdown-drained sends, while one is queued
+/// behind a non-drained entry, across `.await` points, or across 5 s retry
+/// backoff (mdk#5229).
 #[derive(Default)]
 pub(crate) struct DevicePairing {
     /// `None` unless device groups are on.
@@ -461,17 +479,18 @@ pub(crate) struct DevicePairing {
     /// Prepared off-worker publish waiting for the account worker to spawn it.
     pending_outbox_publish: Option<Box<PreparedPairingOutboxPublish>>,
     /// Keeps the runtime relay plane alive across graceful shutdown (`L3`)
-    /// whenever `detached_outbox` has any unexpired `PairingCancel` queued or
-    /// in flight. Held on `DevicePairing` rather than on a single
-    /// `PreparedPairingOutboxPublish` so `welcome_waves_in_flight` cannot drop
-    /// to zero between consecutive cancels, while a cancel is queued behind a
-    /// non-cancel entry, across `.await` points, or across 5 s retry backoff
-    /// (mdk#5229).
+    /// whenever `detached_outbox` has any unexpired `PairingCancel` or
+    /// new-device `PairingConfirm` queued or in flight. Held on `DevicePairing`
+    /// rather than on a single `PreparedPairingOutboxPublish` so
+    /// `welcome_waves_in_flight` cannot drop to zero between consecutive
+    /// shutdown-drained sends, while one is queued behind a non-drained entry,
+    /// across `.await` points, or across 5 s retry backoff (mdk#5229).
     cancel_shutdown_hold: Option<crate::client::welcome_waves::WelcomeWaveHold>,
-    /// Counter handle installed by `detach_pairing_outbox` so `DevicePairing::send`
-    /// acquires `cancel_shutdown_hold` synchronously the instant a `PairingCancel`
-    /// is pushed into `outbox`.
-    cancel_hold_counter: Option<crate::client::welcome_waves::WelcomeWavesInFlight>,
+    /// Hooks installed by `detach_pairing_outbox` so `DevicePairing::send`
+    /// stamps `wipe_token` and acquires `cancel_shutdown_hold` synchronously
+    /// the instant a `PairingCancel` or new-device `PairingConfirm` is pushed
+    /// into `outbox`.
+    detached_hooks: Option<DetachedOutboxHooks>,
     /// A fresh outbound message was queued and has not been given its first
     /// flush attempt yet; wakes `Job::DevicePairing` immediately without
     /// causing a 0 ms busy-loop if a relay is down (mdk#5228, mdk#5229).
@@ -644,6 +663,15 @@ impl DevicePairing {
     }
 
     fn send(&mut self, message: PairingMessage, now: u64) {
+        let wipe_token = if let Some(hooks) = &self.detached_hooks {
+            let token = hooks.app.signing_out_cancel_token(&hooks.account_id_hex);
+            if token.is_cancelled() {
+                return;
+            }
+            Some(token)
+        } else {
+            None
+        };
         let needs_shutdown_hold = is_shutdown_drained_pairing_message(&message);
         let seq = self.next_outbox_seq;
         self.next_outbox_seq = self.next_outbox_seq.wrapping_add(1);
@@ -653,13 +681,13 @@ impl DevicePairing {
             created_at: now,
             handed_to_publish: false,
             retry_after: None,
-            wipe_token: None,
+            wipe_token,
         });
         if needs_shutdown_hold
             && self.cancel_shutdown_hold.is_none()
-            && let Some(counter) = &self.cancel_hold_counter
+            && let Some(hooks) = &self.detached_hooks
         {
-            self.cancel_shutdown_hold = Some(counter.hold());
+            self.cancel_shutdown_hold = Some(hooks.welcome_waves_in_flight.hold());
         }
         if !self.has_live_in_flight_outbox(now)
             && self.first_unexpired_outbox_entry(now).is_some_and(|entry| {
@@ -669,6 +697,22 @@ impl DevicePairing {
             })
         {
             self.outbox_pending_immediate_flush = true;
+        }
+    }
+
+    fn prune_cancelled_wipe_entries(&mut self, now: u64) {
+        if !self.detached_outbox || self.outbox.is_empty() {
+            return;
+        }
+        let before = self.outbox.len();
+        self.outbox.retain(|entry| {
+            entry
+                .wipe_token
+                .as_ref()
+                .is_none_or(|token| !token.is_cancelled())
+        });
+        if self.outbox.len() < before {
+            self.reconcile_outbox_after_purge(now);
         }
     }
 
@@ -1159,10 +1203,10 @@ impl AppClient {
         let _ = self.runtime.set_device_tag_group(None);
         let inbox = self.device_pairing.inbox.take();
         let detached_outbox = self.device_pairing.detached_outbox;
-        let cancel_hold_counter = self.device_pairing.cancel_hold_counter.clone();
+        let detached_hooks = self.device_pairing.detached_hooks.clone();
         *self.device_pairing = DevicePairing::new(inbox);
         self.device_pairing.detached_outbox = detached_outbox;
-        self.device_pairing.cancel_hold_counter = cancel_hold_counter;
+        self.device_pairing.detached_hooks = detached_hooks;
         self.note_device_roster_changed();
         self.device_link_changed = true;
         self.device_link_activity_changed = true;
@@ -1176,8 +1220,11 @@ impl AppClient {
     /// the account worker instead of awaiting network I/O inline (mdk#5229).
     pub(crate) fn detach_pairing_outbox(&mut self) {
         self.device_pairing.detached_outbox = true;
-        self.device_pairing.cancel_hold_counter =
-            Some(self.app.inner.welcome_waves_in_flight.clone());
+        self.device_pairing.detached_hooks = Some(DetachedOutboxHooks {
+            welcome_waves_in_flight: self.app.inner.welcome_waves_in_flight.clone(),
+            app: self.app.clone(),
+            account_id_hex: hex::encode(self.adapter.account_id().as_slice()),
+        });
         self.reconcile_pairing_cancel_shutdown_hold();
     }
 
@@ -1189,16 +1236,7 @@ impl AppClient {
         if !self.device_pairing.detached_outbox || self.device_pairing.outbox.is_empty() {
             return;
         }
-        let before = self.device_pairing.outbox.len();
-        self.device_pairing.outbox.retain(|entry| {
-            entry
-                .wipe_token
-                .as_ref()
-                .is_none_or(|token| !token.is_cancelled())
-        });
-        if self.device_pairing.outbox.len() < before {
-            self.device_pairing.reconcile_outbox_after_purge(now);
-        }
+        self.device_pairing.prune_cancelled_wipe_entries(now);
         if self
             .device_pairing
             .outbox
@@ -1266,9 +1304,9 @@ impl AppClient {
     }
 
     /// During shutdown, account stop, or client replacement, ensure the next
-    /// ready, unexpired `PairingCancel` or `PairingConfirm` in `outbox` is
-    /// staged so it can drain within the grace window without waiting on
-    /// transient non-shutdown entries.
+    /// ready, unexpired `PairingCancel` or new-device `PairingConfirm` in
+    /// `outbox` is staged so it can drain within the grace window without
+    /// waiting on transient non-shutdown entries.
     pub(crate) fn prepare_next_pairing_cancel_for_shutdown(&mut self) {
         let now = self.wall_now_seconds();
         if !self.device_pairing.detached_outbox
@@ -1302,8 +1340,14 @@ impl AppClient {
                 self.device_pairing.outbox.pop_front();
                 continue;
             }
-            let (seq, message, created_at) = (front.seq, front.message.clone(), front.created_at);
-            match self.prepare_pairing_outbox_publish(seq, message, created_at) {
+            let (seq, message, created_at, wipe_token) = (
+                front.seq,
+                front.message.clone(),
+                front.created_at,
+                front.wipe_token.clone(),
+            );
+            match self.prepare_pairing_outbox_publish(seq, message, created_at, wipe_token.as_ref())
+            {
                 Ok(prepared) => {
                     if let Some(front) = self.device_pairing.outbox.front_mut() {
                         front.handed_to_publish = true;
@@ -3735,8 +3779,18 @@ impl AppClient {
             {
                 return;
             }
-            let (seq, message, created_at) = (entry.seq, entry.message.clone(), entry.created_at);
-            let prepared = match self.prepare_pairing_outbox_publish(seq, message, created_at) {
+            let (seq, message, created_at, wipe_token) = (
+                entry.seq,
+                entry.message.clone(),
+                entry.created_at,
+                entry.wipe_token.clone(),
+            );
+            let prepared = match self.prepare_pairing_outbox_publish(
+                seq,
+                message,
+                created_at,
+                wipe_token.as_ref(),
+            ) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     if let Some(front) = self.device_pairing.outbox.front_mut() {
@@ -3814,8 +3868,14 @@ impl AppClient {
                 self.reconcile_pairing_cancel_shutdown_hold_at(now);
                 return;
             }
-            let (seq, message, created_at) = (entry.seq, entry.message.clone(), entry.created_at);
-            match self.prepare_pairing_outbox_publish(seq, message, created_at) {
+            let (seq, message, created_at, wipe_token) = (
+                entry.seq,
+                entry.message.clone(),
+                entry.created_at,
+                entry.wipe_token.clone(),
+            );
+            match self.prepare_pairing_outbox_publish(seq, message, created_at, wipe_token.as_ref())
+            {
                 Ok(prepared) => {
                     if let Some(front) = self.device_pairing.outbox.front_mut() {
                         front.handed_to_publish = true;
@@ -3848,6 +3908,7 @@ impl AppClient {
         seq: u64,
         message: PairingMessage,
         created_at: u64,
+        entry_wipe_token: Option<&CancellationToken>,
     ) -> Result<PreparedPairingOutboxPublish, AppError> {
         if self.device_unlinked {
             return Err(AppError::AccountHome(
@@ -3858,7 +3919,10 @@ impl AppClient {
             return Err(AppError::DeviceGroupRefused("device_group_busy"));
         }
         let account = self.app.account_home().account(&self.state.label)?;
-        let cancel = self.app.signing_out_cancel_token(&account.account_id_hex);
+        let cancel = entry_wipe_token.map_or_else(
+            || self.app.signing_out_cancel_token(&account.account_id_hex),
+            CancellationToken::child_token,
+        );
         if cancel.is_cancelled() {
             return Err(AppError::DeviceGroupRefused("device_group_busy"));
         }
@@ -5067,5 +5131,89 @@ mod tests {
         assert_eq!(pairing.outbox[0].retry_after, None);
         assert!(pairing.needs_immediate_wake());
         let _ = new_device.cancel();
+    }
+
+    #[test]
+    fn dropped_wipe_retires_pre_flush_and_backed_off_pairing_entries_stamped_at_enqueue() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let account_id_hex = hex::encode([0xAB; 32]);
+        let mut pairing = DevicePairing {
+            detached_outbox: true,
+            detached_hooks: Some(DetachedOutboxHooks {
+                welcome_waves_in_flight: app.inner.welcome_waves_in_flight.clone(),
+                app: app.clone(),
+                account_id_hex: account_id_hex.clone(),
+            }),
+            ..Default::default()
+        };
+
+        let now = 1_700_000_000u64;
+        // Enqueue a fresh `PairingCancel` and a second backed-off cancel
+        // synchronously before any `flush_pairing_outbox` or reconciliation
+        // runs (mirroring an enqueue followed by an in-drive `.await`).
+        pairing.send_cancel_and_purge_session(
+            PairingCancel {
+                session_id: SessionId::from([0x11; 32]),
+                reason: CancelReason::User,
+            },
+            now,
+        );
+        pairing.send_cancel_and_purge_session(
+            PairingCancel {
+                session_id: SessionId::from([0x22; 32]),
+                reason: CancelReason::User,
+            },
+            now,
+        );
+        pairing.outbox[1].retry_after = Some(now + 5);
+        assert_eq!(pairing.outbox.len(), 2);
+        assert!(
+            pairing
+                .outbox
+                .iter()
+                .all(|entry| entry.wipe_token.is_some()),
+            "detached enqueue must stamp wipe_token synchronously on every entry"
+        );
+        assert_eq!(
+            app.inner.welcome_waves_in_flight.count(),
+            1,
+            "queued shutdown-drained cancels must synchronously hold welcome_waves_in_flight"
+        );
+
+        // Raise and immediately drop the account wipe fence BEFORE any flush
+        // or reconciliation runs.
+        {
+            let _wipe_guard = app.begin_signing_out(&account_id_hex);
+            assert!(app.signing_out(&account_id_hex));
+            // Enqueueing while a wipe is active must be ignored and must not
+            // add entries.
+            pairing.send_cancel_and_purge_session(
+                PairingCancel {
+                    session_id: SessionId::from([0x33; 32]),
+                    reason: CancelReason::User,
+                },
+                now,
+            );
+            assert_eq!(pairing.outbox.len(), 2);
+        }
+        assert!(!app.signing_out(&account_id_hex));
+
+        // Both pre-wipe entries carry the cancelled generation token even
+        // after the wipe guard drops; production pruning retires both and
+        // drops the shutdown hold.
+        assert!(
+            pairing
+                .outbox
+                .iter()
+                .all(|entry| entry.wipe_token.as_ref().unwrap().is_cancelled())
+        );
+        pairing.prune_cancelled_wipe_entries(now);
+        assert!(pairing.outbox.is_empty());
+        assert_eq!(
+            app.inner.welcome_waves_in_flight.count(),
+            0,
+            "retiring pre-wipe queued/backed-off cancels must release welcome_waves_in_flight"
+        );
     }
 }
