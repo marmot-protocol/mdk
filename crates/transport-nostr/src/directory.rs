@@ -353,11 +353,6 @@ impl DirectorySubscriptionFilter {
         }
     }
 
-    #[cfg(test)]
-    fn accepts(&self, author: &str, kind: u64) -> bool {
-        self.authors.contains(author) && self.kinds.contains(&kind)
-    }
-
     fn accepts_nostr_event(&self, event: &Event) -> bool {
         let kind = u64::from(event.kind.as_u16());
         if !self.kinds.contains(&kind) {
@@ -1544,9 +1539,9 @@ impl DirectoryRelayPlane {
     /// Replace the active directory subscriptions with the supplied
     /// `(subscription_id, filter)` plan, returning the lifecycle summary.
     ///
-    /// The filters are what [`Self::accepts_live_event`] later checks live SDK
-    /// notifications against, so a subscription that is no longer in the plan
-    /// can no longer admit events into the directory cache.
+    /// The filters are what [`Self::accepts_live_nostr_event_from`] later
+    /// checks live SDK notifications against, so a subscription that is no
+    /// longer in the plan can no longer admit events into the directory cache.
     pub(crate) async fn replace_subscriptions(
         &self,
         desired: HashMap<String, DirectorySubscriptionFilter>,
@@ -1563,26 +1558,10 @@ impl DirectoryRelayPlane {
     /// Decide whether a live SDK relay event may be forwarded into the
     /// directory cache.
     ///
-    /// Only events whose `subscription_id` is still an active directory
-    /// subscription, and whose author and kind match that subscription's
-    /// issued filter, are accepted. An unknown/stale subscription id, an author
-    /// the subscription never requested, or a kind outside its filter is
-    /// rejected so a malicious or buggy relay cannot inject unsolicited
-    /// directory-shaped events into the persistent search graph
-    /// (mdk#709).
-    #[cfg(test)]
-    pub(crate) async fn accepts_live_event(
-        &self,
-        subscription_id: &str,
-        author: &str,
-        kind: u64,
-    ) -> bool {
-        self.lock_state()
-            .active_subscriptions
-            .get(subscription_id)
-            .is_some_and(|filter| filter.accepts(author, kind))
-    }
-
+    /// Only events from an active directory endpoint whose `subscription_id` is
+    /// still an active directory subscription, whose author, kind, and optional
+    /// reference tag match that subscription's issued filter, and whose route
+    /// is not awaiting NIP-42 authentication are accepted (mdk#709).
     pub(crate) async fn accepts_live_nostr_event_from(
         &self,
         subscription_id: &str,
