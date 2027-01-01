@@ -350,10 +350,59 @@ Before the skill's `gh pr merge` command, right before merging:
 2. Repeat step 4's check against `origin/master` (`git fetch origin master && git
    merge-tree --write-tree origin/master HEAD` and `git diff --stat "$(git
    merge-base HEAD origin/master)" origin/master`). On a conflict or changed
-   shared build inputs, rebase and apply step 3's clean-rebase rule (or redo
-   steps 2 and 3 on conflict), push the rebased head, return to step 5 until
-   `Required CI` is green on it, and start this list again.
-3. When you read the PR's state again, `mergeStateStatus` must be `CLEAN` or
+   shared build inputs after the current merge-base, rebase and apply step 3's
+   clean-rebase rule (or redo steps 2 and 3 on conflict), push the rebased head,
+   return to step 5 until `Required CI` is green on it, and start this list
+   again.
+3. **Advisory pre-merge drift screen** (local advisory only — not a required CI
+   gate or automatic merge blocker; see #5355): after fetching `origin/master`
+   in item 2, run:
+
+   ```sh
+   python3 scripts/pre_merge_advisory.py
+   ```
+
+   If `scripts/verify_plan.py` did not record a confirmed clean
+   `dependents-nextest` step for this branch, pass `--verified-base <sha>` with
+   the merge-base from your last confirmed `just dependents-nextest` run (never
+   silently treat a later rebased tip or a `fmt-check`-only record as
+   compilation proof).
+
+   - `no_drift`, `no_rust_changes`, `no_hits`: cheap no-op; proceed.
+   - `conflict` or `shared_inputs_changed` (new shared build inputs landed after
+     the current merge-base): follow item 2's existing rebase and
+     re-verification rules.
+   - `shared_inputs_reverify` (or `shared_inputs_rebased` alongside an
+     `advisory_hit`): the branch is already rebased onto those shared
+     build-input changes since verification — do **not** rebase again; re-verify
+     under step 3's clean-rebase rule if not already verified on the new base.
+   - `incomplete` or `error`: provenance is unavailable/stale or an
+     infrastructure check failed (never treated as verified). Pass
+     `--verified-base <sha>` if known, or fall back to existing step 2/3
+     re-verification rules.
+   - `advisory_hit`: a narrow bidirectional text heuristic matched a touched
+     Rust `fn` declaration in an overlapping file with an added same-crate
+     caller on the other side. Inspect the reported crate, declaration, and
+     caller sites first (common names like `new`, `default`, or `from` may be
+     unrelated collisions across types; avoid unnecessary heavy rebuilds such as
+     `marmot-app`). When plausibly related, run the printed isolated check
+     (`python3 scripts/pre_merge_advisory.py --run-check --fetch ...`,
+     optionally `--crate <pkg>`), which checks `cargo check --locked` on the
+     exact prospective merge tree in an ephemeral private checkout and target on
+     the same volume (`sccache` preserved, caller worktree and `target/`
+     untouched) and rechecks `origin/master` and `HEAD` afterwards. Investigate
+     real compiler failures (`check_failed`) before merging; rerun on `stale` if
+     `origin/master` or `HEAD` moved while checking. After any longer Cargo
+     check, re-confirm item 1's `tree-state` (`"green"`) right before running
+     `gh pr merge`.
+
+   Never run `--run-check` automatically on untrusted PRs or in privileged CI
+   (`cargo check` executes `build.rs` and proc macros; the helper refuses CI
+   environments). Limitations: this is a text heuristic without Rust type
+   resolution and can miss cross-crate or disjoint-file breaks, trait/type
+   changes, macros, untested feature combinations, generated binding contracts,
+   and runtime regressions.
+4. When you read the PR's state again, `mergeStateStatus` must be `CLEAN` or
    `HAS_HOOKS`. This is stricter than step 5: on `UNSTABLE`, stop and report the
    failed check even if you found it unrelated.
 
