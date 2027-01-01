@@ -8106,6 +8106,118 @@ async fn sign_out_and_wipe_cancels_pending_pairing_send_when_wipe_fence_starts()
     boxed(|| runtime.shutdown()).await;
 }
 
+/// If a Rust caller drops `sign_out_and_wipe` right after `begin_signing_out`
+/// before the detached pairing publisher ever polls to observe the fence, the
+/// wipe guard's drop must NOT un-cancel already-prepared sends: releasing the
+/// signer afterwards must still cancel the original attempt so it never
+/// reaches the relay.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn sign_out_and_wipe_dropped_before_publisher_polls_still_cancels_pending_pairing_send() {
+    let clock = ManualSessionClock::from_system_now();
+    let signer = TestExternalAccountSigner::new(nostr::prelude::Keys::generate());
+    let (relay, [laptop]) = boxed(|| {
+        alice_devices_with_options::<1>(0, false, false, Some(&signer), Some(clock.clone()))
+    })
+    .await;
+    let (_dir, app, account_label, account_id_hex, runtime) = reopen_pairing_phone(laptop).await;
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+
+    let count_attempted_1059 = || {
+        relay
+            .attempted_events()
+            .iter()
+            .filter(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+            .count()
+    };
+    let count_published_1059 = || {
+        relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+            .count()
+    };
+
+    // Publish PairingRequest so cancel stages a detached PairingCancel.
+    let before_request = count_published_1059();
+    boxed(|| runtime.start_device_link(&account_label))
+        .await
+        .unwrap();
+    wait_for_relay_kind_count(
+        &relay,
+        transport_nostr_peeler::KIND_NIP59_GIFT_WRAP,
+        before_request + 1,
+        false,
+        "PairingRequest must land on relay",
+    )
+    .await;
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+
+    // Hold the detached PairingCancel inside the external signer.
+    let before_cancel_attempted = count_attempted_1059();
+    let before_cancel_published = count_published_1059();
+    let cancel_hold = signer.hold_next_pairing_cancel();
+
+    boxed(|| runtime.cancel_device_link(&account_label))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), cancel_hold.entered.notified())
+        .await
+        .expect("detached PairingCancel must enter held external signer");
+
+    // Poll `sign_out_and_wipe` once on this current-thread runtime so it raises
+    // the wipe fence (`begin_signing_out`) and parks awaiting the worker, then
+    // drop the future BEFORE yielding to the scheduler so `SigningOut::drop`
+    // clears `signing_out` before the publisher task ever gets polled.
+    {
+        let mut wipe = boxed(|| runtime.sign_out_and_wipe(&account_label));
+        let poll = futures::FutureExt::now_or_never(wipe.as_mut());
+        assert!(
+            poll.is_none(),
+            "sign_out_and_wipe must park on its first poll after raising the wipe fence"
+        );
+        assert!(
+            app.signing_out(&account_id_hex),
+            "wipe fence must be active immediately after first poll"
+        );
+    }
+    assert!(
+        !app.signing_out(&account_id_hex),
+        "dropping sign_out_and_wipe must clear the active signing_out mark"
+    );
+
+    // Release the held signer and let the publisher and account worker resume:
+    // the original attempt must remain cancelled and never reach the relay.
+    cancel_hold.release.notify_waiters();
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(50)).await;
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+    assert_eq!(
+        count_attempted_1059(),
+        before_cancel_attempted,
+        "original detached pairing attempt must stay cancelled after wipe guard drops before publisher polls"
+    );
+    assert_eq!(
+        count_published_1059(),
+        before_cancel_published,
+        "original detached pairing attempt must never publish after wipe guard drops before publisher polls"
+    );
+
+    boxed(|| runtime.shutdown()).await;
+    assert_eq!(
+        count_attempted_1059(),
+        before_cancel_attempted,
+        "shutdown after dropped wipe must never publish the cancelled original attempt"
+    );
+}
+
 /// On the account worker's reconnect client-replacement path, a queued or
 /// in-flight `PairingCancel` must drain within the grace window before the
 /// worker drops and replaces its client, so the peer closes its prompt cleanly.

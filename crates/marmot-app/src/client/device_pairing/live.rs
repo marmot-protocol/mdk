@@ -218,7 +218,6 @@ pub(crate) struct PreparedPairingOutboxPublish {
     seq: u64,
     is_cancel: bool,
     cancel: CancellationToken,
-    signing_out: tokio::sync::watch::Receiver<bool>,
     transport_signer: Arc<dyn transport_nostr_peeler::MarmotNostrSigner>,
     adapter: transport_nostr::MarmotRelayPlaneAccountAdapter,
     endpoints: Vec<cgka_traits::TransportEndpoint>,
@@ -234,12 +233,6 @@ pub(crate) struct PreparedPairingOutboxPublish {
 
 fn pairing_outbox_cancelled_err() -> AppError {
     AppError::Publish("pairing outbox publish cancelled".into())
-}
-
-async fn wait_for_signing_out(signing_out: &mut tokio::sync::watch::Receiver<bool>) {
-    if signing_out.wait_for(|active| *active).await.is_err() {
-        std::future::pending::<()>().await;
-    }
 }
 
 fn pairing_outbox_wall_now_ms(
@@ -285,7 +278,6 @@ impl PreparedPairingOutboxPublish {
             seq,
             is_cancel: _,
             cancel,
-            mut signing_out,
             transport_signer,
             adapter,
             endpoints,
@@ -296,7 +288,7 @@ impl PreparedPairingOutboxPublish {
             test_session_clock,
             shutdown_hold: _shutdown_hold,
         } = self;
-        if cancel.is_cancelled() || *signing_out.borrow() {
+        if cancel.is_cancelled() {
             return (
                 seq,
                 PairingOutboxPublishOutcome::Failed(pairing_outbox_cancelled_err()),
@@ -317,9 +309,6 @@ impl PreparedPairingOutboxPublish {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => Err(pairing_outbox_cancelled_err()),
-                () = wait_for_signing_out(&mut signing_out) => {
-                    Err(pairing_outbox_cancelled_err())
-                }
                 wrapped = wrap_pairing_message(
                     transport_signer,
                     &message,
@@ -344,7 +333,7 @@ impl PreparedPairingOutboxPublish {
             }
         };
 
-        if cancel.is_cancelled() || *signing_out.borrow() {
+        if cancel.is_cancelled() {
             return (
                 seq,
                 PairingOutboxPublishOutcome::Failed(pairing_outbox_cancelled_err()),
@@ -376,9 +365,6 @@ impl PreparedPairingOutboxPublish {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => Err(pairing_outbox_cancelled_err()),
-                () = wait_for_signing_out(&mut signing_out) => {
-                    Err(pairing_outbox_cancelled_err())
-                }
                 outcome = crate::client::push::publish_anonymous_gift_wrap_on_adapter(
                     &adapter,
                     &endpoints,
@@ -3703,7 +3689,10 @@ impl AppClient {
             return Err(AppError::DeviceGroupRefused("device_group_busy"));
         }
         let account = self.app.account_home().account(&self.state.label)?;
-        let signing_out = self.app.subscribe_signing_out(&account.account_id_hex);
+        let cancel = self.app.signing_out_cancel_token(&account.account_id_hex);
+        if cancel.is_cancelled() {
+            return Err(AppError::DeviceGroupRefused("device_group_busy"));
+        }
         let relay_lists = self
             .app
             .directory()
@@ -3722,8 +3711,7 @@ impl AppClient {
         Ok(PreparedPairingOutboxPublish {
             seq,
             is_cancel,
-            cancel: CancellationToken::new(),
-            signing_out,
+            cancel,
             transport_signer: self.transport_signer.clone(),
             adapter: self.adapter.clone(),
             endpoints,
