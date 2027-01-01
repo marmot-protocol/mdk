@@ -2079,6 +2079,150 @@ mod reinit_auto_upgrade {
         );
     }
 
+    /// Replace Alice's stored group-maintenance record through a second
+    /// connection on the same SQLCipher database, returning the previous
+    /// bytes so a test can restore it.
+    fn replace_group_maintenance_record(
+        database: &std::path::Path,
+        key: &SqlCipherKey,
+        group_id: &GroupId,
+        record: &[u8],
+    ) -> Vec<u8> {
+        let connection = rusqlite::Connection::open(database).unwrap();
+        connection
+            .pragma_update(None, "key", key.as_secret_str())
+            .unwrap();
+        let previous = connection
+            .query_row(
+                "SELECT record FROM cgka_group_maintenance WHERE group_id = ?1",
+                rusqlite::params![group_id.as_slice()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .unwrap();
+        let updated = connection
+            .execute(
+                "UPDATE cgka_group_maintenance SET record = ?2 WHERE group_id = ?1",
+                rusqlite::params![group_id.as_slice(), record],
+            )
+            .unwrap();
+        assert_eq!(updated, 1, "the group maintenance row must exist");
+        previous
+    }
+
+    /// mdk#5184: a transient `group_maintenance` read error during
+    /// `plan_welcome_route_lookups` must not treat the group as having left
+    /// `Commit` and discard its preflight missing-route hold. Queued and
+    /// in-flight lookups stay intact and can still finish.
+    #[tokio::test]
+    async fn a_transient_maintenance_read_error_preserves_reinit_preflight_route_lookups() {
+        let mut fixture = ReInitFixture::direct_message_with_admins(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+            false,
+            false,
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        let alice_id = fixture.alice.runtime.session().self_id();
+        let bob_id = fixture.bob.runtime.session().self_id();
+        let relay = TransportEndpoint(REINIT_RELAY.into());
+
+        fixture
+            .alice
+            .runtime
+            .set_ratchet_tree_inline_threshold_bytes(1_024);
+        let commit_due = commit_countdown(&mut fixture).await.due_at;
+
+        // Drop Bob's cached inbox route before preflight runs.
+        fixture.alice.routing.update(|_| {
+            StaticTransportRouting::new(vec![relay.clone()])
+                .required_acks(1)
+                .with_group_route(
+                    group_id.clone(),
+                    group_id.as_slice().to_vec(),
+                    vec![relay.clone()],
+                )
+                .with_inbox_route(alice_id.clone(), vec![relay.clone()])
+        });
+
+        fixture.run_at(commit_due.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert_eq!(
+            maintenance.reinit_request, None,
+            "Phase 1 must hold while Bob's inbox route is missing from cache"
+        );
+        let schedule = maintenance
+            .reinit_auto_upgrade
+            .expect("the countdown is kept");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        assert_eq!(schedule.undeliverable, None);
+
+        let database = fixture._dir.path().join("alice.sqlite");
+        let saved_record = replace_group_maintenance_record(
+            &database,
+            &fixture.key,
+            &group_id,
+            b"transient maintenance read failure",
+        );
+
+        // Queued lookup intent survives the failed maintenance read.
+        let queued = fixture
+            .alice
+            .runtime
+            .plan_welcome_route_lookups(4, &[])
+            .unwrap();
+        assert_eq!(queued.start, vec![bob_id.clone()]);
+        assert!(queued.stop.is_empty());
+
+        // In-flight lookup intent survives another failed read.
+        let running = fixture
+            .alice
+            .runtime
+            .plan_welcome_route_lookups(4, std::slice::from_ref(&bob_id))
+            .unwrap();
+        assert!(running.start.is_empty());
+        assert!(running.stop.is_empty());
+
+        replace_group_maintenance_record(&database, &fixture.key, &group_id, &saved_record);
+
+        // Host discovers Bob's inbox relay (with a verified 2 MiB limit),
+        // installs it, and reports completion.
+        fixture.alice.routing.update(|_| {
+            StaticTransportRouting::new(vec![relay.clone()])
+                .required_acks(1)
+                .with_group_route(
+                    group_id.clone(),
+                    group_id.as_slice().to_vec(),
+                    vec![relay.clone()],
+                )
+                .with_inbox_route(alice_id, vec![relay.clone()])
+                .with_inbox_route(bob_id.clone(), vec![relay.clone()])
+        });
+        fixture
+            .alice
+            .adapter
+            .refuse_welcomes_as_too_large(vec![relay]);
+        fixture.alice.adapter.limit_welcomes_to(2 * 1024 * 1024);
+        fixture
+            .alice
+            .adapter
+            .limit_welcomes_verified_to(Some(2 * 1024 * 1024));
+        fixture
+            .alice
+            .runtime
+            .finish_welcome_route_lookup(&bob_id, marmot_session::WelcomeRouteLookup::Routed);
+
+        // The next retry commits Phase 1 cleanly after the read recovered.
+        fixture.run_at(schedule.due_at.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert!(
+            maintenance.reinit_request.is_some(),
+            "Phase 1 must still finish after the transient maintenance read error"
+        );
+        assert_eq!(maintenance.reinit_auto_upgrade, None);
+    }
+
     /// A step that comes due while the group is held at an epoch gap is due
     /// when the hold ends, not on every 15-second retry until then
     /// (mdk#3976 2.3c-1 follow-up).

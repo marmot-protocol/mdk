@@ -193,9 +193,12 @@ pub struct ReInitAutoUpgrade {
     /// The `kind 462` KeyPackage request this device last made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<ReInitAutoUpgradeRequest>,
-    /// Why the last `Commit` step did not commit: Phase 2 could not have
-    /// delivered `G_new` to every member, so the group stayed on its
-    /// ciphersuite and the step retries at `due_at` (mdk#4199).
+    /// Why the last `Commit` step did not commit when Phase 2 hit its
+    /// delivery-size ceiling: the Welcome is too large for a member's
+    /// relays, inline or by reference, or the ratchet tree cannot go by
+    /// reference. The group stayed on its ciphersuite and the step retries
+    /// at `due_at` (mdk#4199). Holds for a missing inbox route or for inbox
+    /// relays that require authentication leave this `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undeliverable: Option<ReInitPhase2Undeliverable>,
 }
