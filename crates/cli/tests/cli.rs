@@ -4811,6 +4811,7 @@ fn messages_subscribe_leaves_out_blocked_people_and_history_past_its_limit() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
     let (alice, bob, carol) = create_three_accounts(home.path());
+    cli(home.path()).account(&alice).run(&["keys", "publish"]);
     // Carol invites them: an invitation from somebody blocked hides the group.
     let created_group = cli(home.path())
         .account(&carol)
@@ -4846,13 +4847,16 @@ fn messages_subscribe_leaves_out_blocked_people_and_history_past_its_limit() {
             .run(&["messages", "send", group_id, text]);
     };
 
-    // Bob gets the three messages in this order, so whatever the feed shows of
-    // Alice's comes before Carol's last one.
+    // Messages of one second that Bob's daemon reads as stored history come in
+    // event id order, not in the order they were sent (mdk#5014). So Carol
+    // sends "two" once Bob has "one": whatever the feed shows of Alice's comes
+    // before it.
     let first = subscribe();
     send(&alice, "from-alice");
     send(&carol, "one");
+    assert_eq!(first.message_texts_through("one"), ["one"]);
     send(&carol, "two");
-    assert_eq!(first.message_texts_through("two"), ["one", "two"]);
+    assert_eq!(first.message_texts_through("two"), ["two"]);
 
     // One message of history, then the new one. "one" and "two" can share a
     // second, and then either is the newest.
