@@ -2317,6 +2317,18 @@ Blocking call on the account worker that requests trusted device-group sibling c
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotrequest_sibling_chat_resync)
 
+### `marmot_confirm_sibling_chat_resync`
+
+Blocking call on the account worker that confirms a pending pre-grant sibling chat recovery offer (`MARMOT_SIBLING_CHAT_RECOVERY_STATE_AWAITING_GRANT_CONFIRMATION`) for `group_id_hex` (a variable-length opaque MLS `GroupId`, not a 32-byte Nostr route id), signs and sends its grant, and writes an owned `MarmotGroupRecoveryStatus` to required `out` (cleared before client work). Call only after explicit user consent. Free with `marmot_group_recovery_status_free`, which also releases the embedded nullable `sibling_recovery` pointer and its `confirmed_missing_own_message_ids` array.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotconfirm_sibling_chat_resync)
+
+### `marmot_cancel_sibling_chat_resync`
+
+Blocking call on the account worker that cancels an active sibling chat recovery episode (`Probing`, `AwaitingGrantConfirmation`, `Granted`, or `AwaitingConfirmation`) for `group_id_hex` (a variable-length opaque MLS `GroupId`, not a 32-byte Nostr route id) without discarding the local chat copy, and writes an owned `MarmotGroupRecoveryStatus` to required `out` (cleared before client work). Free with `marmot_group_recovery_status_free`, which also releases the embedded nullable `sibling_recovery` pointer and its `confirmed_missing_own_message_ids` array.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotcancel_sibling_chat_resync)
+
 ### `marmot_read_avatar_assets`
 
 Read up to 16 local avatar references with a 1-byte..16-MiB aggregate byte budget. Budget-deferred entries are explicit. Free with `marmot_avatar_bytes_list_free`.

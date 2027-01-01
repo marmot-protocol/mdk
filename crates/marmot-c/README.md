@@ -926,16 +926,22 @@ for authorization, history retention and availability requirements.
 
 ## Sibling device-group chat healing
 
-`marmot_request_sibling_chat_resync` blocks on the account worker, validates `group_id_hex` as a variable-length
-opaque MLS `GroupId`, broadcasts a read-only probe inside the account's trusted device group, and writes an owned
-`MarmotGroupRecoveryStatus` to required `out` (cleared before client work). `MarmotGroupRecoveryStatus` appends an
+`marmot_request_sibling_chat_resync`, `marmot_confirm_sibling_chat_resync`, and `marmot_cancel_sibling_chat_resync`
+block on the account worker, validate `group_id_hex` as a variable-length opaque MLS `GroupId`, and write an owned
+`MarmotGroupRecoveryStatus` to required `out` (cleared before client work). `marmot_request_sibling_chat_resync`
+broadcasts a read-only probe inside the account's trusted device group; `marmot_confirm_sibling_chat_resync` confirms a
+pending pre-grant offer (`MARMOT_SIBLING_CHAT_RECOVERY_STATE_AWAITING_GRANT_CONFIRMATION`) after explicit user consent
+and signs/sends its grant; `marmot_cancel_sibling_chat_resync` cancels an active episode without discarding the local
+chat copy (marking any live grant cancelled while retaining its private keys). `MarmotGroupRecoveryStatus` appends an
 embedded nullable `MarmotSiblingChatRecoveryStatus *sibling_recovery` (NULL when no sibling recovery episode exists
 for the group), carrying `MarmotSiblingChatRecoveryState state`, `MarmotSiblingChatRecoveryTrigger trigger`,
 `uint64_t started_at`, `uint64_t updated_at`, `char **confirmed_missing_own_message_ids` with
-`uintptr_t confirmed_missing_own_message_ids_len`, `bool delivery_unverified`, and `bool requires_admin_resync`.
-Release the entire `MarmotGroupRecoveryStatus` root (including `sibling_recovery` and its message-id array) once with
-`marmot_group_recovery_status_free`; do not free `sibling_recovery` directly. Re-read `marmot_group_recovery_status`
-on `MARMOT_EVENT_GROUP_STATE_UPDATED`. See the
+`uintptr_t confirmed_missing_own_message_ids_len` (reserved for upgrade compatibility; empty on new episodes),
+`bool delivery_unverified`, and `bool requires_admin_resync`. `MarmotSiblingChatRecoveryState` appends
+`MARMOT_SIBLING_CHAT_RECOVERY_STATE_AWAITING_GRANT_CONFIRMATION` and `MARMOT_SIBLING_CHAT_RECOVERY_STATE_CANCELLED`
+after the existing discriminants so earlier enum values stay unchanged. Release the entire `MarmotGroupRecoveryStatus`
+root (including `sibling_recovery` and its message-id array) once with `marmot_group_recovery_status_free`; do not free
+`sibling_recovery` directly. Re-read `marmot_group_recovery_status` on `MARMOT_EVENT_GROUP_STATE_UPDATED`. See the
 [shared contract](../marmot-uniffi/README.md#sibling-device-group-chat-healing).
 
 ## Blocked leaves

@@ -2529,32 +2529,44 @@ heal the chat through the account's trusted device group:
 - `request_sibling_chat_resync(account_ref, group_id_hex)` triggers a manual healing episode for `group_id_hex` (opaque
   variable-length MLS `GroupId`, not the 32-byte Nostr routing handle). It attempts to broadcast a read-only probe
   inside the account's trusted device group and returns the updated `GroupRecoveryStatusFfi`. Calling it again while an
-  unexpired `Probing`, `Granted`, or `AwaitingConfirmation` episode is already in flight is idempotent and returns the
-  current status without issuing a duplicate probe. Check `sibling_recovery.state` on a successful return: it may
-  already be terminal (`NoHealthySibling` when the roster has no linked siblings, or `Failed` if publishing the probe
-  failed) rather than `Probing`. It fails with `MarmotKitError::Refused` carrying `roster_unsupported` (device groups
-  disabled), `not_trusted_device_group` (no trusted device group yet), `device_group_forbidden` (`group_id_hex` names
-  the device group itself), or `sender_not_tagged` (this device's leaf does not carry its device tag yet; retry after
-  device-group sync settles).
+  unexpired `Probing`, `AwaitingGrantConfirmation`, `Granted`, or `AwaitingConfirmation` episode is already in flight
+  is idempotent and returns the current status without issuing a duplicate probe. Check `sibling_recovery.state` on a
+  successful return: it may already be terminal (`NoHealthySibling` when the roster has no linked siblings, or `Failed`
+  if publishing the probe failed) rather than `Probing`. It fails with `MarmotKitError::Refused` carrying
+  `roster_unsupported` (device groups disabled), `not_trusted_device_group` (no trusted device group yet),
+  `device_group_forbidden` (`group_id_hex` names the device group itself), or `sender_not_tagged` (this device's leaf
+  does not carry its device tag yet; retry after device-group sync settles).
+- `confirm_sibling_chat_resync(account_ref, group_id_hex)` explicitly confirms a pending pre-grant offer while
+  `sibling_recovery.state` is `AwaitingGrantConfirmation` (including superseding an expired grant that retained the
+  signer), signs and sends its `grant`, and returns the updated `GroupRecoveryStatusFfi`. Call it only after explicit
+  user consent; it fails with `MarmotKitError::Refused` carrying `no_pending_sibling_recovery_grant`,
+  `sibling_recovery_offer_expired`, `sibling_recovery_baseline_ineligible`, `roster_unsupported`,
+  `not_trusted_device_group`, `device_group_forbidden`, or `sender_not_tagged`.
+- `cancel_sibling_chat_resync(account_ref, group_id_hex)` cancels an active sibling recovery episode (`Probing`,
+  `AwaitingGrantConfirmation`, `Granted`, or `AwaitingConfirmation`) without discarding the local chat copy and returns
+  the updated `GroupRecoveryStatusFfi` (with `state` set to `Cancelled`). For a live `Granted` episode, the durable
+  grant is marked cancelled while retaining its private KeyPackages and signers so any late `recovery_welcome` still
+  requires fresh explicit confirmation via `confirm_group_rejoin`.
 - `GroupRecoveryStatusFfi.sibling_recovery` holds `Option<SiblingChatRecoveryStatusFfi>` (`None` when no episode has
-  run for the group), with `state` (`SiblingChatRecoveryStateFfi`: `Probing`, `Granted`, `AwaitingConfirmation`,
-  `Healed`, `AlreadyConverged`, `RequiresAdminResync`, `NoHealthySibling`, `FallbackNip59`, `Failed`), `trigger`
-  (`SiblingChatRecoveryTriggerFfi`: `Manual`, `Unrecoverable`, `Automatic`), Unix-second timestamps `started_at` and
-  `updated_at`, `confirmed_missing_own_message_ids`, `delivery_unverified`, and `requires_admin_resync`. (Pre-grant
-  `AwaitingGrantConfirmation` and `Cancelled` states plus `confirm_sibling_chat_resync` / `cancel_sibling_chat_resync`
-  FFI bindings are planned for Wave 3 of `#5252`; until then `AwaitingGrantConfirmation` projects to
-  `AwaitingConfirmation` (with an empty `rejoin_invitations` list indicating the pre-grant state) and `Cancelled`
-  projects to `Failed`.)
-- Re-read `group_recovery_status` on `MarmotEventFfi::GroupStateUpdated`. When `state` is `AwaitingConfirmation`,
+  run for the group), with `state` (`SiblingChatRecoveryStateFfi`: `Probing`, `AwaitingGrantConfirmation`, `Granted`,
+  `AwaitingConfirmation`, `Healed`, `AlreadyConverged`, `RequiresAdminResync`, `NoHealthySibling`, `FallbackNip59`,
+  `Cancelled`, `Failed`), `trigger` (`SiblingChatRecoveryTriggerFfi`: `Manual`, `Unrecoverable`, `Automatic`),
+  Unix-second timestamps `started_at` and `updated_at`, `confirmed_missing_own_message_ids`, `delivery_unverified`, and
+  `requires_admin_resync`.
+- Re-read `group_recovery_status` on `MarmotEventFfi::GroupStateUpdated`. Keep the two confirmation states distinct in
+  host UI: `AwaitingGrantConfirmation` is pre-grant consent before a sibling replaces this device's leaf (confirm with
+  `confirm_sibling_chat_resync` or cancel with `cancel_sibling_chat_resync`), whereas `AwaitingConfirmation` is
+  post-grant Welcome confirmation after a `recovery_welcome` has arrived. When `state` is `AwaitingConfirmation`,
   `SiblingChatRecoveryStatusFfi` does not carry a `welcome_id_hex` identifying a specific entry in `rejoin_invitations`;
   present the pending authenticated offers in `rejoin_invitations` (showing each offer's authenticated inviter) and
   require explicit user consent via `confirm_group_rejoin` or `decline_group_rejoin` before replacing a usable local
   copy.
-- `confirmed_missing_own_message_ids` lists own sent message ids definitively confirmed absent within the coordinator's
-  covered history floor (preserved locally and never auto-resent); `delivery_unverified` is a presentation-only notice
-  that some local own messages exceeded the probe window or predated the coordinator's history floor. When
-  `requires_admin_resync` is `true` (or `state` is `RequiresAdminResync`), no sibling holds authority to heal the chat
-  and an admin re-sync is needed. Keep message ids out of logs and analytics. C callers: see the
+- `confirmed_missing_own_message_ids` is reserved for host upgrade compatibility and is empty on new episodes
+  (pre-existing local undelivered markers on disk remain preserved); `delivery_unverified` is a presentation-only flag
+  indicating this usable local copy has own sent messages on the probed epoch whose delivery on the canonical branch is
+  unverified, requiring user confirmation before replacing local state without marking individual messages undelivered.
+  When `requires_admin_resync` is `true` (or `state` is `RequiresAdminResync`), no sibling holds authority to heal the
+  chat and an admin re-sync is needed. Keep message ids out of logs and analytics. C callers: see the
   [C guide](../marmot-c/README.md#sibling-device-group-chat-healing).
 
 While unresolved epoch-gap recovery covers a group's current local epoch, the group may

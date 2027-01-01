@@ -492,6 +492,41 @@ fn recovery_status_deep_free_preserves_all_fields() {
         assert!(sibling.delivery_unverified);
         assert!(sibling.requires_admin_resync);
     }
+    // Pre-grant AwaitingGrantConfirmation with empty confirmed_missing_own_message_ids
+    // (marmot#574 default) and delivery_unverified = true also converts and frees cleanly.
+    let pre_grant: MarmotGroupRecoveryStatus = GroupRecoveryStatusFfi {
+        group_id_hex: "06".repeat(16),
+        automatic_recovery_failed: false,
+        pending_reinvites: 0,
+        failed_reinvites: 0,
+        rejoin_invitations: Vec::new(),
+        history_may_be_incomplete: false,
+        history_notice_ids: Vec::new(),
+        sibling_recovery: Some(SiblingChatRecoveryStatusFfi {
+            state: SiblingChatRecoveryStateFfi::AwaitingGrantConfirmation,
+            trigger: SiblingChatRecoveryTriggerFfi::Manual,
+            started_at: 1_700_000_200,
+            updated_at: 1_700_000_210,
+            confirmed_missing_own_message_ids: Vec::new(),
+            delivery_unverified: true,
+            requires_admin_resync: false,
+        }),
+    }
+    .into();
+    assert!(!pre_grant.sibling_recovery.is_null());
+    unsafe {
+        let sibling = &*pre_grant.sibling_recovery;
+        assert_eq!(
+            sibling.state,
+            MarmotSiblingChatRecoveryState::AwaitingGrantConfirmation
+        );
+        assert_eq!(sibling.trigger, MarmotSiblingChatRecoveryTrigger::Manual);
+        assert_eq!(sibling.confirmed_missing_own_message_ids_len, 0);
+        assert!(sibling.confirmed_missing_own_message_ids.is_null());
+        assert!(sibling.delivery_unverified);
+        assert!(!sibling.requires_admin_resync);
+        marmot_group_recovery_status_free(boxed(pre_grant));
+    }
     unsafe {
         marmot_group_recovery_status_free(boxed(mirror));
         marmot_group_recovery_status_free(std::ptr::null_mut());
@@ -502,6 +537,7 @@ fn recovery_status_deep_free_preserves_all_fields() {
 
 #[test]
 fn sibling_chat_recovery_maps_every_variant_and_preflights_request_resync() {
+    use crate::CEnum;
     use crate::secret_store::{MarmotSecretStore, MarmotSecretStoreStatus};
     use std::ffi::{CString, c_char, c_void};
 
@@ -527,70 +563,117 @@ fn sibling_chat_recovery_maps_every_variant_and_preflights_request_resync() {
         assert_eq!(MarmotSiblingChatRecoveryTrigger::from(ffi), expected);
     }
 
-    for (ffi, expected) in [
+    // Preserve exact C ABI integer discriminants for all previously published
+    // variants (0..=8) and verify newly appended variants at 9 and 10.
+    let state_cases = [
         (
             SiblingChatRecoveryStateFfi::Probing,
             MarmotSiblingChatRecoveryState::Probing,
+            0u32,
         ),
         (
             SiblingChatRecoveryStateFfi::Granted,
             MarmotSiblingChatRecoveryState::Granted,
+            1u32,
         ),
         (
             SiblingChatRecoveryStateFfi::AwaitingConfirmation,
             MarmotSiblingChatRecoveryState::AwaitingConfirmation,
+            2u32,
         ),
         (
             SiblingChatRecoveryStateFfi::Healed,
             MarmotSiblingChatRecoveryState::Healed,
+            3u32,
         ),
         (
             SiblingChatRecoveryStateFfi::AlreadyConverged,
             MarmotSiblingChatRecoveryState::AlreadyConverged,
+            4u32,
         ),
         (
             SiblingChatRecoveryStateFfi::RequiresAdminResync,
             MarmotSiblingChatRecoveryState::RequiresAdminResync,
+            5u32,
         ),
         (
             SiblingChatRecoveryStateFfi::NoHealthySibling,
             MarmotSiblingChatRecoveryState::NoHealthySibling,
+            6u32,
         ),
         (
             SiblingChatRecoveryStateFfi::FallbackNip59,
             MarmotSiblingChatRecoveryState::FallbackNip59,
+            7u32,
         ),
         (
             SiblingChatRecoveryStateFfi::Failed,
             MarmotSiblingChatRecoveryState::Failed,
+            8u32,
         ),
-    ] {
+        (
+            SiblingChatRecoveryStateFfi::AwaitingGrantConfirmation,
+            MarmotSiblingChatRecoveryState::AwaitingGrantConfirmation,
+            9u32,
+        ),
+        (
+            SiblingChatRecoveryStateFfi::Cancelled,
+            MarmotSiblingChatRecoveryState::Cancelled,
+            10u32,
+        ),
+    ];
+    for (ffi, expected, discriminant) in state_cases {
         assert_eq!(MarmotSiblingChatRecoveryState::from(ffi), expected);
+        assert_eq!(SiblingChatRecoveryStateFfi::from(expected), ffi);
+        assert_eq!(
+            expected as u32, discriminant,
+            "MarmotSiblingChatRecoveryState::{expected:?} discriminant is stable ABI"
+        );
+        assert_eq!(
+            MarmotSiblingChatRecoveryState::from_c(discriminant),
+            Ok(expected)
+        );
     }
+    assert_eq!(
+        MarmotSiblingChatRecoveryState::from_c(state_cases.len() as u32),
+        Err(crate::MarmotStatus::InvalidArgument)
+    );
 
-    // NULL out-pointer fails at preflight.
-    let status = unsafe {
-        crate::commands::marmot_request_sibling_chat_resync(
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-        )
-    };
-    assert_eq!(status, crate::MarmotStatus::NullPointer);
+    // NULL out-pointer fails at preflight across request, confirm, and cancel.
+    for command in [
+        crate::commands::marmot_request_sibling_chat_resync
+            as unsafe extern "C" fn(
+                *const crate::MarmotClient,
+                *const c_char,
+                *const c_char,
+                *mut *mut MarmotGroupRecoveryStatus,
+            ) -> crate::MarmotStatus,
+        crate::commands::marmot_confirm_sibling_chat_resync,
+        crate::commands::marmot_cancel_sibling_chat_resync,
+    ] {
+        let status = unsafe {
+            command(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, crate::MarmotStatus::NullPointer);
 
-    // Non-NULL out-pointer is cleared to NULL on preflight/client validation failure.
-    let mut out: *mut MarmotGroupRecoveryStatus = std::ptr::dangling_mut();
-    let status = unsafe {
-        crate::commands::marmot_request_sibling_chat_resync(
-            std::ptr::null(),
-            c"alice".as_ptr(),
-            c"0102".as_ptr(),
-            &raw mut out,
-        )
-    };
-    assert_eq!(status, crate::MarmotStatus::NullPointer);
-    assert!(out.is_null());
+        // Non-NULL out-pointer is cleared to NULL on preflight/client validation failure.
+        let mut out: *mut MarmotGroupRecoveryStatus = std::ptr::dangling_mut();
+        let status = unsafe {
+            command(
+                std::ptr::null(),
+                c"alice".as_ptr(),
+                c"0102".as_ptr(),
+                &raw mut out,
+            )
+        };
+        assert_eq!(status, crate::MarmotStatus::NullPointer);
+        assert!(out.is_null());
+    }
 
     // Real client with an in-memory no-op secret store rejects empty and
     // non-hex group_id_hex with InvalidHex and clears *out.
@@ -646,18 +729,24 @@ fn sibling_chat_recovery_maps_every_variant_and_preflights_request_resync() {
     assert_eq!(created, crate::MarmotStatus::Ok);
     assert!(!client.is_null());
 
-    for bad_group in [c"", c"not-hex"] {
-        let mut out: *mut MarmotGroupRecoveryStatus = std::ptr::dangling_mut();
-        let status = unsafe {
-            crate::commands::marmot_request_sibling_chat_resync(
-                client,
-                c"alice".as_ptr(),
-                bad_group.as_ptr(),
-                &raw mut out,
-            )
-        };
-        assert_eq!(status, crate::MarmotStatus::InvalidHex);
-        assert!(out.is_null());
+    for command in [
+        crate::commands::marmot_request_sibling_chat_resync
+            as unsafe extern "C" fn(
+                *const crate::MarmotClient,
+                *const c_char,
+                *const c_char,
+                *mut *mut MarmotGroupRecoveryStatus,
+            ) -> crate::MarmotStatus,
+        crate::commands::marmot_confirm_sibling_chat_resync,
+        crate::commands::marmot_cancel_sibling_chat_resync,
+    ] {
+        for bad_group in [c"", c"not-hex"] {
+            let mut out: *mut MarmotGroupRecoveryStatus = std::ptr::dangling_mut();
+            let status =
+                unsafe { command(client, c"alice".as_ptr(), bad_group.as_ptr(), &raw mut out) };
+            assert_eq!(status, crate::MarmotStatus::InvalidHex);
+            assert!(out.is_null());
+        }
     }
 
     unsafe {

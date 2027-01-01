@@ -55,7 +55,7 @@ behavior and JSON fields are documented in the README; the rules below are the o
 - Accounts (`create-identity`, `login`, `logout`, `whoami`, `accounts`, hidden `account`, `reset`): `export-nsec` exists
   but must keep returning `private_key_export_disabled`.
 - `keys`: `rotate` keeps its `force-publish` alias; routine replacement must not publish kind-5 deletions.
-- `groups` / hidden `group`: keep irreversible or copy-discarding actions (`disband`, `confirm-rejoin`, `delete-local`)
+- `groups` / hidden `group`: keep irreversible or copy-discarding actions (`disband`, `confirm-resync`, `confirm-rejoin`, `delete-local`)
   behind `--confirm`. Keep group-image JSON redacted (mdk#1253): never print the image key, upload secret, nonce, or
   key-bearing `data_hex`. `--admin` on invite grants admin inside the same commit.
 - `messages` / hidden `message`: keep reserved app-event kinds rejected on `send-event` so the CLI cannot forge

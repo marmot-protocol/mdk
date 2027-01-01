@@ -1098,11 +1098,56 @@ async fn groups_command_once(
         }
         GroupsCommand::ResyncFromDevice { group_id } => {
             if matches!(ctx.host, RuntimeHost::OneShot) {
-                return Err(WnError::GroupResyncRequiresDaemon);
+                return Err(WnError::GroupResyncRequiresDaemon {
+                    command: "groups resync-from-device",
+                });
             }
             let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
             let status = runtime
                 .request_sibling_chat_resync(&account.label, &group_id)
+                .await?;
+            let mut json = json!(status);
+            json["group_id"] = json!(group_id_hex);
+            insert_account_fields(&mut json, &account)?;
+            Ok(CommandOutput {
+                plain: format_recovery_status_plain(&group_id_hex, &status),
+                json,
+            })
+        }
+        GroupsCommand::ConfirmResync { group_id, confirm } => {
+            if !confirm {
+                return Err(WnError::ConfirmationRequired {
+                    command: "groups confirm-resync",
+                    flag: "--confirm",
+                    reason: "authorizing a sibling resync grant lets a linked device replace this device's leaf for the group",
+                });
+            }
+            if matches!(ctx.host, RuntimeHost::OneShot) {
+                return Err(WnError::GroupResyncRequiresDaemon {
+                    command: "groups confirm-resync",
+                });
+            }
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
+            let status = runtime
+                .confirm_sibling_chat_resync(&account.label, &group_id)
+                .await?;
+            let mut json = json!(status);
+            json["group_id"] = json!(group_id_hex);
+            insert_account_fields(&mut json, &account)?;
+            Ok(CommandOutput {
+                plain: format_recovery_status_plain(&group_id_hex, &status),
+                json,
+            })
+        }
+        GroupsCommand::CancelResync { group_id } => {
+            if matches!(ctx.host, RuntimeHost::OneShot) {
+                return Err(WnError::GroupResyncRequiresDaemon {
+                    command: "groups cancel-resync",
+                });
+            }
+            let (account, group_id_hex, group_id) = ctx.signing_group(&group_id).await?;
+            let status = runtime
+                .cancel_sibling_chat_resync(&account.label, &group_id)
                 .await?;
             let mut json = json!(status);
             json["group_id"] = json!(group_id_hex);
@@ -1480,8 +1525,9 @@ fn sibling_recovery_trigger_label(trigger: SiblingChatRecoveryTrigger) -> &'stat
 }
 
 fn format_recovery_status_plain(group_id_hex: &str, status: &GroupRecoveryStatus) -> String {
+    let safe_group_id = terminal_safe_text(group_id_hex);
     let mut lines = vec![format!(
-        "recovery group={group_id_hex} automatic_recovery_failed={} pending_reinvites={} failed_reinvites={} rejoin_invitations={}",
+        "recovery group={safe_group_id} automatic_recovery_failed={} pending_reinvites={} failed_reinvites={} rejoin_invitations={}",
         status.automatic_recovery_failed,
         status.pending_reinvites,
         status.failed_reinvites,
@@ -1498,6 +1544,24 @@ fn format_recovery_status_plain(group_id_hex: &str, status: &GroupRecoveryStatus
             sibling.delivery_unverified,
             sibling.requires_admin_resync,
         ));
+        match sibling.state {
+            SiblingChatRecoveryState::AwaitingGrantConfirmation => {
+                lines.push(format!(
+                    "next_action=pre_grant_confirmation confirm with `wn groups confirm-resync {safe_group_id} --confirm` or cancel with `wn groups cancel-resync {safe_group_id}`"
+                ));
+            }
+            SiblingChatRecoveryState::AwaitingConfirmation => {
+                lines.push(
+                    "next_action=post_grant_welcome_confirmation confirm an offer from rejoin_invitations with `wn groups confirm-rejoin <welcome_id> --local-state-token <hex> --confirm` or decline with `wn groups decline-rejoin <welcome_id>`".to_owned(),
+                );
+            }
+            _ => {}
+        }
+        if sibling.delivery_unverified {
+            lines.push(
+                "notice=delivery_unverified local own messages on the probed epoch have unverified delivery on the canonical branch".to_owned(),
+            );
+        }
         if !sibling.confirmed_missing_own_message_ids.is_empty() {
             let safe_ids: Vec<String> = sibling
                 .confirmed_missing_own_message_ids
@@ -3005,34 +3069,148 @@ mod tests {
                 delivery_unverified: true,
                 requires_admin_resync: true,
             }),
-            ..base
+            ..base.clone()
         };
         let rendered = format_recovery_status_plain(&group_id_hex, &with_sibling);
         assert!(rendered.contains("sibling_recovery state=awaiting_confirmation trigger=automatic started_at=1700000000 updated_at=1700000020 confirmed_missing_own_messages=2 delivery_unverified=true requires_admin_resync=true"));
+        assert!(rendered.contains("next_action=post_grant_welcome_confirmation"));
+        assert!(rendered.contains("wn groups confirm-rejoin"));
+        assert!(rendered.contains("notice=delivery_unverified"));
         assert!(rendered.contains(&format!(
             "confirmed_missing_own_message_ids=aa[31mbb,{}",
             "cc".repeat(32)
         )));
         assert!(!rendered.contains('\x1b'));
         assert!(!rendered.contains('\u{202e}'));
+
+        let awaiting_grant = GroupRecoveryStatus {
+            sibling_recovery: Some(marmot_app::SiblingChatRecoveryStatus {
+                state: SiblingChatRecoveryState::AwaitingGrantConfirmation,
+                trigger: SiblingChatRecoveryTrigger::Manual,
+                started_at: 1_700_000_050,
+                updated_at: 1_700_000_060,
+                confirmed_missing_own_message_ids: Vec::new(),
+                delivery_unverified: true,
+                requires_admin_resync: false,
+            }),
+            ..base.clone()
+        };
+        let rendered_grant = format_recovery_status_plain(&group_id_hex, &awaiting_grant);
+        assert!(rendered_grant.contains("sibling_recovery state=awaiting_grant_confirmation trigger=manual started_at=1700000050 updated_at=1700000060 confirmed_missing_own_messages=0 delivery_unverified=true requires_admin_resync=false"));
+        assert!(rendered_grant.contains(&format!(
+            "next_action=pre_grant_confirmation confirm with `wn groups confirm-resync {group_id_hex} --confirm` or cancel with `wn groups cancel-resync {group_id_hex}`"
+        )));
+        assert!(rendered_grant.contains("notice=delivery_unverified"));
+        assert!(!rendered_grant.contains("confirm-rejoin"));
+
+        let cancelled = GroupRecoveryStatus {
+            sibling_recovery: Some(marmot_app::SiblingChatRecoveryStatus {
+                state: SiblingChatRecoveryState::Cancelled,
+                trigger: SiblingChatRecoveryTrigger::Manual,
+                started_at: 1_700_000_050,
+                updated_at: 1_700_000_070,
+                confirmed_missing_own_message_ids: Vec::new(),
+                delivery_unverified: false,
+                requires_admin_resync: false,
+            }),
+            ..base
+        };
+        let rendered_cancelled = format_recovery_status_plain(&group_id_hex, &cancelled);
+        assert!(rendered_cancelled.contains("sibling_recovery state=cancelled trigger=manual started_at=1700000050 updated_at=1700000070 confirmed_missing_own_messages=0 delivery_unverified=false requires_admin_resync=false"));
+        assert!(!rendered_cancelled.contains("next_action="));
+        assert!(!rendered_cancelled.contains("notice=delivery_unverified"));
+    }
+
+    #[test]
+    fn sibling_recovery_status_json_upgrade_compatibility() {
+        // Older / minimal JSON payloads omitting optional fields deserialize
+        // with safe defaults.
+        let minimal_status: marmot_app::SiblingChatRecoveryStatus = serde_json::from_value(json!({
+            "state": "awaiting_grant_confirmation",
+            "trigger": "manual",
+            "started_at": 1_700_000_000u64,
+            "updated_at": 1_700_000_010u64,
+        }))
+        .expect("deserialize minimal SiblingChatRecoveryStatus");
+        assert_eq!(
+            minimal_status.state,
+            SiblingChatRecoveryState::AwaitingGrantConfirmation
+        );
+        assert_eq!(minimal_status.trigger, SiblingChatRecoveryTrigger::Manual);
+        assert!(minimal_status.confirmed_missing_own_message_ids.is_empty());
+        assert!(!minimal_status.delivery_unverified);
+        assert!(!minimal_status.requires_admin_resync);
+
+        let minimal_group: GroupRecoveryStatus = serde_json::from_value(json!({
+            "group_id_hex": "11".repeat(16),
+            "automatic_recovery_failed": false,
+            "pending_reinvites": 0,
+            "failed_reinvites": 0,
+            "rejoin_invitations": [],
+        }))
+        .expect("deserialize GroupRecoveryStatus without optional fields");
+        assert_eq!(minimal_group.sibling_recovery, None);
+        assert!(!minimal_group.history_may_be_incomplete);
+        assert!(minimal_group.history_notice_ids.is_empty());
+
+        // Round-trip both new states and verify snake_case JSON wire names and
+        // confirmed_missing_own_message_ids compatibility.
+        for (state, expected_label, missing_ids) in [
+            (
+                SiblingChatRecoveryState::AwaitingGrantConfirmation,
+                "awaiting_grant_confirmation",
+                Vec::new(),
+            ),
+            (
+                SiblingChatRecoveryState::Cancelled,
+                "cancelled",
+                vec!["ee".repeat(32)],
+            ),
+        ] {
+            let status = marmot_app::SiblingChatRecoveryStatus {
+                state,
+                trigger: SiblingChatRecoveryTrigger::Manual,
+                started_at: 1_700_000_100,
+                updated_at: 1_700_000_120,
+                confirmed_missing_own_message_ids: missing_ids.clone(),
+                delivery_unverified: true,
+                requires_admin_resync: false,
+            };
+            let encoded = serde_json::to_value(&status).expect("serialize status");
+            assert_eq!(encoded["state"], expected_label);
+            assert_eq!(
+                encoded["confirmed_missing_own_message_ids"],
+                json!(missing_ids)
+            );
+            assert_eq!(encoded["delivery_unverified"], true);
+            let decoded: marmot_app::SiblingChatRecoveryStatus =
+                serde_json::from_value(encoded).expect("round-trip status");
+            assert_eq!(decoded, status);
+        }
     }
 
     #[test]
     fn group_resync_requires_daemon_renders_command_specific_error() {
-        let resync = crate::wn_error_json(&WnError::GroupResyncRequiresDaemon);
         let devices = crate::wn_error_json(&WnError::DevicesRequireDaemon);
-        assert_eq!(resync["code"], "daemon_required");
-        assert!(
-            resync["message"]
-                .as_str()
-                .is_some_and(|msg| msg.starts_with("groups resync-from-device")),
-            "expected resync-specific message, got: {resync}"
-        );
-        assert_ne!(resync["message"], devices["message"]);
-        assert!(
-            resync["repair"]["start"]
-                .as_str()
-                .is_some_and(|hint| hint.contains("wn daemon start"))
-        );
+        for command in [
+            "groups resync-from-device",
+            "groups confirm-resync",
+            "groups cancel-resync",
+        ] {
+            let resync = crate::wn_error_json(&WnError::GroupResyncRequiresDaemon { command });
+            assert_eq!(resync["code"], "daemon_required");
+            assert!(
+                resync["message"]
+                    .as_str()
+                    .is_some_and(|msg| msg.starts_with(command)),
+                "expected command-specific message for {command}, got: {resync}"
+            );
+            assert_ne!(resync["message"], devices["message"]);
+            assert!(
+                resync["repair"]["start"]
+                    .as_str()
+                    .is_some_and(|hint| hint.contains("wn daemon start"))
+            );
+        }
     }
 }

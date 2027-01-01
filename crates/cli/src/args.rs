@@ -930,6 +930,27 @@ pub(crate) enum GroupsCommand {
         group_id: String,
     },
     #[command(
+        name = "confirm-resync",
+        about = "Confirm a pending pre-grant sibling chat resync offer (awaiting_grant_confirmation) and issue its grant (requires wnd)"
+    )]
+    ConfirmResync {
+        #[arg(help = "Group id with a pending pre-grant sibling resync offer")]
+        group_id: String,
+        #[arg(
+            long,
+            help = "Required safety flag; authorizes a sibling to replace this device's leaf for the group"
+        )]
+        confirm: bool,
+    },
+    #[command(
+        name = "cancel-resync",
+        about = "Cancel an active sibling chat resync episode without discarding the local copy (requires wnd)"
+    )]
+    CancelResync {
+        #[arg(help = "Group id whose sibling resync episode should be cancelled")]
+        group_id: String,
+    },
+    #[command(
         name = "confirm-rejoin",
         about = "Replace the local group copy with a reviewed rejoin offer; needs the exact offer id and token"
     )]

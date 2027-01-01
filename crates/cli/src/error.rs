@@ -96,9 +96,9 @@ pub(crate) enum WnError {
     )]
     DevicesRequireDaemon,
     #[error(
-        "groups resync-from-device requires a running wnd with device groups and relay defaults; start it with `wn daemon start --discovery-relays <urls> --default-account-relays <urls>` with `WN_DEVICE_GROUPS` unset (0, false, off or no turns device groups off)"
+        "{command} requires a running wnd with device groups and relay defaults; start it with `wn daemon start --discovery-relays <urls> --default-account-relays <urls>` with `WN_DEVICE_GROUPS` unset (0, false, off or no turns device groups off)"
     )]
-    GroupResyncRequiresDaemon,
+    GroupResyncRequiresDaemon { command: &'static str },
     #[error("messages subscribe requires the daemon; start it with `wn daemon start`")]
     MessagesSubscribeRequiresDaemon,
     #[error("chats subscribe requires the daemon; start it with `wn daemon start`")]
@@ -297,7 +297,7 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
             error_with_field("reserved_app_event_kind", err, "kind", kind)
         }
         WnError::InvalidEventTag(_) => coded_error("invalid_event_tag", err),
-        WnError::DevicesRequireDaemon | WnError::GroupResyncRequiresDaemon => json!({
+        WnError::DevicesRequireDaemon | WnError::GroupResyncRequiresDaemon { .. } => json!({
             "code": "daemon_required",
             "message": err.to_string(),
             "repair": {"start": "wn daemon start --discovery-relays <urls> --default-account-relays <urls>", "env": "unset WN_DEVICE_GROUPS, or set it to a value other than 0, false, off or no"},
