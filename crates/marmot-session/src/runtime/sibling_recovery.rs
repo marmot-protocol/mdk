@@ -16,28 +16,36 @@ use super::{AccountDeviceEffects, AccountDeviceRuntime, AccountError, AccountRes
 use crate::key_package::KeyPackagePublisher;
 use crate::routing::TransportRoutingPolicy;
 use crate::session::{
-    ExpectedSiblingRecoveryGrant, MAX_SIBLING_RECOVERY_BODY_BYTES, OwedSiblingWelcome,
-    RatchetTreeFetchInspection, SessionEffects, SessionError, SessionSiblingRecoveryStageOutcome,
-    SiblingRecoveryGrant, SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome,
-    SiblingRecoveryMessage, SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation,
-    SiblingRecoveryProbeTip,
+    ActiveSiblingRecoveryGrant, ExpectedSiblingRecoveryGrant, MAX_SIBLING_RECOVERY_BODY_BYTES,
+    OwedSiblingWelcome, RatchetTreeFetchInspection, SessionEffects, SessionError,
+    SessionSiblingRecoveryStageOutcome, SiblingRecoveryGrant, SiblingRecoveryGrantOptions,
+    SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome, SiblingRecoveryMessage,
+    SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation, SiblingRecoveryProbeTip,
+    SiblingWelcomeResendOutcome,
 };
 
 /// Current lifecycle status of a coordinator-staged `kind 479` `RecoverMembers`
-/// commit, used to confirm post-commit delta history handoff and clean up
-/// withdrawn or refused commits without infinite polling.
+/// commit, distinguishing temporary branch deferral within `max_rewind_commits`
+/// from terminal invalidation (`marmot#574`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SiblingRecoveryCommitStatus {
     /// Commit is still awaiting relay confirmation.
     Pending,
-    /// Commit confirmed (`Processed` / `FanoutMlsState::Confirmed`).
+    /// Commit confirmed (`Processed` / `FanoutMlsState::Confirmed`) on the
+    /// currently selected branch.
     Confirmed,
     /// Commit rolled back or failed with zero relays accepting it; safe to
     /// restore coordinator cooldown.
     RolledBackUnexposed,
-    /// Commit failed, lost convergence, or was invalidated after relay
-    /// exposure; clear pending tracking while preserving cooldown.
-    FailedOrWithdrawn,
+    /// Commit lost branch selection while remaining deferred (still eligible
+    /// within `max_rewind_commits`): suspend releasing/resending
+    /// `recovery_welcome`, retain the prepared Welcome & any uploaded blob
+    /// across restarts, and do NOT waive coordinator cooldown.
+    Deferred,
+    /// Commit is terminally invalidated (passed `max_rewind_commits` or failed
+    /// after relay exposure): permanently stop resending, delete any uploaded
+    /// ratchet-tree blob, and waive coordinator cooldown for this attempt.
+    TerminallyInvalidated,
 }
 
 /// Outcome of staging and publishing a coordinator-side `kind 479` sibling
@@ -63,6 +71,15 @@ pub enum SiblingRecoveryPublishOutcome {
     /// Requester's probed state already matches this coordinator's settled tip;
     /// zero Commit and zero Welcome emitted.
     AlreadyConverged,
+    /// A usable-copy offer reported `corroborated_by_other_account == true`,
+    /// but the actual Commit parent no longer qualifies; refused cleanly
+    /// without staging or publishing any Commit.
+    CorroborationLost,
+    /// The prepared `recovery_welcome` exceeds the device group's delivery
+    /// limit and external `0xf2e1` ratchet-tree delivery is unavailable;
+    /// Commit was abandoned BEFORE publication so the requester's old leaf
+    /// remains intact.
+    Undeliverable,
     /// Coordinator is no longer eligible to serve this grant.
     Ineligible(SiblingRecoveryIneligibleReason),
 }
@@ -73,6 +90,8 @@ enum StagedExternalOutcome {
         effects: SessionEffects,
     },
     AlreadyConverged,
+    CorroborationLost,
+    Undeliverable,
     Ineligible(SiblingRecoveryIneligibleReason),
 }
 
@@ -127,6 +146,7 @@ where
     async fn stage_external_sibling_recovery_grant(
         &mut self,
         target: SiblingRecoveryStageTarget<'_>,
+        device_group_id: Option<&GroupId>,
         endpoints: &[String],
         allow_inline_fallback: bool,
     ) -> AccountResult<StagedExternalOutcome> {
@@ -136,6 +156,9 @@ where
         let ext_effects = match ext_staged {
             SessionSiblingRecoveryStageOutcome::AlreadyConverged => {
                 return Ok(StagedExternalOutcome::AlreadyConverged);
+            }
+            SessionSiblingRecoveryStageOutcome::CorroborationLost => {
+                return Ok(StagedExternalOutcome::CorroborationLost);
             }
             SessionSiblingRecoveryStageOutcome::Ineligible(reason) => {
                 return Ok(StagedExternalOutcome::Ineligible(reason));
@@ -173,13 +196,42 @@ where
                     .ratchet_tree_custody()
                     .attach_locators(&blob.blob_sha256, &locators)
                 {
-                    self.forget_sealing_commit(ext_pending);
-                    let rb = self.session.publish_failed(ext_pending).await?;
+                    let rb = self.rollback_sealing_commit(ext_pending).await?;
                     let _ = self.publish_session_effects(rb).await;
                     self.note_ratchet_tree_custody_changed();
                     return Err(error.into());
                 }
-                self.forget_sealing_commit(ext_pending);
+                // `marmot#574` pre-publish deliverability: validate the final
+                // external `recovery_welcome` envelope (including its attached
+                // `ratchet_tree` locators) against device-group relay limits
+                // and the 256 KiB body cap BEFORE publishing the Commit. If it
+                // still cannot fit, roll back (condemning the uploaded blob) so
+                // the requester's old leaf remains intact.
+                let staged_json_bytes = match self.session.staged_sibling_recovery_welcome_bytes(
+                    target.group_id,
+                    &ext_commit_id,
+                    self.wall_clock.now(),
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let rb = self.rollback_sealing_commit(ext_pending).await?;
+                        let _ = self.publish_session_effects(rb).await;
+                        self.note_ratchet_tree_custody_changed();
+                        return Err(error.into());
+                    }
+                };
+                if let Some(json_bytes) = staged_json_bytes {
+                    let raw_equiv = json_bytes.saturating_mul(3) / 4;
+                    let (_, relay_oversized, _) = self
+                        .evaluate_sibling_welcome_delivery_details(device_group_id, raw_equiv)
+                        .await;
+                    if relay_oversized || json_bytes > MAX_SIBLING_RECOVERY_BODY_BYTES {
+                        let rb = self.rollback_sealing_commit(ext_pending).await?;
+                        let _ = self.publish_session_effects(rb).await;
+                        self.note_ratchet_tree_custody_changed();
+                        return Ok(StagedExternalOutcome::Undeliverable);
+                    }
+                }
                 self.note_ratchet_tree_custody_changed();
                 Ok(StagedExternalOutcome::Ready {
                     commit_id: ext_commit_id,
@@ -187,8 +239,7 @@ where
                 })
             }
             Err(AccountError::RatchetTreeBlobUploadFailed) => {
-                self.forget_sealing_commit(ext_pending);
-                let rb = self.session.publish_failed(ext_pending).await?;
+                let rb = self.rollback_sealing_commit(ext_pending).await?;
                 let _ = self.publish_session_effects(rb).await;
                 self.note_ratchet_tree_custody_changed();
                 if !allow_inline_fallback {
@@ -201,15 +252,20 @@ where
                     SessionSiblingRecoveryStageOutcome::AlreadyConverged => {
                         Ok(StagedExternalOutcome::AlreadyConverged)
                     }
+                    SessionSiblingRecoveryStageOutcome::CorroborationLost => {
+                        Ok(StagedExternalOutcome::CorroborationLost)
+                    }
                     SessionSiblingRecoveryStageOutcome::Ineligible(reason) => {
                         Ok(StagedExternalOutcome::Ineligible(reason))
                     }
                     SessionSiblingRecoveryStageOutcome::Staged(inline_effects) => {
-                        let commit_id = inline_effects
+                        let (commit_id, inline_pending) = inline_effects
                             .publish
                             .iter()
                             .find_map(|work| match work {
-                                PublishWork::GroupEvolution { msg, .. } => Some(msg.id.clone()),
+                                PublishWork::GroupEvolution { msg, pending, .. } => {
+                                    Some((msg.id.clone(), *pending))
+                                }
                                 _ => None,
                             })
                             .ok_or_else(|| {
@@ -217,6 +273,34 @@ where
                                     "inline fallback sibling recovery missing evolution".into(),
                                 )
                             })?;
+                        self.note_sealing_commit(inline_pending);
+                        let fallback_json_bytes =
+                            match self.session.staged_sibling_recovery_welcome_bytes(
+                                target.group_id,
+                                &commit_id,
+                                self.wall_clock.now(),
+                            ) {
+                                Ok(bytes) => bytes,
+                                Err(error) => {
+                                    let rb = self.rollback_sealing_commit(inline_pending).await?;
+                                    let _ = self.publish_session_effects(rb).await;
+                                    return Err(error.into());
+                                }
+                            };
+                        if let Some(json_bytes) = fallback_json_bytes {
+                            let raw_equiv = json_bytes.saturating_mul(3) / 4;
+                            let (_, relay_oversized, _) = self
+                                .evaluate_sibling_welcome_delivery_details(
+                                    device_group_id,
+                                    raw_equiv,
+                                )
+                                .await;
+                            if relay_oversized || json_bytes > MAX_SIBLING_RECOVERY_BODY_BYTES {
+                                let rb = self.rollback_sealing_commit(inline_pending).await?;
+                                let _ = self.publish_session_effects(rb).await;
+                                return Ok(StagedExternalOutcome::Undeliverable);
+                            }
+                        }
                         Ok(StagedExternalOutcome::Ready {
                             commit_id,
                             effects: *inline_effects,
@@ -225,8 +309,7 @@ where
                 }
             }
             Err(error) => {
-                self.forget_sealing_commit(ext_pending);
-                let rb = self.session.publish_failed(ext_pending).await?;
+                let rb = self.rollback_sealing_commit(ext_pending).await?;
                 let _ = self.publish_session_effects(rb).await;
                 self.note_ratchet_tree_custody_changed();
                 Err(error)
@@ -293,6 +376,7 @@ where
             if needs_external_tree || exceeds_envelope_cap {
                 self.stage_external_sibling_recovery_grant(
                     target,
+                    device_group_id,
                     endpoints,
                     inline_explicitly_admitted && !exceeds_envelope_cap,
                 )
@@ -318,10 +402,36 @@ where
             StagedExternalOutcome::AlreadyConverged => {
                 return Ok(SiblingRecoveryPublishOutcome::AlreadyConverged);
             }
+            StagedExternalOutcome::CorroborationLost => {
+                return Ok(SiblingRecoveryPublishOutcome::CorroborationLost);
+            }
+            StagedExternalOutcome::Undeliverable => {
+                return Ok(SiblingRecoveryPublishOutcome::Undeliverable);
+            }
             StagedExternalOutcome::Ineligible(reason) => {
                 return Ok(SiblingRecoveryPublishOutcome::Ineligible(reason));
             }
         };
+
+        // `marmot#574`: if `Lifetime.not_after` (`deliver_until`) already
+        // passed BEFORE first publication of this never-attempted Commit
+        // (e.g., while uploading an external ratchet tree), abandon the Commit
+        // and condemn any uploaded blob without publishing.
+        if self.session.staged_sibling_recovery_welcome_expired(
+            group_id,
+            &commit_id,
+            self.wall_clock.now(),
+        )? && let Some(pending) = effects.publish.iter().find_map(|work| match work {
+            PublishWork::GroupEvolution { pending, .. } => Some(*pending),
+            _ => None,
+        }) {
+            let rb = self.rollback_sealing_commit(pending).await?;
+            let rb_effects = self.publish_session_effects(rb).await?;
+            self.note_ratchet_tree_custody_changed();
+            return Ok(SiblingRecoveryPublishOutcome::RolledBackUnexposed {
+                effects: Box::new(rb_effects),
+            });
+        }
 
         match self.publish_session_effects(effects).await {
             Ok(published_effects) => match self.sibling_recovery_commit_status(&commit_id) {
@@ -374,16 +484,24 @@ where
         let initial = match initial {
             Ok(outcome) => outcome,
             Err(error) => {
-                if let Some(endpoints) = external_endpoints
-                    && matches!(
-                        error,
-                        SessionError::Engine(EngineError::Serialize(ref msg))
-                            if msg.contains("exceeds byte limit")
-                    )
-                {
-                    return self
-                        .stage_external_sibling_recovery_grant(target, endpoints, false)
-                        .await;
+                if matches!(
+                    error,
+                    SessionError::Engine(EngineError::Serialize(ref msg))
+                        if msg.contains("exceeds byte limit")
+                ) {
+                    if let Some(endpoints) = external_endpoints {
+                        return self
+                            .stage_external_sibling_recovery_grant(
+                                target,
+                                device_group_id,
+                                endpoints,
+                                false,
+                            )
+                            .await;
+                    }
+                    // Oversized inline `recovery_welcome` and external tree
+                    // unavailable: no Commit was staged or published.
+                    return Ok(StagedExternalOutcome::Undeliverable);
                 }
                 return Err(error.into());
             }
@@ -391,6 +509,9 @@ where
         let effects = match initial {
             SessionSiblingRecoveryStageOutcome::AlreadyConverged => {
                 return Ok(StagedExternalOutcome::AlreadyConverged);
+            }
+            SessionSiblingRecoveryStageOutcome::CorroborationLost => {
+                return Ok(StagedExternalOutcome::CorroborationLost);
             }
             SessionSiblingRecoveryStageOutcome::Ineligible(reason) => {
                 return Ok(StagedExternalOutcome::Ineligible(reason));
@@ -406,33 +527,56 @@ where
             )
             .into());
         };
-        if let Some(endpoints) = external_endpoints
-            && let Some(json_bytes) = self
-                .session
-                .staged_sibling_recovery_welcome_bytes(target.group_id, &commit_id)?
-        {
+        self.note_sealing_commit(pending);
+        let inline_json_bytes = match self.session.staged_sibling_recovery_welcome_bytes(
+            target.group_id,
+            &commit_id,
+            self.wall_clock.now(),
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let rollback = self.rollback_sealing_commit(pending).await?;
+                let _ = self.publish_session_effects(rollback).await;
+                return Err(error.into());
+            }
+        };
+        if let Some(json_bytes) = inline_json_bytes {
             let raw_equiv = json_bytes.saturating_mul(3) / 4;
-            let (needs_external_tree, inline_explicitly_admitted) = self
-                .evaluate_sibling_welcome_delivery(device_group_id, raw_equiv)
+            let (needs_external_tree, relay_oversized, inline_explicitly_admitted) = self
+                .evaluate_sibling_welcome_delivery_details(device_group_id, raw_equiv)
                 .await;
-            if needs_external_tree {
-                let rollback = self.session.publish_failed(pending).await?;
+            let exceeds_body_cap = json_bytes > MAX_SIBLING_RECOVERY_BODY_BYTES;
+            if let Some(endpoints) = external_endpoints {
+                if needs_external_tree || exceeds_body_cap {
+                    let rollback = self.rollback_sealing_commit(pending).await?;
+                    let _ = self.publish_session_effects(rollback).await?;
+                    return self
+                        .stage_external_sibling_recovery_grant(
+                            target,
+                            device_group_id,
+                            endpoints,
+                            inline_explicitly_admitted && !relay_oversized && !exceeds_body_cap,
+                        )
+                        .await;
+                }
+            } else if relay_oversized || exceeds_body_cap {
+                // Pre-publish deliverability (`marmot#574`): inline
+                // `recovery_welcome` exceeds the device group's delivery limit
+                // and external `0xf2e1` tree delivery is unavailable ->
+                // abandon the staged Commit BEFORE publishing so the
+                // requester's old leaf remains intact.
+                let rollback = self.rollback_sealing_commit(pending).await?;
                 let _ = self.publish_session_effects(rollback).await?;
-                return self
-                    .stage_external_sibling_recovery_grant(
-                        target,
-                        endpoints,
-                        inline_explicitly_admitted,
-                    )
-                    .await;
+                return Ok(StagedExternalOutcome::Undeliverable);
             }
         }
         Ok(StagedExternalOutcome::Ready { commit_id, effects })
     }
 
     /// Inspect the current durable status of a coordinator-staged `kind 479`
-    /// `RecoverMembers` commit so the app can confirm delta history or clear
-    /// withdrawn/failed commits without polling forever.
+    /// `RecoverMembers` commit so callers distinguish temporary deferral
+    /// (`Deferred`, within `max_rewind_commits`) from terminal invalidation
+    /// (`TerminallyInvalidated`, which waives coordinator cooldown).
     pub fn sibling_recovery_commit_status(
         &self,
         commit_id: &MessageId,
@@ -442,46 +586,51 @@ where
             .storage
             .outbound_fanout(commit_id)
             .map_err(SessionError::from)?;
-        match fanout.as_ref().map(OutboundFanout::mls_state) {
-            Some(FanoutMlsState::Pending(_)) => {
-                return Ok(SiblingRecoveryCommitStatus::Pending);
+        let unexposed = || {
+            fanout
+                .as_ref()
+                .is_none_or(|f| f.outcome().accepted_targets == 0)
+        };
+        // Check durable message state FIRST so a Commit that previously
+        // confirmed (`FanoutMlsState::Confirmed`) and later lost branch
+        // selection reports `Deferred` or `TerminallyInvalidated` rather than
+        // a stale `Confirmed`.
+        match self.session.stored_message_state(commit_id)? {
+            Some(MessageState::ConvergenceDeferred) => {
+                return Ok(SiblingRecoveryCommitStatus::Deferred);
             }
-            Some(FanoutMlsState::Confirmed) => {
+            Some(MessageState::EpochInvalidated) => {
+                return Ok(SiblingRecoveryCommitStatus::TerminallyInvalidated);
+            }
+            Some(MessageState::Failed) => {
+                return Ok(if unexposed() {
+                    SiblingRecoveryCommitStatus::RolledBackUnexposed
+                } else {
+                    SiblingRecoveryCommitStatus::TerminallyInvalidated
+                });
+            }
+            Some(MessageState::Processed) => {
                 return Ok(SiblingRecoveryCommitStatus::Confirmed);
-            }
-            Some(FanoutMlsState::RolledBack) => {
-                return Ok(
-                    if fanout
-                        .as_ref()
-                        .is_none_or(|f| f.outcome().accepted_targets == 0)
-                    {
-                        SiblingRecoveryCommitStatus::RolledBackUnexposed
-                    } else {
-                        SiblingRecoveryCommitStatus::FailedOrWithdrawn
-                    },
-                );
             }
             _ => {}
         }
-        if self.commit_withdrawn(commit_id)? {
-            return Ok(SiblingRecoveryCommitStatus::FailedOrWithdrawn);
-        }
-        match self.session.stored_message_state(commit_id)? {
-            Some(MessageState::Processed) => Ok(SiblingRecoveryCommitStatus::Confirmed),
-            // No active `OutboundFanout` remains and the commit is not
-            // `Processed`: `publish_failed` leaves the commit's stored row in
-            // `Sent` while retiring/rolling back its fanout, matching
-            // `reconcile_recovery_commit`.
-            _ => Ok(
-                if fanout
-                    .as_ref()
-                    .is_none_or(|f| f.outcome().accepted_targets == 0)
-                {
-                    SiblingRecoveryCommitStatus::RolledBackUnexposed
+        match fanout.as_ref().map(OutboundFanout::mls_state) {
+            Some(FanoutMlsState::Pending(_)) => Ok(SiblingRecoveryCommitStatus::Pending),
+            Some(FanoutMlsState::Confirmed) => Ok(SiblingRecoveryCommitStatus::Confirmed),
+            Some(FanoutMlsState::RolledBack) => Ok(if unexposed() {
+                SiblingRecoveryCommitStatus::RolledBackUnexposed
+            } else {
+                SiblingRecoveryCommitStatus::TerminallyInvalidated
+            }),
+            _ => {
+                if self.commit_withdrawn(commit_id)? {
+                    Ok(SiblingRecoveryCommitStatus::TerminallyInvalidated)
+                } else if unexposed() {
+                    Ok(SiblingRecoveryCommitStatus::RolledBackUnexposed)
                 } else {
-                    SiblingRecoveryCommitStatus::FailedOrWithdrawn
-                },
-            ),
+                    Ok(SiblingRecoveryCommitStatus::TerminallyInvalidated)
+                }
+            }
         }
     }
 
@@ -542,6 +691,53 @@ where
             .sibling_recovery_welcome_send_failed(id, carrier)?)
     }
 
+    /// Re-arm a previously delivered `kind 479` `recovery_welcome` for
+    /// heartbeat-driven resend (matching `kind 461` D35 semantics).
+    pub fn rearm_sibling_recovery_welcome(
+        &self,
+        id: &MessageId,
+        carrier: &[u8],
+        now: Timestamp,
+        roster: &DeviceRosterV1,
+    ) -> AccountResult<SiblingWelcomeResendOutcome> {
+        Ok(self
+            .session
+            .rearm_sibling_recovery_welcome(id, carrier, now, roster)?)
+    }
+
+    /// Whether a retained `kind 479` `recovery_welcome` resend obligation has
+    /// terminally ended at `now` (expired, terminally invalidated, or group
+    /// terminal/discarded).
+    pub fn sibling_recovery_welcome_resend_has_ended(
+        &self,
+        id: &MessageId,
+        now: Timestamp,
+    ) -> AccountResult<bool> {
+        Ok(self
+            .session
+            .sibling_recovery_welcome_resend_has_ended(id, now)?)
+    }
+
+    /// Reserve a generated `kind 479` `recovery_welcome` carrier's timestamp
+    /// and attach its engine association on the session connection before
+    /// external publication (for heartbeat-driven resends `>= 600s` later).
+    pub fn reserve_sibling_recovery_welcome_carrier(
+        &self,
+        id: &MessageId,
+        device_group: &GroupId,
+        target: &DeviceSlotId,
+        carrier: &[u8],
+        created_at: u64,
+    ) -> AccountResult<bool> {
+        Ok(self.session.reserve_sibling_recovery_welcome_carrier(
+            id,
+            device_group,
+            target,
+            carrier,
+            created_at,
+        )?)
+    }
+
     /// Build a requester-side `kind 479` `probe` plus its
     /// `(local_state_token, old_device_key_hash)`.
     pub fn build_sibling_recovery_probe(
@@ -582,10 +778,11 @@ where
     }
 
     /// Sign a `kind 479` sibling recovery `grant` for a usable or
-    /// `Unrecoverable` copy.
+    /// `Unrecoverable` copy, durably recording the active grant and enforcing
+    /// timeout supersession & retained public-pair rules (`marmot#574`).
     #[expect(
         clippy::too_many_arguments,
-        reason = "grant signing binds group, coordinator slot/key hash, request nonce, expiry, local branch token, and private KP"
+        reason = "grant signing binds group, coordinator slot/key hash, request nonce, expiry, local branch token, private KP, and grant options"
     )]
     pub fn sign_sibling_recovery_grant(
         &self,
@@ -596,6 +793,7 @@ where
         expires_at: u64,
         expected_local_state_token: &[u8; 32],
         key_package: &KeyPackage,
+        options: SiblingRecoveryGrantOptions,
     ) -> AccountResult<SiblingRecoveryMessage> {
         Ok(self.session.sign_sibling_recovery_grant(
             group_id,
@@ -605,13 +803,64 @@ where
             expires_at,
             expected_local_state_token,
             key_package,
+            options,
         )?)
     }
 
-    /// Non-consuming pre-fetch R9 ratchet-tree inspection for a `kind 479`
-    /// `recovery_welcome` carrying an external `ratchet_tree` reference.
-    pub fn inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
+    /// Return the durable active `kind 479` sibling recovery grant for
+    /// `group_id`, if any.
+    pub fn active_sibling_recovery_grant(
         &self,
+        group_id: &GroupId,
+    ) -> AccountResult<Option<ActiveSiblingRecoveryGrant>> {
+        Ok(self.session.active_sibling_recovery_grant(group_id)?)
+    }
+
+    /// Cancel an active `kind 479` sibling recovery grant without discarding
+    /// the chat copy or deleting private keys while `Lifetime.not_after` has
+    /// not passed (`marmot#574`).
+    pub fn cancel_sibling_recovery_grant(&mut self, group_id: &GroupId) -> AccountResult<bool> {
+        Ok(self.session.cancel_sibling_recovery_grant(group_id)?)
+    }
+
+    /// Discard an active `kind 479` sibling recovery grant and its unused
+    /// private keys, resolving post-grant `Disbanding`/`Leaving` gates per
+    /// Outcome (1) vs Outcome (3).
+    pub fn discard_sibling_recovery_grant(&mut self, group_id: &GroupId) -> AccountResult<bool> {
+        Ok(self.session.discard_sibling_recovery_grant(group_id)?)
+    }
+
+    /// Mark the active `kind 479` sibling recovery grant's probe baseline
+    /// broken (e.g., after a same-epoch local application send), forcing fresh
+    /// explicit confirmation on Welcome arrival without deleting keys.
+    pub fn invalidate_sibling_recovery_probe_baseline(
+        &mut self,
+        group_id: &GroupId,
+    ) -> AccountResult<bool> {
+        Ok(self
+            .session
+            .invalidate_sibling_recovery_probe_baseline(group_id)?)
+    }
+
+    /// Discard a withdrawn unconsumed held `kind 479` `recovery_welcome`
+    /// carrier without mutating chat state or discarding `active_grant` or its
+    /// private KeyPackage (`marmot#574`).
+    pub fn discard_withdrawn_sibling_recovery_welcome_carrier(
+        &mut self,
+        carrier_message_id: &MessageId,
+    ) -> AccountResult<bool> {
+        Ok(self
+            .session
+            .discard_withdrawn_sibling_recovery_welcome_carrier(carrier_message_id)?)
+    }
+
+    /// Pre-fetch R9 ratchet-tree inspection for a `kind 479` `recovery_welcome`
+    /// carrying an external `ratchet_tree` reference. Does not consume the
+    /// KeyPackage on `Ready` or `Hold`, while a `GateDecision::RefuseAndDiscard`
+    /// refusal discards the active grant, deletes its unused private
+    /// KeyPackage, and resolves any covered `Disbanding`/`Leaving` gate.
+    pub fn inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
+        &mut self,
         message_id: &MessageId,
         sender_slot: DeviceSlotId,
         welcome_envelope: &SiblingRecoveryMessage,

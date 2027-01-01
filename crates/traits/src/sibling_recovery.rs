@@ -58,6 +58,11 @@ pub const MAX_SIBLING_RECOVERY_KEY_PACKAGE_LIFETIME_SECS: u64 = 7_261_200;
 /// `SiblingRecoveryGrantTBS` (`features/sibling-recovery.md`).
 pub const SIBLING_RECOVERY_GRANT_TBS_DOMAIN: &[u8; 33] = b"marmot/sibling-recovery/grant/v1\0";
 
+/// Maximum public `(coordinator_key_hash, key_package_ref)` pairs carried
+/// forward across timeout supersessions of grants that retained the same chat
+/// leaf signing key (`marmot#574`).
+pub const MAX_RETAINED_SIBLING_RECOVERY_SUPERSEDED_PAIRS: usize = 32;
+
 /// Encode canonical `SiblingRecoveryGrantTBS` using the Marmot binary profile
 /// (QUIC varint length prefixes):
 ///
@@ -206,8 +211,99 @@ pub enum SiblingRecoveryStageOutcome {
     /// Requester's probed `(epoch, epoch_authenticator_hash)` already matches
     /// the coordinator's settled state; zero Commit and zero Welcome produced.
     AlreadyConverged,
+    /// Usable-copy offer reported `corroborated_by_other_account == true`, but
+    /// recomputing corroboration against the actual Commit parent yielded
+    /// `false`; refused without staging or publishing any Commit (`marmot#574`).
+    CorroborationLost,
     /// Coordinator is no longer eligible to serve this grant.
     Ineligible(SiblingRecoveryIneligibleReason),
+}
+
+/// Caller options when signing and persisting a requester-side `kind 479`
+/// sibling recovery `grant` (`marmot#574`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SiblingRecoveryGrantOptions {
+    /// `offer.corroborated_by_other_account` from the chosen offer.
+    pub offer_corroborated: bool,
+    /// Whether the user explicitly confirmed this grant before signing
+    /// (pre-confirmed usable-copy grant).
+    pub user_confirmed: bool,
+    /// Explicit caller confirmation to supersede an expired active grant that
+    /// retained the same chat leaf signing key (`retained_signer == true`).
+    pub confirm_supersede_retained_signer: bool,
+}
+
+/// Public `(coordinator_key_hash, key_package_ref)` pair carried forward from
+/// a superseded sibling recovery grant that retained the same
+/// `old_device_key_hash` for this chat (`marmot#574`).
+///
+/// Identifies a late Commit-first replacement for that superseded grant so the
+/// requester does not mistake it for an unrelated removal, while never
+/// authorizing installation of the superseded Welcome.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedSiblingRecoveryPair {
+    pub coordinator_key_hash: [u8; 32],
+    pub key_package_ref: Vec<u8>,
+}
+
+/// Durable requester-side active `kind 479` sibling recovery grant for one
+/// `group_id` (`marmot#574`, `mdk#5252`).
+///
+/// Persisted outside snapshots in `cgka_sibling_recovery_grants` (at most one
+/// row per `group_id`) until installation, `kp_not_after`, explicit local
+/// discard, explicit Welcome refusal, timeout supersession, or unrelated
+/// removal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSiblingRecoveryGrant {
+    pub group_id: GroupId,
+    pub request_id: [u8; 32],
+    pub requester_slot: DeviceSlotId,
+    pub coordinator_slot: DeviceSlotId,
+    pub coordinator_key_hash: [u8; 32],
+    pub old_device_key_hash: [u8; 32],
+    pub key_package_ref: Vec<u8>,
+    /// `Some(epoch)` for a usable (`Stable`) copy probe; `None` for an
+    /// `Unrecoverable` copy probe.
+    pub probe_epoch: Option<EpochId>,
+    /// SHA-256 of the requester's `epoch_authenticator` at probe time.
+    pub probe_local_state_token: [u8; 32],
+    /// Whether the copy was `Unrecoverable` at probe time.
+    pub probe_unrecoverable: bool,
+    /// `grant.expires_at` (coordinator staging deadline and timeout
+    /// supersession threshold; never rejects a valid late Welcome).
+    pub grant_expires_at: u64,
+    /// `grant.key_package`'s `Lifetime.not_after` (authoritative Welcome
+    /// install and private-key retention deadline).
+    pub kp_not_after: u64,
+    /// Whether `grant.key_package` retained `old_device_key_hash`'s signing key.
+    pub retained_signer: bool,
+    /// `offer.corroborated_by_other_account` from the chosen offer.
+    pub offer_corroborated: bool,
+    /// Whether the user explicitly confirmed this grant before signing.
+    pub user_confirmed: bool,
+    /// Whether the user cancelled this grant without discarding the chat copy.
+    /// Private keys stay intact until `kp_not_after` and fresh confirmation is
+    /// required if `recovery_welcome` arrives.
+    pub cancelled: bool,
+    /// True once Commit-first delivery applied the selected atomic replacement
+    /// Commit matching this active grant's `(coordinator_key_hash, key_package_ref)`.
+    pub covered_by_active_commit: bool,
+    /// True once Commit-first delivery applied a selected atomic replacement
+    /// Commit matching one of `retained_superseded_pairs`.
+    pub covered_by_retained_pair: bool,
+    /// True once a matching `recovery_welcome` for this active grant was
+    /// observed and held (`PendingSettlement`) while the local copy was
+    /// unsettled, so timeout supersession remains refused across settlement
+    /// and restart (`marmot#574`).
+    #[serde(default)]
+    pub matching_welcome_observed: bool,
+    /// True while no intervening change broke the probe baseline outside the
+    /// Commit-first active-grant exception.
+    pub baseline_intact: bool,
+    /// Carried-forward public pairs from superseded grants that retained the
+    /// same `old_device_key_hash` for this chat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_superseded_pairs: Vec<RetainedSiblingRecoveryPair>,
 }
 
 /// Requester-side expectation for an outstanding self-signed sibling recovery
@@ -252,6 +348,10 @@ pub enum SiblingRecoveryJoinOutcome {
         welcome_id: MessageId,
         local_state_token: [u8; 32],
     },
+    /// Copy is currently `PendingPublish`, `Merging`, or `Recovering`: held
+    /// without mutating state, consuming `grant.key_package`, or discarding
+    /// `active_grant`, ready to retry once settled (`marmot#574`).
+    PendingSettlement { group_id: GroupId },
 }
 
 #[cfg(test)]

@@ -41,8 +41,8 @@ use cgka_traits::storage::{
     MemberValidationCacheStorage, MessageStorage, MlsStorageError, OpenMlsContentFilter,
     OutboundFanoutStorage, OutboundIntentStorage, OwnCommitIntent, PrivateKeyPackageStorage,
     QueuedOutboundIntent, RatchetTreeCustodyStorage, RosterRevision, RosterTagKey,
-    RosterTagKeyStorage, SiblingAdd, SiblingAddStorage, StorageError, StorageProvider,
-    StorageResult, StoredKeyPackageBundle, TransportGroupRoute, WelcomeStorage,
+    RosterTagKeyStorage, SiblingAdd, SiblingAddStorage, SiblingRecoveryGrantStorage, StorageError,
+    StorageProvider, StorageResult, StoredKeyPackageBundle, TransportGroupRoute, WelcomeStorage,
 };
 use cgka_traits::transport::Timestamp;
 use cgka_traits::transport_adapter::OutboundFanout;
@@ -1691,6 +1691,77 @@ struct OverlaySiblingAddState {
 
 type OverlaySiblingAdd<'a, S> = SubstoreOverlay<'a, S, OverlaySiblingAddState>;
 
+#[derive(Clone, Default)]
+struct OverlaySiblingRecoveryGrantState {
+    grants: HashMap<GroupId, Option<cgka_traits::sibling_recovery::ActiveSiblingRecoveryGrant>>,
+}
+
+type OverlaySiblingRecoveryGrant<'a, S> = SubstoreOverlay<'a, S, OverlaySiblingRecoveryGrantState>;
+
+impl<S: StorageProvider> OverlaySiblingRecoveryGrant<'_, S> {
+    fn base_store(&self) -> &dyn SiblingRecoveryGrantStorage {
+        self.base
+            .sibling_recovery_grant_storage()
+            .expect("OverlaySiblingRecoveryGrant constructed only when base has sibling_recovery_grant_storage")
+    }
+}
+
+impl<S: StorageProvider> SiblingRecoveryGrantStorage for OverlaySiblingRecoveryGrant<'_, S> {
+    fn put_active_sibling_recovery_grant(
+        &self,
+        grant: &cgka_traits::sibling_recovery::ActiveSiblingRecoveryGrant,
+    ) -> StorageResult<()> {
+        self.lock_state()
+            .grants
+            .insert(grant.group_id.clone(), Some(grant.clone()));
+        Ok(())
+    }
+
+    fn active_sibling_recovery_grant(
+        &self,
+        group_id: &GroupId,
+    ) -> StorageResult<Option<cgka_traits::sibling_recovery::ActiveSiblingRecoveryGrant>> {
+        if let Some(entry) = self.lock_state().grants.get(group_id) {
+            return Ok(entry.clone());
+        }
+        self.base_store().active_sibling_recovery_grant(group_id)
+    }
+
+    fn list_active_sibling_recovery_grants(
+        &self,
+    ) -> StorageResult<Vec<cgka_traits::sibling_recovery::ActiveSiblingRecoveryGrant>> {
+        let overrides = self.lock_state().grants.clone();
+        if overrides.is_empty() {
+            return self.base_store().list_active_sibling_recovery_grants();
+        }
+        let mut by_group: HashMap<
+            GroupId,
+            cgka_traits::sibling_recovery::ActiveSiblingRecoveryGrant,
+        > = self
+            .base_store()
+            .list_active_sibling_recovery_grants()?
+            .into_iter()
+            .map(|g| (g.group_id.clone(), g))
+            .collect();
+        for (gid, val) in overrides {
+            match val {
+                Some(grant) => {
+                    by_group.insert(gid, grant);
+                }
+                None => {
+                    by_group.remove(&gid);
+                }
+            }
+        }
+        Ok(by_group.into_values().collect())
+    }
+
+    fn delete_active_sibling_recovery_grant(&self, group_id: &GroupId) -> StorageResult<()> {
+        self.lock_state().grants.insert(group_id.clone(), None);
+        Ok(())
+    }
+}
+
 impl<S: StorageProvider> OverlaySiblingAdd<'_, S> {
     fn base_store(&self) -> &dyn SiblingAddStorage {
         self.base
@@ -1840,6 +1911,7 @@ struct FullOverlayCheckpoint<M> {
     private_kp: Option<OverlayPrivateKeyPackageState>,
     roster_tag_keys: Option<OverlayRosterTagKeyState>,
     sibling_adds: Option<OverlaySiblingAddState>,
+    sibling_recovery_grants: Option<OverlaySiblingRecoveryGrantState>,
 }
 
 /// In-memory copy-on-write overlay over a backing [`StorageProvider`].
@@ -1855,6 +1927,7 @@ pub(crate) struct OverlayStorage<'a, S: StorageProvider> {
     private_kp: Option<OverlayPrivateKeyPackage<'a, S>>,
     roster_tag_keys: Option<OverlayRosterTagKey<'a, S>>,
     sibling_adds: Option<OverlaySiblingAdd<'a, S>>,
+    sibling_recovery_grants: Option<OverlaySiblingRecoveryGrant<'a, S>>,
 }
 
 /// Puts an overlay back to where it was, unless `saved` is taken out.
@@ -1899,6 +1972,9 @@ impl<'a, S: StorageProvider> OverlayStorage<'a, S> {
             sibling_adds: base
                 .sibling_add_storage()
                 .map(|_| OverlaySiblingAdd::new(base)),
+            sibling_recovery_grants: base
+                .sibling_recovery_grant_storage()
+                .map(|_| OverlaySiblingRecoveryGrant::new(base)),
         }
     }
 
@@ -1947,6 +2023,10 @@ impl<'a, S: StorageProvider> OverlayStorage<'a, S> {
                 .as_ref()
                 .map(|r| r.lock_state().clone()),
             sibling_adds: self.sibling_adds.as_ref().map(|s| s.lock_state().clone()),
+            sibling_recovery_grants: self
+                .sibling_recovery_grants
+                .as_ref()
+                .map(|g| g.lock_state().clone()),
         }
     }
 
@@ -1965,6 +2045,12 @@ impl<'a, S: StorageProvider> OverlayStorage<'a, S> {
         }
         if let (Some(s), Some(saved)) = (&self.sibling_adds, checkpoint.sibling_adds) {
             *s.lock_state() = saved;
+        }
+        if let (Some(g), Some(saved)) = (
+            &self.sibling_recovery_grants,
+            checkpoint.sibling_recovery_grants,
+        ) {
+            *g.lock_state() = saved;
         }
     }
 
@@ -4068,6 +4154,12 @@ impl<'a, S: StorageProvider> StorageProvider for OverlayStorage<'a, S> {
         self.sibling_adds
             .as_ref()
             .map(|s| s as &dyn SiblingAddStorage)
+    }
+
+    fn sibling_recovery_grant_storage(&self) -> Option<&dyn SiblingRecoveryGrantStorage> {
+        self.sibling_recovery_grants
+            .as_ref()
+            .map(|g| g as &dyn SiblingRecoveryGrantStorage)
     }
 
     fn with_transaction<T, E, F>(&self, f: F) -> Result<T, E>

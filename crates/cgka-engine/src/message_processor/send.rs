@@ -1596,6 +1596,9 @@ impl<S: StorageProvider> Engine<S> {
             Err(e) => return Err(e),
         };
         if !crate::identity::local_copy_is_member(&group, self.identity.self_id()) {
+            if self.has_live_covered_sibling_recovery_grant_in(self.storage.as_ref(), group_id)? {
+                return Ok(LeaveRedrive::Idle);
+            }
             self.clear_leave_request_state(group_id)?;
             return Ok(LeaveRedrive::Idle);
         }

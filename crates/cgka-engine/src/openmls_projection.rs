@@ -366,6 +366,9 @@ struct OpenMlsReplayOutput {
     /// Durable `ReInit` and device-roster departure state tracked during
     /// canonical replay; `None` for candidate probes.
     final_group_state: Option<ReplayedGroupRecordState>,
+    /// Commit-first removal evidence captured on canonical apply when the
+    /// selected Commit removed the local leaf (`marmot#574`).
+    self_removal_evidence: Option<crate::sibling_recovery::SelfRemovalCommitEvidence>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -397,6 +400,7 @@ pub(crate) struct OpenMlsApplyOutput {
     pub(crate) observations: Vec<OpenMlsReplayObservation>,
     pub(crate) group_changes: Vec<AppliedGroupChanges>,
     pub(crate) roster_tag_keys: Vec<RosterTagSighting>,
+    pub(crate) self_removal_evidence: Option<crate::sibling_recovery::SelfRemovalCommitEvidence>,
 }
 
 #[derive(Debug)]
@@ -2938,6 +2942,7 @@ pub(crate) fn apply_openmls_canonicalization_result_with_profile_policy<S: Stora
             observations: output.observations,
             group_changes: output.group_changes,
             roster_tag_keys: output.roster_tag_keys,
+            self_removal_evidence: output.self_removal_evidence,
         })
     })
 }
@@ -3986,6 +3991,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
     let mut group_changes = Vec::new();
     let mut roster_tag_keys = Vec::new();
     let mut disband_former_members = None;
+    let mut self_removal_evidence = None;
     let mut epoch_record_dirty = false;
     let mut tracked_reinit_state = if retain_replayed_anchors.is_some() {
         let group = storage.get_group(group_id)?;
@@ -4567,6 +4573,14 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                     self_removed_slots
                         .extend(context.proposal_slots(&mls_group, staged.queued_proposals()));
                 }
+                if retain_replayed_anchors.is_some() && staged_self_removed && !is_reinit_commit {
+                    self_removal_evidence = Some(capture_self_removal_commit_evidence(
+                        &mls_group,
+                        &staged,
+                        committer_index,
+                        sender,
+                    ));
+                }
                 mls_group
                     .merge_staged_commit(&provider, *staged)
                     .map_err(|error| match error {
@@ -4813,6 +4827,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
         final_group_state: tracked_reinit_state
             .as_ref()
             .map(ReplayedGroupRecordState::from_group),
+        self_removal_evidence,
     };
     if let Some(max_rewind) = retain_replayed_anchors {
         update_group_record_from_replay(
@@ -4848,6 +4863,7 @@ fn retain_epoch_anchor_before_advance<S: StorageProvider>(
             epoch_authenticators: BTreeMap::new(),
             roster_tag_keys: Vec::new(),
             final_group_state: tracked_reinit_state.map(ReplayedGroupRecordState::from_group),
+            self_removal_evidence: None,
         };
         update_group_record_from_replay(
             storage,
@@ -4861,6 +4877,81 @@ fn retain_epoch_anchor_before_advance<S: StorageProvider>(
     }
     retain_current_group_epoch_snapshot(storage, group_id, pre_epoch, max_rewind)?;
     Ok(())
+}
+
+/// Inspect a `StagedCommit` that removes our local leaf right before
+/// `merge_staged_commit` to capture `marmot#574` Commit-first evidence:
+/// whether it is an exact atomic by-value `Remove(own_leaf) + Add(kp)` by
+/// another leaf of this account whose `UpdatePath` preserves its signature key,
+/// plus the immediate parent's `epoch_authenticator` hash.
+fn capture_self_removal_commit_evidence(
+    parent_group: &MlsGroup,
+    staged: &openmls::group::StagedCommit,
+    committer_index: openmls::prelude::LeafNodeIndex,
+    committer_id: &MemberId,
+) -> crate::sibling_recovery::SelfRemovalCommitEvidence {
+    use openmls::messages::proposals::Proposal;
+    use openmls::prelude::ProposalOrRefType;
+    use sha2::{Digest, Sha256};
+
+    let parent_epoch_authenticator_hash: [u8; 32] =
+        Sha256::digest(parent_group.epoch_authenticator().as_slice()).into();
+    let own_index = parent_group.own_leaf_index();
+    let own_account = parent_group
+        .own_leaf_node()
+        .and_then(|leaf| crate::identity::validated_member_id_of_leaf(leaf).ok());
+    let committer_parent_sig_key = parent_group
+        .public_group()
+        .leaf(committer_index)
+        .map(|leaf| leaf.signature_key().as_slice());
+
+    let atomic_replacement = (|| -> Option<([u8; 32], Vec<u8>)> {
+        if committer_index == own_index || own_account.as_ref() != Some(committer_id) {
+            return None;
+        }
+        let parent_key = committer_parent_sig_key?;
+        if let Some(up_leaf) = staged.update_path_leaf_node()
+            && up_leaf.signature_key().as_slice() != parent_key
+        {
+            return None;
+        }
+        let mut total = 0usize;
+        let mut removed_own = false;
+        let mut added_kp_ref: Option<Vec<u8>> = None;
+        for queued in staged.queued_proposals() {
+            total += 1;
+            if total > 2 || queued.proposal_or_ref_type() != ProposalOrRefType::Proposal {
+                return None;
+            }
+            match queued.proposal() {
+                Proposal::Remove(rem) if rem.removed() == own_index => {
+                    if removed_own {
+                        return None;
+                    }
+                    removed_own = true;
+                }
+                Proposal::Add(add) => {
+                    if added_kp_ref.is_some() {
+                        return None;
+                    }
+                    let kp_ref = crate::key_package::key_package_ref(add.key_package()).ok()?;
+                    added_kp_ref = Some(kp_ref.as_slice().to_vec());
+                }
+                _ => return None,
+            }
+        }
+        if total != 2 || !removed_own {
+            return None;
+        }
+        let kp_ref = added_kp_ref?;
+        let committer_key_hash: [u8; 32] = Sha256::digest(parent_key).into();
+        Some((committer_key_hash, kp_ref))
+    })();
+
+    crate::sibling_recovery::SelfRemovalCommitEvidence {
+        atomic_replacement,
+        parent_epoch_authenticator_hash,
+    }
 }
 
 fn marmot_members(group: &MlsGroup) -> Vec<Member> {

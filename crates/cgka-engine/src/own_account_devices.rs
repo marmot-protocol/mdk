@@ -902,8 +902,8 @@ impl<S: StorageProvider> Engine<S> {
     /// fanout remain intact for ordinary settlement. The caller composes this
     /// with its trust/debt transaction, including old delivered-Welcome repair
     /// timing.
-    pub fn retire_sibling_welcome_deliveries(&self) -> Result<(), EngineError> {
-        self.storage.with_transaction(|store| {
+    pub fn retire_sibling_welcome_deliveries(&mut self) -> Result<(), EngineError> {
+        let cleared_leaving_groups = self.storage.with_transaction(|store| {
             for group in store.list_groups()? {
                 // Made also deletes the old resend timing rows, so Processed
                 // Welcomes cannot be re-owed through the host repair path.
@@ -929,10 +929,20 @@ impl<S: StorageProvider> Engine<S> {
                     self.update_stored_message_state(&id, MessageState::Failed)?;
                 }
             }
-            // Also discard every reserved `SiblingRecovery` private KeyPackage
-            // across all slots (including recovery-only slots invisible to
-            // `issued_private_key_packages()`), so no pre-cut recovery key
-            // remains usable after a device-group trust cut.
+            // Also discard every active sibling recovery grant (resolving any
+            // covered Disbanding/Leaving gates) and every reserved
+            // `SiblingRecovery` private KeyPackage across all slots (including
+            // recovery-only slots invisible to `issued_private_key_packages()`),
+            // so no pre-cut recovery key remains usable after a device-group
+            // trust cut.
+            let mut cleared_leaving_groups = Vec::new();
+            if let Some(grant_store) = store.sibling_recovery_grant_storage() {
+                for grant in grant_store.list_active_sibling_recovery_grants()? {
+                    if Self::discard_sibling_recovery_grant_in(store, &grant.group_id)? {
+                        cleared_leaving_groups.push(grant.group_id);
+                    }
+                }
+            }
             if let Some(private) = store.private_key_package_storage() {
                 for record in private.list_issued_private_key_packages()? {
                     if matches!(
@@ -943,8 +953,13 @@ impl<S: StorageProvider> Engine<S> {
                     }
                 }
             }
-            Ok::<_, EngineError>(())
-        })
+            Ok::<_, EngineError>(cleared_leaving_groups)
+        })?;
+        for group_id in cleared_leaving_groups {
+            self.leave_requests.remove(&group_id);
+            self.leaving_groups.remove(&group_id);
+        }
+        Ok(())
     }
 
     /// Re-owe an already published sibling Welcome after the host's durable

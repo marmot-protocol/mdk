@@ -77,7 +77,9 @@ pub use cgka_engine::reinit::{
     KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST,
     reinit_tombstone_encrypted_media_v2_blossom_endpoints,
 };
-pub use cgka_engine::{is_post_quantum_ciphersuite_id, known_secondary_ciphersuite_ids};
+pub use cgka_engine::{
+    is_post_quantum_ciphersuite_id, known_secondary_ciphersuite_ids, sibling_recovery_welcome_id,
+};
 pub use cgka_traits::peeler::WelcomeReceivePolicy;
 pub use session::{
     AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3ClassicalSigner,
@@ -92,11 +94,13 @@ pub use session::{
     encrypt_ratchet_tree_blob, key_package_metadata, padded_len, private_key_package_metadata,
 };
 pub use session::{
-    ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_BODY_BYTES,
-    MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES, SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS,
-    SIBLING_RECOVERY_MAX_SEND_TTL_SECS, SIBLING_RECOVERY_WELCOME_SOURCE,
-    SIBLING_RECOVERY_WIRE_VERSION, SiblingRecoveryGrant, SiblingRecoveryIneligibleReason,
-    SiblingRecoveryJoinOutcome, SiblingRecoveryMessage, SiblingRecoveryOffer, SiblingRecoveryProbe,
+    ActiveSiblingRecoveryGrant, ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY,
+    MAX_RETAINED_SIBLING_RECOVERY_SUPERSEDED_PAIRS, MAX_SIBLING_RECOVERY_BODY_BYTES,
+    MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES, RetainedSiblingRecoveryPair,
+    SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS, SIBLING_RECOVERY_MAX_SEND_TTL_SECS,
+    SIBLING_RECOVERY_WELCOME_SOURCE, SIBLING_RECOVERY_WIRE_VERSION, SiblingRecoveryGrant,
+    SiblingRecoveryGrantOptions, SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome,
+    SiblingRecoveryMessage, SiblingRecoveryOffer, SiblingRecoveryProbe,
     SiblingRecoveryProbeEvaluation, SiblingRecoveryProbeTip, SiblingRecoveryStageOutcome,
     SiblingRecoveryWelcome,
 };

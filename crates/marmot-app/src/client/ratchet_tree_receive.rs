@@ -1407,12 +1407,18 @@ impl AppClient {
                     )
                     .await;
                 return match join_result {
+                    Ok(SiblingRecoveryJoinOutcome::PendingSettlement { .. }) => {
+                        self.reconcile_rejoin_offer_changes(offers_before)?;
+                        self.device_group_work_changed = true;
+                        Ok(SiblingV4Disposition::Held)
+                    }
                     Ok(outcome) => {
                         let installed =
                             matches!(outcome, SiblingRecoveryJoinOutcome::Installed { .. });
                         self.settle_sibling_recovery_join_outcome(
                             &expected_grant.group_id,
                             episode,
+                            &effective_grant,
                             outcome,
                             offers_before,
                         )
@@ -1519,7 +1525,7 @@ impl AppClient {
     }
 
     fn inspect_held_payload(
-        &self,
+        &mut self,
         storage: &SqliteAppStorage,
         row: &HeldRatchetTreeWelcome,
         payload: &HeldRatchetTreePayload,
@@ -2331,12 +2337,18 @@ impl AppClient {
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
                     return Ok(false);
                 };
-                let Some(mut effective_grant) =
-                    super::sibling_recovery::expected_grant_from_episode(
-                        &expected_grant.group_id,
-                        &episode,
-                        expected_grant.requester_slot,
-                    )
+                let SiblingRecoveryMessage::RecoveryWelcome(ref rw) = envelope else {
+                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    return Ok(false);
+                };
+                let Some(mut effective_grant) = self.expected_grant_for_recovery_welcome(
+                    &expected_grant.group_id,
+                    &episode,
+                    expected_grant.requester_slot,
+                    rw.request_id,
+                    sender_slot,
+                    &rw.key_package_ref,
+                )?
                 else {
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
                     return Ok(false);
@@ -2368,11 +2380,23 @@ impl AppClient {
                     )
                     .await;
                 match join {
+                    Ok(SiblingRecoveryJoinOutcome::PendingSettlement { .. }) => {
+                        self.reconcile_rejoin_offer_changes(offers_before)?;
+                        let now = self.wall_now_seconds();
+                        let _ = storage.record_held_ratchet_tree_attempt(
+                            &row.delivery_id_hex,
+                            row.attempts.saturating_add(1),
+                            now.saturating_add(5),
+                        )?;
+                        self.note_ratchet_tree_fetch_changed();
+                        Ok(false)
+                    }
                     Ok(outcome) => {
                         let installed = self
                             .settle_sibling_recovery_join_outcome(
                                 &effective_grant.group_id,
                                 &mut episode,
+                                &effective_grant,
                                 outcome,
                                 offers_before,
                             )
@@ -2432,7 +2456,7 @@ impl AppClient {
     }
 
     fn is_held_payload_still_applicable(
-        &self,
+        &mut self,
         storage: &SqliteAppStorage,
         row: &HeldRatchetTreeWelcome,
         payload: &HeldRatchetTreePayload,

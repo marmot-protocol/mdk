@@ -15,7 +15,9 @@ use crate::engine::Engine;
 pub use crate::group_lifecycle::SIBLING_RECOVERY_WELCOME_SOURCE;
 use crate::group_lifecycle::{RatchetTreeFetchInspection, WelcomeRoute};
 use crate::key_package::{key_package_device_tag_claim, key_package_ref};
-use crate::own_account_devices::{OwedSiblingWelcome, SiblingWelcomeOriginState};
+use crate::own_account_devices::{
+    OwedSiblingWelcome, SiblingWelcomeOriginState, SiblingWelcomeResendOutcome,
+};
 use crate::private_key_packages::private_storage;
 use crate::reinit::{decode_base64_standard, encode_base64_standard};
 use cgka_traits::app_components::{
@@ -32,18 +34,21 @@ use cgka_traits::ratchet_tree_reference::{
     OutboundRatchetTreeMode, RatchetTreeLocator, RatchetTreeReference,
 };
 pub use cgka_traits::sibling_recovery::{
-    ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_BODY_BYTES,
+    ActiveSiblingRecoveryGrant, ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY,
+    MAX_RETAINED_SIBLING_RECOVERY_SUPERSEDED_PAIRS, MAX_SIBLING_RECOVERY_BODY_BYTES,
     MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES, MAX_SIBLING_RECOVERY_GROUP_ID_BYTES,
     MAX_SIBLING_RECOVERY_JSON_INTEGER, MAX_SIBLING_RECOVERY_KEY_PACKAGE_BYTES,
-    MAX_SIBLING_RECOVERY_KEY_PACKAGE_LIFETIME_SECS, SIBLING_RECOVERY_GRANT_TBS_DOMAIN,
-    SIBLING_RECOVERY_KEY_PACKAGE_MIN_MARGIN_SECS, SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS,
-    SIBLING_RECOVERY_MAX_SEND_TTL_SECS, SIBLING_RECOVERY_WIRE_VERSION,
-    SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome, SiblingRecoveryProbeEvaluation,
-    SiblingRecoveryStageOutcome, sibling_recovery_grant_tbs,
+    MAX_SIBLING_RECOVERY_KEY_PACKAGE_LIFETIME_SECS, RetainedSiblingRecoveryPair,
+    SIBLING_RECOVERY_GRANT_TBS_DOMAIN, SIBLING_RECOVERY_KEY_PACKAGE_MIN_MARGIN_SECS,
+    SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS, SIBLING_RECOVERY_MAX_SEND_TTL_SECS,
+    SIBLING_RECOVERY_WIRE_VERSION, SiblingRecoveryGrantOptions, SiblingRecoveryIneligibleReason,
+    SiblingRecoveryJoinOutcome, SiblingRecoveryProbeEvaluation, SiblingRecoveryStageOutcome,
+    sibling_recovery_grant_tbs,
 };
 use cgka_traits::storage::{
-    IssuedPrivateKeyPackage, OpenMlsContentFilter, PrivateKeyPackageKind,
-    ROSTER_TAG_KEY_RETENTION_SECS, StorageError, StorageProvider,
+    DisbandFailureReason, DisbandRequestStatus, IssuedPrivateKeyPackage, OpenMlsContentFilter,
+    PrivateKeyPackageKind, ROSTER_TAG_KEY_RETENTION_SECS, SiblingRecoveryGrantStorage,
+    StorageError, StorageProvider,
 };
 use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::{EpochId, GroupId, MessageId};
@@ -104,9 +109,10 @@ pub(crate) fn sibling_recovery_welcome_row_id(
 /// `TransportMessage.payload` with `source = SIBLING_RECOVERY_WELCOME_SOURCE`)
 /// when a `kind 479` `recovery_welcome` lands in `AwaitingConfirmation`.
 ///
-/// Bumped to `VERSION = 2` for `marmot#574` so any pre-`#574` v1 stored offers
-/// decode cleanly as invalid and are retired on reopen without panicking or
-/// quarantining the group.
+/// Bumped to `VERSION = 3` for `marmot#574` Wave 2A to separate
+/// `grant_expires_at` from `kp_not_after` (Welcome install eligibility) and
+/// carry `offer_corroborated`, so any older stored offers decode cleanly as
+/// invalid and are retired on reopen without panicking or quarantining.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StoredSiblingRecoveryOffer {
@@ -118,14 +124,16 @@ pub(crate) struct StoredSiblingRecoveryOffer {
     pub(crate) old_device_key_hash: [u8; 32],
     pub(crate) key_package_ref: Vec<u8>,
     pub(crate) local_state_token: [u8; 32],
-    pub(crate) expires_at: u64,
+    pub(crate) grant_expires_at: u64,
+    pub(crate) kp_not_after: u64,
+    pub(crate) offer_corroborated: bool,
     pub(crate) corroborated_by_other_account: bool,
     pub(crate) welcome: Vec<u8>,
     pub(crate) ratchet_tree: Option<RatchetTreeReference>,
 }
 
 impl StoredSiblingRecoveryOffer {
-    pub(crate) const VERSION: u8 = 2;
+    pub(crate) const VERSION: u8 = 3;
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>, EngineError> {
         serde_json::to_vec(self).map_err(|_| {
@@ -136,7 +144,7 @@ impl StoredSiblingRecoveryOffer {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, EngineError> {
         let offer: Self = serde_json::from_slice(bytes)
             .map_err(|_| EngineError::Serialize("invalid stored sibling recovery offer".into()))?;
-        if offer.version != Self::VERSION || offer.expires_at == 0 {
+        if offer.version != Self::VERSION || offer.kp_not_after == 0 {
             return Err(EngineError::Serialize(
                 "invalid stored sibling recovery offer version or expiry".into(),
             ));
@@ -148,6 +156,42 @@ impl StoredSiblingRecoveryOffer {
         }
         Ok(offer)
     }
+}
+
+/// Evidence captured from the selected Commit that removed the local leaf,
+/// used to classify Commit-first delivery as covered by the active grant,
+/// covered by a carried-forward superseded public pair, or unrelated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SelfRemovalCommitEvidence {
+    /// `Some((committer_sig_key_hash, added_kp_ref))` iff the Commit carried
+    /// by value exactly two proposals — one `Remove(own_leaf)` and one
+    /// `Add(kp)` — authored by another leaf of this same account whose
+    /// `UpdatePath` (if present) preserved its signature key.
+    pub(crate) atomic_replacement: Option<([u8; 32], Vec<u8>)>,
+    /// `SHA-256` of `epoch_authenticator` on the Commit's immediate parent state.
+    pub(crate) parent_epoch_authenticator_hash: [u8; 32],
+}
+
+/// Classification of a local-leaf removal against any active sibling recovery
+/// grant (`marmot#574` Commit-first delivery).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SiblingRecoveryRemovalDisposition {
+    /// Removal matched the active grant or a carried-forward retained pair:
+    /// keep `active_grant`, its private keys, and any active `Disbanding` /
+    /// `Leaving` gates across restarts and `grant.expires_at`.
+    Covered,
+    /// Unrelated removal (or no active grant / expired grant): discard any
+    /// active grant and unused private recovery keys, and proceed with normal
+    /// terminal removal cleanup.
+    Unrelated,
+}
+
+pub(crate) fn grant_storage<S: StorageProvider>(
+    storage: &S,
+) -> Result<&dyn SiblingRecoveryGrantStorage, EngineError> {
+    storage
+        .sibling_recovery_grant_storage()
+        .ok_or_else(|| EngineError::Backend("sibling recovery grant storage is unavailable".into()))
 }
 
 /// Non-null `(epoch, epoch_authenticator_hash)` pair carried by a `probe` from
@@ -995,7 +1039,7 @@ impl SiblingRecoveryMessage {
 /// Distinct synthetic message id derived from the `kind 479` device-group
 /// carrier message id so it collides with neither the device-group message nor
 /// `kind 461`'s `sibling_welcome_id`.
-pub(crate) fn sibling_recovery_welcome_id(message_id: &MessageId) -> MessageId {
+pub fn sibling_recovery_welcome_id(message_id: &MessageId) -> MessageId {
     let mut hasher = Sha256::new();
     hasher.update(b"marmot sibling recovery welcome v1");
     hasher.update(message_id.as_slice());
@@ -1019,6 +1063,18 @@ struct ResolvedRequesterLeaf {
     coordinator_key_hash: [u8; 32],
     tag_ciphersuite: Ciphersuite,
     own_slot: DeviceSlotId,
+}
+
+struct ProceedGate {
+    grant: ActiveSiblingRecoveryGrant,
+    live_token: [u8; 32],
+    route: WelcomeRoute,
+}
+
+enum GateDecision {
+    Proceed(Box<ProceedGate>),
+    Hold,
+    RefuseAndDiscard(EngineError),
 }
 
 // ── Engine coordinator & requester helpers ──────────────────────────────────
@@ -1471,7 +1527,7 @@ impl<S: StorageProvider> Engine<S> {
 
         // Recompute corroboration on the actual Commit parent. If a usable-copy
         // offer reported `true` and the parent no longer qualifies, refuse
-        // without staging or publishing.
+        // cleanly with `CorroborationLost` without staging or publishing.
         let corroborated_by_other_account = self.has_other_account_activity_for_probe(
             group_id,
             &mls_group,
@@ -1479,9 +1535,7 @@ impl<S: StorageProvider> Engine<S> {
             probe_tip.map(|tip| tip.epoch),
         )?;
         if probe_tip.is_some() && offer_corroborated && !corroborated_by_other_account {
-            return Err(EngineError::GroupRecoverySourceMismatch {
-                group_id: group_id.clone(),
-            });
+            return Ok(SiblingRecoveryStageOutcome::CorroborationLost);
         }
 
         // Enforce valid `0x8004` routing relays (`1..=16` valid URLs) BEFORE
@@ -1520,12 +1574,61 @@ impl<S: StorageProvider> Engine<S> {
         Ok(SiblingRecoveryStageOutcome::Staged(Box::new(send_result)))
     }
 
+    /// Whether a staged `kind 479` `StagedSiblingRecoveryWelcome` for
+    /// `(group_id, commit_id)` has reached its `Lifetime.not_after`
+    /// (`deliver_until`) before first publication (`marmot#574`).
+    pub fn staged_sibling_recovery_welcome_expired(
+        &self,
+        group_id: &GroupId,
+        commit_id: &MessageId,
+        now: Timestamp,
+    ) -> Result<bool, EngineError> {
+        for record in self.storage.list_openmls_messages_in_states(
+            group_id,
+            &[MessageState::Sent],
+            EpochId(0),
+            OpenMlsContentFilter::NoOpenMlsMessage,
+        )? {
+            if let Ok(StoredMessagePayload::StagedSiblingRecoveryWelcome {
+                origin_commit_id,
+                deliver_until,
+                ..
+            }) = StoredMessagePayload::decode(&record.payload)
+                && &origin_commit_id == commit_id
+            {
+                return Ok(now >= deliver_until);
+            }
+        }
+        Ok(false)
+    }
+
+    fn condemn_recovery_welcome_blob_if_present(
+        &self,
+        group_id: &GroupId,
+        origin: &SiblingWelcomeOrigin,
+        reason: &str,
+        now: Timestamp,
+    ) -> Result<(), EngineError> {
+        if let SiblingWelcomeOrigin::ConfirmedCommit(commit_id) = origin {
+            crate::ratchet_tree_custody::condemn_blob_for_commit(
+                self.storage.as_ref(),
+                group_id,
+                commit_id,
+                reason,
+                true,
+                now.0,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Confirmed `kind 479` sibling recovery Welcomes owed for delivery over
     /// the trusted device group at `now` (`content` is the ready-to-send UTF-8
     /// `kind 479` JSON bytes, including any released external ratchet-tree
-    /// reference). Survives coordinator restart and never leaks onto normal
-    /// transport Welcome sealing. Pre-`#574` undecodable rows are retired
-    /// cleanly to `MessageState::Failed`.
+    /// reference). Survives coordinator restart, suspends while the Commit is
+    /// `ConvergenceDeferred` (retaining prepared Welcome and blob), resumes if
+    /// reselected before `Lifetime.not_after` / `available_until`, and retires
+    /// (condemning any uploaded blob) on expiry or terminal invalidation.
     pub fn owed_sibling_recovery_welcomes(
         &self,
         now: Timestamp,
@@ -1556,23 +1659,223 @@ impl<S: StorageProvider> Engine<S> {
                 if !decodable_v1
                     || self.sibling_recovery_welcome_expired(&recovery_welcome, deliver_until, now)
                 {
+                    self.condemn_recovery_welcome_blob_if_present(
+                        &record.group_id,
+                        &origin,
+                        "kp_expired_before_release",
+                        now,
+                    )?;
                     self.update_stored_message_state(&record.id, MessageState::Failed)?;
                     continue;
                 }
-                if self.check_sibling_welcome_origin(&record, &origin, true)?
-                    != SiblingWelcomeOriginState::Ready
-                {
-                    continue;
+                match self.check_sibling_welcome_origin(&record, &origin, true)? {
+                    SiblingWelcomeOriginState::Ready => {
+                        owed.push(OwedSiblingWelcome {
+                            id: record.id,
+                            group_id: record.group_id,
+                            content: recovery_welcome,
+                            carrier,
+                        });
+                    }
+                    SiblingWelcomeOriginState::Held => {}
+                    SiblingWelcomeOriginState::Withdrawn => {
+                        self.condemn_recovery_welcome_blob_if_present(
+                            &record.group_id,
+                            &origin,
+                            "commit_terminally_invalidated",
+                            now,
+                        )?;
+                    }
                 }
-                owed.push(OwedSiblingWelcome {
-                    id: record.id,
-                    group_id: record.group_id,
-                    content: recovery_welcome,
-                    carrier,
-                });
             }
         }
         Ok(owed)
+    }
+
+    /// Carried `kind 479` sibling recovery Welcomes matching any of `carriers`,
+    /// excluding terminally withdrawn origins while allowing exact carrier
+    /// settlement while temporarily `Held` (`ConvergenceDeferred`).
+    pub fn carried_sibling_recovery_welcomes_for_carriers(
+        &self,
+        carriers: &[&[u8]],
+    ) -> Result<Vec<(MessageId, Vec<u8>)>, EngineError> {
+        if carriers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut carried = Vec::new();
+        for group_id in self.storage.list_groups()? {
+            for record in self.storage.list_openmls_messages_in_states(
+                &group_id,
+                &[MessageState::Sent],
+                EpochId(0),
+                OpenMlsContentFilter::NoOpenMlsMessage,
+            )? {
+                let Ok(StoredMessagePayload::OutboundSiblingRecoveryWelcome {
+                    carrier: Some(carrier),
+                    origin,
+                    ..
+                }) = StoredMessagePayload::decode(&record.payload)
+                else {
+                    continue;
+                };
+                if !carriers.contains(&carrier.as_slice()) {
+                    continue;
+                }
+                if self.check_sibling_welcome_origin(&record, &origin, true)?
+                    != SiblingWelcomeOriginState::Withdrawn
+                {
+                    carried.push((record.id, carrier));
+                }
+            }
+        }
+        Ok(carried)
+    }
+
+    /// Heartbeat-driven / device-group-withdrawal resend for a finalized
+    /// `kind 479` `recovery_welcome` (`marmot#574`, mirroring `kind 461`'s
+    /// `rearm_sibling_welcome`): re-arms `MessageState::Processed -> Sent`
+    /// (with `carrier = None`) until the newly added leaf updates or commits,
+    /// `Lifetime.not_after` / `available_until` passes, the requester's slot
+    /// is gone, the replacement Commit is terminally invalidated, or the chat
+    /// becomes terminal/discarded.
+    pub fn rearm_sibling_recovery_welcome(
+        &self,
+        id: &MessageId,
+        carrier: &[u8],
+        now: Timestamp,
+        roster: &DeviceRosterV1,
+    ) -> Result<SiblingWelcomeResendOutcome, EngineError> {
+        let mut record = match self.storage.get_message(id) {
+            Ok(record) => record,
+            Err(StorageError::NotFound) => return Ok(SiblingWelcomeResendOutcome::Complete),
+            Err(error) => return Err(error.into()),
+        };
+        if self.sibling_recovery_welcome_resend_has_ended(id, now)? {
+            return Ok(SiblingWelcomeResendOutcome::Complete);
+        }
+        let StoredMessagePayload::OutboundSiblingRecoveryWelcome {
+            recovery_welcome,
+            key_package_ref,
+            deliver_until,
+            origin,
+            carrier: current_carrier,
+        } = StoredMessagePayload::decode(&record.payload)
+            .map_err(|error| EngineError::Serialize(format!("{error:?}")))?
+        else {
+            return Ok(SiblingWelcomeResendOutcome::Complete);
+        };
+        if !matches!(record.state, MessageState::Processed | MessageState::Sent)
+            || self.check_sibling_welcome_origin(&record, &origin, true)?
+                != SiblingWelcomeOriginState::Ready
+        {
+            return Ok(SiblingWelcomeResendOutcome::Held);
+        }
+        let json = std::str::from_utf8(&recovery_welcome).map_err(|_| {
+            EngineError::Other("invalid UTF-8 in retained sibling recovery Welcome".into())
+        })?;
+        let SiblingRecoveryMessage::RecoveryWelcome(rw) = SiblingRecoveryMessage::decode(json)?
+        else {
+            return Ok(SiblingWelcomeResendOutcome::Complete);
+        };
+        let target = rw.to;
+        let Some(entry) = roster.devices.get(&target) else {
+            self.condemn_recovery_welcome_blob_if_present(
+                &record.group_id,
+                &origin,
+                "recipient_slot_gone",
+                now,
+            )?;
+            self.update_stored_message_state(id, MessageState::Failed)?;
+            return Ok(SiblingWelcomeResendOutcome::Complete);
+        };
+        if matches!(
+            entry.status,
+            DeviceStatusV1::Leaving | DeviceStatusV1::Moved
+        ) || entry.tag_signature_key.is_none()
+        {
+            return Ok(SiblingWelcomeResendOutcome::Held);
+        }
+        if self.has_own_device_participation(&record.group_id, roster, &target)? {
+            if record.state == MessageState::Sent {
+                self.update_stored_message_state(id, MessageState::Processed)?;
+            }
+            return Ok(SiblingWelcomeResendOutcome::Complete);
+        }
+        if record.state != MessageState::Processed || current_carrier.as_deref() != Some(carrier) {
+            return Ok(SiblingWelcomeResendOutcome::Held);
+        }
+        record.state = MessageState::Sent;
+        record.payload = StoredMessagePayload::outbound_sibling_recovery_welcome(
+            recovery_welcome,
+            key_package_ref,
+            deliver_until,
+            None,
+            origin,
+        )
+        .encode()
+        .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
+        self.storage.put_message(&record)?;
+        self.audit_group(
+            &record.group_id,
+            crate::audit_helpers::message_state_transition_event(
+                hex::encode(id.as_slice()),
+                Some(MessageState::Processed),
+                MessageState::Sent,
+                Some(record.epoch),
+                "state_update",
+            ),
+        );
+        Ok(SiblingWelcomeResendOutcome::Rearmed)
+    }
+
+    /// Whether retained heartbeat-resend metadata for `kind 479`
+    /// `recovery_welcome` `id` has ended (expiry, terminal Commit invalidation,
+    /// or terminal/discarded chat). Condemns any associated blob on expiry or
+    /// terminal invalidation.
+    pub fn sibling_recovery_welcome_resend_has_ended(
+        &self,
+        id: &MessageId,
+        now: Timestamp,
+    ) -> Result<bool, EngineError> {
+        let record = match self.storage.get_message(id) {
+            Ok(record) => record,
+            Err(StorageError::NotFound) => return Ok(true),
+            Err(error) => return Err(error.into()),
+        };
+        let Ok(StoredMessagePayload::OutboundSiblingRecoveryWelcome {
+            recovery_welcome,
+            deliver_until,
+            origin,
+            ..
+        }) = StoredMessagePayload::decode(&record.payload)
+        else {
+            return Ok(true);
+        };
+        if record.state == MessageState::Failed {
+            return Ok(true);
+        }
+        if self.sibling_recovery_welcome_expired(&recovery_welcome, deliver_until, now) {
+            self.condemn_recovery_welcome_blob_if_present(
+                &record.group_id,
+                &origin,
+                "kp_expired_before_release",
+                now,
+            )?;
+            self.update_stored_message_state(id, MessageState::Failed)?;
+            return Ok(true);
+        }
+        if self.check_sibling_welcome_origin(&record, &origin, true)?
+            == SiblingWelcomeOriginState::Withdrawn
+        {
+            self.condemn_recovery_welcome_blob_if_present(
+                &record.group_id,
+                &origin,
+                "commit_terminally_invalidated",
+                now,
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Record `carrier` (the device-group event id) before publishing a `kind 479`
@@ -1655,14 +1958,27 @@ impl<S: StorageProvider> Engine<S> {
                 self.wall_clock.now(),
             )
         {
+            self.condemn_recovery_welcome_blob_if_present(
+                &record.group_id,
+                &origin,
+                "kp_expired_before_release",
+                self.wall_clock.now(),
+            )?;
             self.update_stored_message_state(id, MessageState::Failed)?;
             return Ok(false);
         }
-        if new_handoff
-            && self.check_sibling_welcome_origin(&record, &origin, true)?
-                != SiblingWelcomeOriginState::Ready
-        {
-            return Ok(false);
+        match self.check_sibling_welcome_origin(&record, &origin, true)? {
+            SiblingWelcomeOriginState::Withdrawn => {
+                self.condemn_recovery_welcome_blob_if_present(
+                    &record.group_id,
+                    &origin,
+                    "commit_terminally_invalidated",
+                    self.wall_clock.now(),
+                )?;
+                return Ok(false);
+            }
+            SiblingWelcomeOriginState::Held if new_handoff => return Ok(false),
+            _ => {}
         }
         if !update(&mut carrier, &mut record.state) {
             return Ok(false);
@@ -1853,12 +2169,15 @@ impl<S: StorageProvider> Engine<S> {
             for record in existing {
                 let PrivateKeyPackageKind::SiblingRecovery {
                     group_id: ref rec_group,
-                    grant_expires_at,
+                    ..
                 } = record.kind
                 else {
                     continue;
                 };
-                if now >= record.not_after || grant_expires_at.is_some_and(|exp| now >= exp) {
+                // `marmot#574`: timeout (`grant.expires_at`) alone NEVER discards
+                // recovery keys; only `Lifetime.not_after` (or explicit discard /
+                // supersession / unrelated removal) deletes private recovery KPs.
+                if now >= record.not_after {
                     crate::private_key_packages::delete_issued(storage, &record)?;
                     continue;
                 }
@@ -2169,18 +2488,320 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    /// Sign a `marmot#574` `kind 479` sibling recovery `grant` for either a
-    /// usable (`Stable`) OR an `Unrecoverable` copy, signing canonical
-    /// [`sibling_recovery_grant_tbs`] with the requester's existing chat leaf
-    /// signing key.
+    /// Inspect the durable requester-side active `kind 479` sibling recovery
+    /// grant for `group_id`, if any (`marmot#574`).
+    pub fn active_sibling_recovery_grant(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<ActiveSiblingRecoveryGrant>, EngineError> {
+        let Some(store) = self.storage.sibling_recovery_grant_storage() else {
+            return Ok(None);
+        };
+        Ok(store.active_sibling_recovery_grant(group_id)?)
+    }
+
+    /// Whether `group_id` currently holds a live active sibling recovery grant
+    /// that covered a Commit-first local removal and has not yet reached
+    /// `Lifetime.not_after` (`marmot#574`).
+    pub(crate) fn has_live_covered_sibling_recovery_grant_in(
+        &self,
+        storage: &S,
+        group_id: &GroupId,
+    ) -> Result<bool, StorageError> {
+        let Some(store) = storage.sibling_recovery_grant_storage() else {
+            return Ok(false);
+        };
+        let Some(grant) = store.active_sibling_recovery_grant(group_id)? else {
+            return Ok(false);
+        };
+        Ok(
+            (grant.covered_by_active_commit || grant.covered_by_retained_pair)
+                && self.wall_clock.now().0 < grant.kp_not_after,
+        )
+    }
+
+    /// Cancel an already-sent active `kind 479` sibling recovery grant without
+    /// discarding the chat copy (`marmot#574`):
+    /// - marks `cancelled = true` and `user_confirmed = false` WITHOUT deleting
+    ///   `active_grant`'s private keys while `Lifetime.not_after` has not passed;
+    /// - if `Lifetime.not_after` has already passed, discards the grant and
+    ///   resolves any covered post-grant `Disbanding`/`Leaving` gate.
+    pub fn cancel_sibling_recovery_grant(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<bool, EngineError> {
+        let now = self.wall_clock.now().0;
+        let cleared_leave = self.storage.with_transaction(|storage| {
+            let store = grant_storage(storage)?;
+            let Some(mut grant) = store.active_sibling_recovery_grant(group_id)? else {
+                return Ok::<Option<bool>, EngineError>(None);
+            };
+            if now >= grant.kp_not_after {
+                let cleared = Self::discard_sibling_recovery_grant_in(storage, group_id)?;
+                return Ok(Some(cleared));
+            }
+            grant.cancelled = true;
+            grant.user_confirmed = false;
+            store.put_active_sibling_recovery_grant(&grant)?;
+            Ok(Some(false))
+        })?;
+        match cleared_leave {
+            None => Ok(false),
+            Some(cleared) => {
+                if cleared {
+                    self.leave_requests.remove(group_id);
+                    self.leaving_groups.remove(group_id);
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// Explicitly discard the active `kind 479` sibling recovery grant for
+    /// `group_id`, delete its unused private KeyPackage material (preserving
+    /// shared signing keys), retire any stored `SIBLING_RECOVERY_WELCOME_SOURCE`
+    /// offer, and apply the post-grant `Disbanding`/`Leaving` gate rules:
+    /// - Outcome (1) (old leaf still present / not covered-removed): leave
+    ///   both `Disbanding` and `Leaving` unchanged.
+    /// - Outcome (3) (after Commit-first covered removal): fail `Pending`
+    ///   `Disbanding` with `NoLongerMember` and release `Leaving`.
+    pub fn discard_sibling_recovery_grant(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<bool, EngineError> {
+        let existed = self
+            .storage
+            .sibling_recovery_grant_storage()
+            .map(|s| s.active_sibling_recovery_grant(group_id))
+            .transpose()?
+            .flatten()
+            .is_some();
+        if !existed {
+            return Ok(false);
+        }
+        let cleared_leave = self.storage.with_transaction(|storage| {
+            Self::discard_sibling_recovery_grant_in(storage, group_id)
+        })?;
+        if cleared_leave {
+            self.leave_requests.remove(group_id);
+            self.leaving_groups.remove(group_id);
+        }
+        Ok(true)
+    }
+
+    /// Transactional core of [`Self::discard_sibling_recovery_grant`]. Returns
+    /// `true` iff a durable `LeaveRequest` was cleared (Outcome 3) so the
+    /// caller should also clear in-memory `leave_requests`/`leaving_groups`.
+    pub(crate) fn discard_sibling_recovery_grant_in(
+        storage: &S,
+        group_id: &GroupId,
+    ) -> Result<bool, EngineError> {
+        let Some(store) = storage.sibling_recovery_grant_storage() else {
+            return Ok(false);
+        };
+        let Some(grant) = store.active_sibling_recovery_grant(group_id)? else {
+            return Ok(false);
+        };
+        store.delete_active_sibling_recovery_grant(group_id)?;
+        if let Some(kp_record) =
+            crate::private_key_packages::issued_record(storage, &grant.key_package_ref)?
+            && matches!(
+                kp_record.kind,
+                PrivateKeyPackageKind::SiblingRecovery {
+                    group_id: ref target_group,
+                    ..
+                } if target_group == group_id
+            )
+        {
+            crate::private_key_packages::delete_issued(storage, &kp_record)?;
+        }
+        for welcome in storage.list_welcomes()? {
+            if welcome.group_id != *group_id {
+                continue;
+            }
+            if let Ok(msg) = serde_json::from_slice::<TransportMessage>(&welcome.welcome_bytes)
+                && msg.source.0 == SIBLING_RECOVERY_WELCOME_SOURCE
+            {
+                let _ = storage.take_welcome(&welcome.message_id)?;
+            }
+        }
+        // Outcome (3): if Commit-first covered removal already removed the old
+        // leaf, installation is now impossible — resolve `Disbanding` with a
+        // local typed failure and end `Leaving`. Outcome (1): if the old leaf
+        // is still present (not covered-removed), leave both gates untouched.
+        if grant.covered_by_active_commit || grant.covered_by_retained_pair {
+            if let Some(mut request) = storage.disband_request(group_id)?
+                && request.status == DisbandRequestStatus::Pending
+            {
+                request.status = DisbandRequestStatus::Failed(DisbandFailureReason::NoLongerMember);
+                request.last_prepared_epoch = None;
+                storage.put_disband_request(&request)?;
+            }
+            let had_leave = storage.leave_request(group_id)?.is_some();
+            if had_leave {
+                storage.clear_leave_request(group_id)?;
+            }
+            return Ok(had_leave);
+        }
+        Ok(false)
+    }
+
+    /// Mark the active `kind 479` sibling recovery grant's probe baseline
+    /// broken (for example after a post-probe same-epoch local application
+    /// send), forcing fresh explicit confirmation if `recovery_welcome`
+    /// arrives without deleting the grant or its private keys.
+    pub fn invalidate_sibling_recovery_probe_baseline(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<bool, EngineError> {
+        self.storage.with_transaction(|storage| {
+            let Some(store) = storage.sibling_recovery_grant_storage() else {
+                return Ok(false);
+            };
+            let Some(mut grant) = store.active_sibling_recovery_grant(group_id)? else {
+                return Ok(false);
+            };
+            if !grant.baseline_intact {
+                return Ok(false);
+            }
+            grant.baseline_intact = false;
+            store.put_active_sibling_recovery_grant(&grant)?;
+            Ok(true)
+        })
+    }
+
+    /// Discard a held unconsumed `recovery_welcome` delivery whose carrying
+    /// device-group `kind 479` message (`carrier_message_id`) was withdrawn by
+    /// device-group branch selection (`marmot#574`):
+    /// - if installation already consumed `grant.key_package` (`Processed`),
+    ///   this is a no-op (returns `Ok(false)`) and the join stands;
+    /// - otherwise retires ONLY that carrier wrapper (taking any stored
+    ///   `PendingWelcome` for it and marking its wrapper id in ingress dedup)
+    ///   without mutating chat state, discarding `active_grant`, or deleting
+    ///   `grant.key_package`, so a fresh valid resend carrier still installs.
+    pub fn discard_withdrawn_sibling_recovery_welcome_carrier(
+        &mut self,
+        carrier_message_id: &MessageId,
+    ) -> Result<bool, EngineError> {
+        let welcome_id = sibling_recovery_welcome_id(carrier_message_id);
+        if self
+            .storage
+            .get_message(&welcome_id)
+            .ok()
+            .is_some_and(|rec| rec.state == MessageState::Processed)
+        {
+            return Ok(false);
+        }
+        self.storage.with_transaction(|storage| {
+            let had_pending = storage
+                .list_welcomes()?
+                .into_iter()
+                .any(|offer| offer.message_id == welcome_id);
+            if had_pending {
+                let _ = storage.take_welcome(&welcome_id)?;
+            }
+            let already_marked = storage.has_ingress_dedup_marker(&welcome_id)?;
+            if !already_marked {
+                storage.put_ingress_dedup_marker(&welcome_id)?;
+            }
+            Ok(had_pending || !already_marked)
+        })
+    }
+
+    /// Reconcile any active sibling recovery grant inside the canonical
+    /// local-removal transaction (`marmot#574` Commit-first delivery).
+    pub(crate) fn reconcile_sibling_recovery_on_local_removal_in(
+        storage: &S,
+        group_id: &GroupId,
+        evidence: Option<&SelfRemovalCommitEvidence>,
+        now: u64,
+    ) -> Result<SiblingRecoveryRemovalDisposition, EngineError> {
+        let Some(store) = storage.sibling_recovery_grant_storage() else {
+            return Ok(SiblingRecoveryRemovalDisposition::Unrelated);
+        };
+        let Some(mut grant) = store.active_sibling_recovery_grant(group_id)? else {
+            return Ok(SiblingRecoveryRemovalDisposition::Unrelated);
+        };
+        if now >= grant.kp_not_after {
+            let _ = Self::discard_sibling_recovery_grant_in(storage, group_id)?;
+            return Ok(SiblingRecoveryRemovalDisposition::Unrelated);
+        }
+        if let Some(ev) = evidence
+            && let Some((committer_key_hash, added_kp_ref)) = &ev.atomic_replacement
+        {
+            if *committer_key_hash == grant.coordinator_key_hash
+                && *added_kp_ref == grant.key_package_ref
+            {
+                grant.covered_by_active_commit = true;
+                if ev.parent_epoch_authenticator_hash != grant.probe_local_state_token {
+                    grant.baseline_intact = false;
+                }
+                store.put_active_sibling_recovery_grant(&grant)?;
+                return Ok(SiblingRecoveryRemovalDisposition::Covered);
+            }
+            if grant.retained_superseded_pairs.iter().any(|pair| {
+                pair.coordinator_key_hash == *committer_key_hash
+                    && pair.key_package_ref == *added_kp_ref
+            }) {
+                grant.covered_by_retained_pair = true;
+                grant.baseline_intact = false;
+                store.put_active_sibling_recovery_grant(&grant)?;
+                return Ok(SiblingRecoveryRemovalDisposition::Covered);
+            }
+        } else if evidence.is_none()
+            && (grant.covered_by_active_commit || grant.covered_by_retained_pair)
+        {
+            // Fallback realization (`realize_self_eviction`) after Commit-first
+            // already recorded coverage: keep covered state intact.
+            return Ok(SiblingRecoveryRemovalDisposition::Covered);
+        }
+        // Unrelated removal: immediately discard active grant, clear retained
+        // pairs, and delete unused private recovery keys (preserving shared signers).
+        let _ = Self::discard_sibling_recovery_grant_in(storage, group_id)?;
+        Ok(SiblingRecoveryRemovalDisposition::Unrelated)
+    }
+
+    /// Clear Commit-first coverage flags if convergence reorgs the group back
+    /// onto a branch where the local leaf is active again.
+    pub(crate) fn clear_sibling_recovery_coverage_on_restore_in(
+        storage: &S,
+        group_id: &GroupId,
+    ) -> Result<(), EngineError> {
+        let Some(store) = storage.sibling_recovery_grant_storage() else {
+            return Ok(());
+        };
+        let Some(mut grant) = store.active_sibling_recovery_grant(group_id)? else {
+            return Ok(());
+        };
+        if grant.covered_by_active_commit || grant.covered_by_retained_pair {
+            grant.covered_by_active_commit = false;
+            grant.covered_by_retained_pair = false;
+            store.put_active_sibling_recovery_grant(&grant)?;
+        }
+        Ok(())
+    }
+
+    /// Sign and durably persist a `marmot#574` `kind 479` sibling recovery
+    /// `grant` for either a usable (`Stable`) OR an `Unrecoverable` copy,
+    /// signing canonical [`sibling_recovery_grant_tbs`] with the requester's
+    /// existing chat leaf signing key.
     ///
-    /// Accepts a fresh single-use private KeyPackage issued to
-    /// `coordinator_slot` with either a retained OR a fresh signing key, a
-    /// fresh LeafNode encryption key, no `0x8014`, valid `0x800f`, and
-    /// `Lifetime.not_after >= expires_at + 86,400`.
+    /// Enforces single-active-grant and timeout-supersession rules atomically:
+    /// - Refuses with [`EngineError::SiblingRecoveryGrantActive`] while an
+    ///   existing grant has not reached `grant.expires_at` or has already
+    ///   observed a matching Commit or Welcome.
+    /// - Refuses with
+    ///   [`EngineError::SiblingRecoverySupersessionConfirmationRequired`] when
+    ///   superseding an expired grant that retained the signing key unless
+    ///   `options.confirm_supersede_retained_signer` is `true`.
+    /// - Carries forward ONLY public `(coordinator_key_hash, key_package_ref)`
+    ///   pairs from superseded grants retaining the same `old_device_key_hash`
+    ///   (refusing supersession atomically if they cannot be persisted, keeping
+    ///   the old grant active) and deletes unused superseded private material
+    ///   while preserving shared signers.
     #[expect(
         clippy::too_many_arguments,
-        reason = "grant signing binds group, coordinator slot/key hash, request nonce, expiry, local state token, and private KP"
+        reason = "grant signing binds group, coordinator slot/key hash, request nonce, expiry, local state token, private KP, and supersession/consent options"
     )]
     pub fn sign_sibling_recovery_grant(
         &self,
@@ -2191,6 +2812,7 @@ impl<S: StorageProvider> Engine<S> {
         expires_at: u64,
         expected_local_state_token: &[u8; 32],
         key_package: &KeyPackage,
+        options: SiblingRecoveryGrantOptions,
     ) -> Result<SiblingRecoveryMessage, EngineError> {
         let now = self.wall_clock.now().0;
         if expires_at <= now
@@ -2260,25 +2882,9 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
         let kp_ref = key_package_ref(&parsed)?;
-        let Some(mut issued) =
-            crate::private_key_packages::issued_record(self.storage.as_ref(), kp_ref.as_slice())?
-        else {
-            return Err(EngineError::GroupRecoverySourceMismatch {
-                group_id: group_id.clone(),
-            });
-        };
-        if !matches!(
-            issued.kind,
-            PrivateKeyPackageKind::SiblingRecovery {
-                group_id: ref target_group,
-                ..
-            } if target_group == group_id
-        ) || issued.recipient_slot != coordinator_slot
-        {
-            return Err(EngineError::GroupRecoverySourceMismatch {
-                group_id: group_id.clone(),
-            });
-        }
+        let retained_signer =
+            parsed.leaf_node().signature_key().as_slice() == own_leaf.signature_key().as_slice();
+        let probe_epoch = (!record.unrecoverable).then_some(EpochId(mls_group.epoch().as_u64()));
 
         let tbs = sibling_recovery_grant_tbs(
             group_id,
@@ -2300,11 +2906,138 @@ impl<S: StorageProvider> Engine<S> {
             .signer(&self.crypto)
             .sign(&tbs)
             .map_err(|error| EngineError::Backend(format!("recovery signature: {error:?}")))?;
-        issued.kind = PrivateKeyPackageKind::SiblingRecovery {
-            group_id: group_id.clone(),
-            grant_expires_at: Some(expires_at),
-        };
-        private_storage(self.storage.as_ref())?.put_issued_private_key_package(&issued)?;
+
+        self.storage.with_transaction(|storage| {
+            let Some(mut issued) =
+                crate::private_key_packages::issued_record(storage, kp_ref.as_slice())?
+            else {
+                return Err(EngineError::GroupRecoverySourceMismatch {
+                    group_id: group_id.clone(),
+                });
+            };
+            if !matches!(
+                issued.kind,
+                PrivateKeyPackageKind::SiblingRecovery {
+                    group_id: ref target_group,
+                    ..
+                } if target_group == group_id
+            ) || issued.recipient_slot != coordinator_slot
+            {
+                return Err(EngineError::GroupRecoverySourceMismatch {
+                    group_id: group_id.clone(),
+                });
+            }
+
+            let store = grant_storage(storage)?;
+            let mut retained_superseded_pairs = Vec::new();
+            let mut superseded_kp_ref: Option<Vec<u8>> = None;
+
+            if let Some(old) = store.active_sibling_recovery_grant(group_id)? {
+                // Supersession is permitted ONLY after `old.grant_expires_at`
+                // and before observing either a matching Commit or Welcome.
+                let welcome_observed = storage.list_welcomes()?.into_iter().any(|w| {
+                    w.group_id == *group_id
+                        && serde_json::from_slice::<TransportMessage>(&w.welcome_bytes)
+                            .ok()
+                            .filter(|msg| msg.source.0 == SIBLING_RECOVERY_WELCOME_SOURCE)
+                            .and_then(|msg| StoredSiblingRecoveryOffer::decode(&msg.payload).ok())
+                            .is_some_and(|offer| {
+                                offer.request_id == old.request_id
+                                    && offer.key_package_ref == old.key_package_ref
+                            })
+                });
+                if now < old.grant_expires_at
+                    || old.covered_by_active_commit
+                    || old.covered_by_retained_pair
+                    || old.matching_welcome_observed
+                    || welcome_observed
+                    || self.sibling_recovery_request_installed(group_id, &old.request_id)?
+                {
+                    return Err(EngineError::SiblingRecoveryGrantActive {
+                        group_id: group_id.clone(),
+                    });
+                }
+                if old.retained_signer && !options.confirm_supersede_retained_signer {
+                    return Err(
+                        EngineError::SiblingRecoverySupersessionConfirmationRequired {
+                            group_id: group_id.clone(),
+                        },
+                    );
+                }
+                if old.key_package_ref == kp_ref.as_slice() {
+                    return Err(EngineError::GroupRecoverySourceMismatch {
+                        group_id: group_id.clone(),
+                    });
+                }
+                if old.old_device_key_hash == old_device_key_hash {
+                    retained_superseded_pairs = old.retained_superseded_pairs;
+                    if old.retained_signer {
+                        let pair = RetainedSiblingRecoveryPair {
+                            coordinator_key_hash: old.coordinator_key_hash,
+                            key_package_ref: old.key_package_ref.clone(),
+                        };
+                        if !retained_superseded_pairs.contains(&pair) {
+                            if retained_superseded_pairs.len()
+                                >= MAX_RETAINED_SIBLING_RECOVERY_SUPERSEDED_PAIRS
+                            {
+                                return Err(EngineError::Other(
+                                    "cannot retain superseded sibling recovery public pair".into(),
+                                ));
+                            }
+                            retained_superseded_pairs.push(pair);
+                        }
+                    }
+                }
+                superseded_kp_ref = Some(old.key_package_ref);
+            }
+
+            let new_grant = ActiveSiblingRecoveryGrant {
+                group_id: group_id.clone(),
+                request_id,
+                requester_slot: own_tag.slot(),
+                coordinator_slot,
+                coordinator_key_hash,
+                old_device_key_hash,
+                key_package_ref: kp_ref.as_slice().to_vec(),
+                probe_epoch,
+                probe_local_state_token: *expected_local_state_token,
+                probe_unrecoverable: record.unrecoverable,
+                grant_expires_at: expires_at,
+                kp_not_after: lifetime.not_after(),
+                retained_signer,
+                offer_corroborated: options.offer_corroborated,
+                user_confirmed: options.user_confirmed,
+                cancelled: false,
+                covered_by_active_commit: false,
+                covered_by_retained_pair: false,
+                matching_welcome_observed: false,
+                baseline_intact: true,
+                retained_superseded_pairs,
+            };
+            // Persist the new active grant (including carried-forward pairs)
+            // BEFORE deleting superseded private material; any persistence
+            // failure rolls back the transaction and leaves the old grant active.
+            store.put_active_sibling_recovery_grant(&new_grant)?;
+            issued.kind = PrivateKeyPackageKind::SiblingRecovery {
+                group_id: group_id.clone(),
+                grant_expires_at: Some(expires_at),
+            };
+            private_storage(storage)?.put_issued_private_key_package(&issued)?;
+            if let Some(old_ref) = superseded_kp_ref
+                && let Some(old_kp) = crate::private_key_packages::issued_record(storage, &old_ref)?
+                && matches!(
+                    old_kp.kind,
+                    PrivateKeyPackageKind::SiblingRecovery {
+                        group_id: ref target_group,
+                        ..
+                    } if target_group == group_id
+                )
+            {
+                crate::private_key_packages::delete_issued(storage, &old_kp)?;
+            }
+            Ok::<_, EngineError>(())
+        })?;
+
         Ok(SiblingRecoveryMessage::Grant(SiblingRecoveryGrant {
             group_id: group_id.clone(),
             request_id,
@@ -2317,10 +3050,14 @@ impl<S: StorageProvider> Engine<S> {
         }))
     }
 
-    /// Non-consuming pre-fetch R9 ratchet-tree inspection for a `kind 479`
-    /// `recovery_welcome` carrying an external `ratchet_tree` reference.
+    /// Pre-fetch R9 ratchet-tree inspection for a `kind 479` `recovery_welcome`
+    /// carrying an external `ratchet_tree` reference. Does not consume the
+    /// KeyPackage on `Ready` or `Hold` (recording `matching_welcome_observed`
+    /// on `Ready`), while a `GateDecision::RefuseAndDiscard` refusal discards
+    /// the active grant, deletes its unused private KeyPackage, and resolves
+    /// any covered `Disbanding`/`Leaving` gate.
     pub fn inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
-        &self,
+        &mut self,
         message_id: &MessageId,
         sender_slot: DeviceSlotId,
         welcome_envelope: &SiblingRecoveryMessage,
@@ -2332,41 +3069,52 @@ impl<S: StorageProvider> Engine<S> {
                 EngineError::InvalidWelcome,
             ));
         };
-        if let Err(error) =
-            self.validate_recovery_welcome_expectation(sender_slot, rw, expected_grant)
+        let eval = match self.evaluate_recovery_welcome_gate(sender_slot, rw, expected_grant) {
+            Ok(eval) => eval,
+            Err(error @ EngineError::Storage(_)) => return Err(error),
+            Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
+        };
+        let GateDecision::Proceed(decision) = eval else {
+            return match eval {
+                GateDecision::Hold => Ok(RatchetTreeFetchInspection::Rejected(
+                    EngineError::GroupRecoveryUnsettled {
+                        group_id: expected_grant.group_id.clone(),
+                    },
+                )),
+                GateDecision::RefuseAndDiscard(error) => {
+                    self.discard_sibling_recovery_grant(&expected_grant.group_id)?;
+                    Ok(RatchetTreeFetchInspection::Rejected(error))
+                }
+                GateDecision::Proceed(_) => unreachable!(),
+            };
+        };
+        let encoded_offer = match self.encode_stored_offer(rw, &decision.grant, decision.live_token)
         {
-            return Ok(RatchetTreeFetchInspection::Rejected(error));
-        }
-        let encoded_offer = match self.encode_stored_offer(rw, expected_grant) {
             Ok(bytes) => bytes,
             Err(error) => return Ok(RatchetTreeFetchInspection::Rejected(error)),
         };
         let (msg, peeled) =
             self.build_recovery_welcome_messages(message_id, rw, encoded_offer, created_at);
-        let corroboration_downgraded =
-            expected_grant.corroborated_by_other_account && !rw.corroborated_by_other_account;
-        self.inspect_welcome_route_for_ratchet_tree_fetch(
+        let inspection = self.inspect_welcome_route_for_ratchet_tree_fetch(
             &msg,
             &peeled,
-            WelcomeRoute::SiblingRecovery {
-                from: sender_slot,
-                key_package_ref: rw.key_package_ref.clone(),
-                expected_group_id: expected_grant.group_id.clone(),
-                expected_coordinator_key_hash: expected_grant.coordinator_key_hash,
-                expected_old_device_key_hash: expected_grant.old_device_key_hash,
-                expected_local_state_token: Some(expected_grant.local_state_token),
-                expires_at: Some(expected_grant.expires_at),
-                allow_auto_install: !corroboration_downgraded
-                    && expected_grant.corroborated_by_other_account
-                    && expected_grant.allow_auto_install,
-            },
+            decision.route,
             false,
-        )
+        )?;
+        if matches!(inspection, RatchetTreeFetchInspection::Ready { .. })
+            && !decision.grant.matching_welcome_observed
+        {
+            let mut observed = decision.grant;
+            observed.matching_welcome_observed = true;
+            grant_storage(self.storage.as_ref())?.put_active_sibling_recovery_grant(&observed)?;
+        }
+        Ok(inspection)
     }
 
-    /// Admit a `kind 479` `recovery_welcome` on the requester against an active
-    /// [`ExpectedSiblingRecoveryGrant`], enforcing all 5 tentative Welcome
-    /// validations before mutating state or consuming `grant.key_package`.
+    /// Admit a `kind 479` `recovery_welcome` on the requester against the
+    /// durable [`ActiveSiblingRecoveryGrant`] and [`ExpectedSiblingRecoveryGrant`],
+    /// enforcing the full `marmot#574` Installation Gate and all 5 tentative
+    /// Welcome validations before mutating state or consuming `grant.key_package`.
     pub fn join_sibling_recovery_welcome(
         &mut self,
         message_id: &MessageId,
@@ -2390,11 +3138,31 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
         self.ensure_hydrated(&expected_grant.group_id)?;
-        let encoded_offer = self.encode_stored_offer(rw, expected_grant)?;
-        let (msg, peeled) =
-            self.build_recovery_welcome_messages(message_id, rw, encoded_offer, created_at);
-        let welcome_id = msg.id.clone();
-        let content_id = crate::welcome_content::WelcomeContentId::of(&peeled)?;
+        let welcome_id = sibling_recovery_welcome_id(message_id);
+        let dummy_peeled = PeeledMessage {
+            id: welcome_id.clone(),
+            group_id: None,
+            sender: Some(self.identity.self_id().clone()),
+            content: PeeledContent::Welcome {
+                bytes: rw.welcome.clone(),
+                created_at,
+                key_package_event_id: None,
+                key_package_ref: None,
+                ratchet_tree_reference: rw.ratchet_tree.clone(),
+                pq_welcome: None,
+            },
+            origin: TransportMessage {
+                id: welcome_id.clone(),
+                payload: Vec::new(),
+                timestamp: created_at.unwrap_or_default(),
+                causal_deps: Vec::new(),
+                source: TransportSource(SIBLING_RECOVERY_WELCOME_SOURCE.into()),
+                envelope: TransportEnvelope::Welcome {
+                    recipient: self.identity.self_id().clone(),
+                },
+            },
+        };
+        let content_id = crate::welcome_content::WelcomeContentId::of(&dummy_peeled)?;
         if content_id.is_settled(self.storage.as_ref())?
             && self.welcome_already_installed_for_group(
                 &expected_grant.group_id,
@@ -2407,27 +3175,28 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
 
-        let (record, current_token) =
-            self.validate_recovery_welcome_expectation(sender_slot, rw, expected_grant)?;
-        let corroboration_downgraded =
-            expected_grant.corroborated_by_other_account && !rw.corroborated_by_other_account;
-        let auto_install = !corroboration_downgraded
-            && (record.unrecoverable
-                || (expected_grant.corroborated_by_other_account
-                    && rw.corroborated_by_other_account
-                    && expected_grant.allow_auto_install));
-        let route = WelcomeRoute::SiblingRecovery {
-            from: sender_slot,
-            key_package_ref: rw.key_package_ref.clone(),
-            expected_group_id: expected_grant.group_id.clone(),
-            expected_coordinator_key_hash: expected_grant.coordinator_key_hash,
-            expected_old_device_key_hash: expected_grant.old_device_key_hash,
-            expected_local_state_token: Some(current_token),
-            expires_at: Some(expected_grant.expires_at),
-            allow_auto_install: auto_install,
+        let decision = match self.evaluate_recovery_welcome_gate(sender_slot, rw, expected_grant)? {
+            GateDecision::Hold => {
+                return Ok(SiblingRecoveryJoinOutcome::PendingSettlement {
+                    group_id: expected_grant.group_id.clone(),
+                });
+            }
+            GateDecision::RefuseAndDiscard(error) => {
+                self.discard_sibling_recovery_grant(&expected_grant.group_id)?;
+                return Err(error);
+            }
+            GateDecision::Proceed(decision) => decision,
         };
+        let encoded_offer = self.encode_stored_offer(rw, &decision.grant, decision.live_token)?;
+        let (msg, peeled) =
+            self.build_recovery_welcome_messages(message_id, rw, encoded_offer, created_at);
 
-        match self.do_join_welcome(msg, (&peeled, content_id.clone()), route, ratchet_tree) {
+        match self.do_join_welcome(
+            msg,
+            (&peeled, content_id.clone()),
+            decision.route,
+            ratchet_tree,
+        ) {
             Ok(group_id) => Ok(SiblingRecoveryJoinOutcome::Installed { group_id }),
             Err(error @ EngineError::InvalidTransition(_)) => {
                 if let Some(stored_id) = self
@@ -2446,7 +3215,7 @@ impl<S: StorageProvider> Engine<S> {
                     Ok(SiblingRecoveryJoinOutcome::AwaitingConfirmation {
                         group_id: expected_grant.group_id.clone(),
                         welcome_id: stored_id,
-                        local_state_token: current_token,
+                        local_state_token: decision.live_token,
                     })
                 } else {
                     Err(error)
@@ -2485,11 +3254,25 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Retire every stored `kind 479` sibling recovery rejoin offer whose
-    /// grant deadline has passed, whose stored format predates `marmot#574`
-    /// (`version != 2`), or whose local branch token no longer matches.
+    /// `Lifetime.not_after` or `ratchet_tree.available_until` has passed, whose
+    /// active grant is gone/mismatched, or whose stored format is outdated, AND
+    /// retire any expired `ActiveSiblingRecoveryGrant` (`now >= kp_not_after`,
+    /// resolving Outcome (3) for covered `Disbanding`/`Leaving` gates).
     pub fn retire_expired_sibling_recovery_offers(&mut self) -> Result<Vec<GroupId>, EngineError> {
-        let candidates = self.stored_rejoin_welcomes()?;
+        let now = self.wall_clock.now().0;
         let mut retired_groups = Vec::new();
+        if let Some(store) = self.storage.sibling_recovery_grant_storage() {
+            for grant in store.list_active_sibling_recovery_grants()? {
+                if now >= grant.kp_not_after {
+                    let gid = grant.group_id.clone();
+                    if self.discard_sibling_recovery_grant(&gid)? && !retired_groups.contains(&gid)
+                    {
+                        retired_groups.push(gid);
+                    }
+                }
+            }
+        }
+        let candidates = self.stored_rejoin_welcomes()?;
         for candidate in candidates {
             let Ok(welcome) = serde_json::from_slice::<TransportMessage>(&candidate.welcome_bytes)
             else {
@@ -2503,6 +3286,17 @@ impl<S: StorageProvider> Engine<S> {
             let checked = self.rejoin_offers(vec![candidate]);
             if checked.every_offer_read && checked.offers.is_empty() {
                 self.retire_expired_rejoin_offer(&welcome_id)?;
+                // If an offer expired on `ratchet_tree.available_until` while
+                // covered, discard the active grant so Outcome (3) resolves.
+                if let Ok(offer) = StoredSiblingRecoveryOffer::decode(&welcome.payload)
+                    && (now >= offer.kp_not_after
+                        || offer
+                            .ratchet_tree
+                            .as_ref()
+                            .is_some_and(|rt| now >= rt.available_until))
+                {
+                    let _ = self.discard_sibling_recovery_grant(&group_id)?;
+                }
                 if !retired_groups.contains(&group_id) {
                     retired_groups.push(group_id);
                 }
@@ -2633,18 +3427,21 @@ impl<S: StorageProvider> Engine<S> {
     fn encode_stored_offer(
         &self,
         rw: &SiblingRecoveryWelcome,
-        expected_grant: &ExpectedSiblingRecoveryGrant,
+        grant: &ActiveSiblingRecoveryGrant,
+        live_token: [u8; 32],
     ) -> Result<Vec<u8>, EngineError> {
         StoredSiblingRecoveryOffer {
             version: StoredSiblingRecoveryOffer::VERSION,
-            group_id: expected_grant.group_id.clone(),
-            request_id: expected_grant.request_id,
-            coordinator_slot: expected_grant.coordinator_slot,
-            coordinator_key_hash: expected_grant.coordinator_key_hash,
-            old_device_key_hash: expected_grant.old_device_key_hash,
-            key_package_ref: expected_grant.key_package_ref.clone(),
-            local_state_token: expected_grant.local_state_token,
-            expires_at: expected_grant.expires_at,
+            group_id: grant.group_id.clone(),
+            request_id: grant.request_id,
+            coordinator_slot: grant.coordinator_slot,
+            coordinator_key_hash: grant.coordinator_key_hash,
+            old_device_key_hash: grant.old_device_key_hash,
+            key_package_ref: grant.key_package_ref.clone(),
+            local_state_token: live_token,
+            grant_expires_at: grant.grant_expires_at,
+            kp_not_after: grant.kp_not_after,
+            offer_corroborated: grant.offer_corroborated,
             corroborated_by_other_account: rw.corroborated_by_other_account,
             welcome: rw.welcome.clone(),
             ratchet_tree: rw.ratchet_tree.clone(),
@@ -2705,32 +3502,163 @@ impl<S: StorageProvider> Engine<S> {
         Ok((mls_group, record))
     }
 
-    fn validate_recovery_welcome_expectation(
+    /// Evaluate the normative `marmot#574` Installation Gate for an incoming
+    /// `recovery_welcome` without mutating group state or consuming keys
+    /// (durably recording `matching_welcome_observed = true` when holding on
+    /// `PendingSettlement`; callers perform any `RefuseAndDiscard` cleanup
+    /// cleanly outside read-only paths).
+    fn evaluate_recovery_welcome_gate(
         &self,
         sender_slot: DeviceSlotId,
         rw: &SiblingRecoveryWelcome,
         expected_grant: &ExpectedSiblingRecoveryGrant,
-    ) -> Result<(Group, [u8; 32]), EngineError> {
+    ) -> Result<GateDecision, EngineError> {
+        let group_id = &expected_grant.group_id;
         if sender_slot != expected_grant.coordinator_slot
             || rw.to != expected_grant.requester_slot
-            || rw.group_id != expected_grant.group_id
+            || rw.group_id != *group_id
             || rw.request_id != expected_grant.request_id
             || rw.key_package_ref != expected_grant.key_package_ref
-            || expected_grant.expires_at <= self.wall_clock.now().0
         {
             return Err(EngineError::GroupRecoverySourceMismatch {
-                group_id: expected_grant.group_id.clone(),
+                group_id: group_id.clone(),
             });
         }
-        let (mls_group, record) = self.requester_eligible_group(&expected_grant.group_id)?;
-        let current_token: [u8; 32] =
-            Sha256::digest(mls_group.epoch_authenticator().as_slice()).into();
-        if current_token != expected_grant.local_state_token {
+        let Some(active_grant) = self.active_sibling_recovery_grant(group_id)? else {
             return Err(EngineError::GroupRecoverySourceMismatch {
-                group_id: expected_grant.group_id.clone(),
+                group_id: group_id.clone(),
+            });
+        };
+        // A Welcome for a superseded or non-matching grant MUST be rejected
+        // WITHOUT discarding `active_grant` or `active_grant`'s private keys!
+        if sender_slot != active_grant.coordinator_slot
+            || rw.to != active_grant.requester_slot
+            || rw.group_id != active_grant.group_id
+            || rw.request_id != active_grant.request_id
+            || rw.key_package_ref != active_grant.key_package_ref
+            || expected_grant.coordinator_key_hash != active_grant.coordinator_key_hash
+            || expected_grant.old_device_key_hash != active_grant.old_device_key_hash
+        {
+            return Err(EngineError::GroupRecoverySourceMismatch {
+                group_id: group_id.clone(),
             });
         }
-        Ok((record, current_token))
+
+        let now = self.wall_clock.now().0;
+        let refused_mismatch = || {
+            GateDecision::RefuseAndDiscard(EngineError::GroupRecoverySourceMismatch {
+                group_id: group_id.clone(),
+            })
+        };
+        // Refusal checks (discard active_grant + unused private keys):
+        // Disbanded, Reinitialized, unrelated-removed, or past `kp_not_after`
+        // or `ratchet_tree.available_until` (NEVER `grant.expires_at`).
+        if self.storage.disband_tombstone(group_id)?.is_some()
+            || self.epoch_manager.is_disbanded(group_id)
+            || self.has_reinit_tombstone(group_id)?
+            || self.epoch_manager.is_reinitialized(group_id)
+            || now >= active_grant.kp_not_after
+            || rw
+                .ratchet_tree
+                .as_ref()
+                .is_some_and(|rt| now >= rt.available_until)
+        {
+            return Ok(refused_mismatch());
+        }
+        self.ensure_group_live(group_id)?;
+        let record = self.live_group_record(group_id)?;
+        if record.disbanded.is_some()
+            || record.reinitialized.is_some()
+            || (record.removed
+                && !active_grant.covered_by_active_commit
+                && !active_grant.covered_by_retained_pair)
+        {
+            return Ok(refused_mismatch());
+        }
+        if self.new_protocol_profile == ProtocolProfile::Current
+            && record.protocol_profile == ProtocolProfile::Legacy
+        {
+            return Ok(refused_mismatch());
+        }
+        let mls_group = self.load_mls_group(group_id)?;
+        if crate::app_components::group_requires_device_roster(&mls_group)? {
+            return Ok(refused_mismatch());
+        }
+
+        // Hold check: `PendingPublish`, `Merging`, or `Recovering` (or a live
+        // pending commit) holds without mutating state or discarding keys,
+        // while durably recording that a matching `recovery_welcome` was
+        // observed so timeout supersession remains refused across settlement
+        // and restart (`marmot#574`).
+        if self.epoch_manager.state(group_id).is_some_and(|state| {
+            matches!(
+                state,
+                cgka_traits::engine_state::EpochState::PendingPublish { .. }
+                    | cgka_traits::engine_state::EpochState::Merging { .. }
+                    | cgka_traits::engine_state::EpochState::Recovering { .. }
+            )
+        }) || mls_group.pending_commit().is_some()
+        {
+            if !active_grant.matching_welcome_observed {
+                let mut observed = active_grant;
+                observed.matching_welcome_observed = true;
+                grant_storage(self.storage.as_ref())?
+                    .put_active_sibling_recovery_grant(&observed)?;
+            }
+            return Ok(GateDecision::Hold);
+        }
+
+        let live_token: [u8; 32] =
+            Sha256::digest(mls_group.epoch_authenticator().as_slice()).into();
+        let offer_corroborated =
+            active_grant.offer_corroborated || expected_grant.corroborated_by_other_account;
+        let corroboration_downgraded = offer_corroborated && !rw.corroborated_by_other_account;
+        // At probe time no local gate (`Leaving`, `Disbanding`, `Reinitializing`)
+        // was active; a gate started after probe time changes the probe baseline
+        // and disqualifies automatic installation (requiring fresh confirmation).
+        let post_probe_gate_changed = self.leave_in_progress(group_id)?
+            || self.disbanding_in_progress(group_id)?
+            || self.reinitializing_in_progress(group_id)?;
+        let baseline_ok = if post_probe_gate_changed || active_grant.covered_by_retained_pair {
+            false
+        } else if active_grant.covered_by_active_commit {
+            active_grant.baseline_intact
+        } else {
+            active_grant.baseline_intact && live_token == active_grant.probe_local_state_token
+        };
+
+        let (allow_auto_install, require_local_assurance, require_epoch_advance_above) =
+            if active_grant.cancelled || !baseline_ok || corroboration_downgraded {
+                (false, false, None)
+            } else if active_grant.probe_unrecoverable || active_grant.user_confirmed {
+                (true, false, None)
+            } else {
+                // Automatic usable-copy grant: requires corroboration in the
+                // Welcome, local assurance (`authored_group_mutation == Some(false)`
+                // + no owed invites / retained non-reinvite intents + caller
+                // `allow_auto_install`), and `GroupContext.epoch > probe.epoch`.
+                let ok = rw.corroborated_by_other_account && expected_grant.allow_auto_install;
+                (ok, ok, ok.then_some(active_grant.probe_epoch).flatten())
+            };
+
+        let route = WelcomeRoute::SiblingRecovery {
+            from: sender_slot,
+            key_package_ref: rw.key_package_ref.clone(),
+            expected_group_id: group_id.clone(),
+            expected_coordinator_key_hash: active_grant.coordinator_key_hash,
+            expected_old_device_key_hash: active_grant.old_device_key_hash,
+            expected_local_state_token: Some(live_token),
+            kp_not_after: active_grant.kp_not_after,
+            ratchet_tree_available_until: rw.ratchet_tree.as_ref().map(|rt| rt.available_until),
+            allow_auto_install,
+            require_local_assurance,
+            require_epoch_advance_above,
+        };
+        Ok(GateDecision::Proceed(Box::new(ProceedGate {
+            grant: active_grant,
+            live_token,
+            route,
+        })))
     }
 
     fn build_recovery_welcome_messages(

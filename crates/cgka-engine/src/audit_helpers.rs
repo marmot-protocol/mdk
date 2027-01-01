@@ -691,6 +691,8 @@ pub(crate) fn engine_error_detail(err: &EngineError) -> Option<String> {
         | EngineError::GroupUnrecoverableRepairRequired { .. }
         | EngineError::GroupRecoveryUnsettled { .. }
         | EngineError::GroupRecoverySourceMismatch { .. }
+        | EngineError::SiblingRecoveryGrantActive { .. }
+        | EngineError::SiblingRecoverySupersessionConfirmationRequired { .. }
         | EngineError::Serialize(_)
         | EngineError::InvalidWelcome
         | EngineError::WelcomeRatchetTreeUnavailable

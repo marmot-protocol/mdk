@@ -160,14 +160,16 @@ pub use ratchet_tree_reference::{
     RatchetTreeInviteCustodyState, RatchetTreeLocator, RatchetTreeReference,
 };
 pub use sibling_recovery::{
-    ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY, MAX_SIBLING_RECOVERY_BODY_BYTES,
+    ActiveSiblingRecoveryGrant, ExpectedSiblingRecoveryGrant, KIND_SIBLING_RECOVERY,
+    MAX_RETAINED_SIBLING_RECOVERY_SUPERSEDED_PAIRS, MAX_SIBLING_RECOVERY_BODY_BYTES,
     MAX_SIBLING_RECOVERY_CONTROL_BODY_BYTES, MAX_SIBLING_RECOVERY_GROUP_ID_BYTES,
     MAX_SIBLING_RECOVERY_JSON_INTEGER, MAX_SIBLING_RECOVERY_KEY_PACKAGE_BYTES,
-    MAX_SIBLING_RECOVERY_KEY_PACKAGE_LIFETIME_SECS, SIBLING_RECOVERY_GRANT_TBS_DOMAIN,
-    SIBLING_RECOVERY_KEY_PACKAGE_MIN_MARGIN_SECS, SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS,
-    SIBLING_RECOVERY_MAX_SEND_TTL_SECS, SIBLING_RECOVERY_WIRE_VERSION,
-    SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome, SiblingRecoveryProbeEvaluation,
-    SiblingRecoveryStageOutcome, sibling_recovery_grant_tbs,
+    MAX_SIBLING_RECOVERY_KEY_PACKAGE_LIFETIME_SECS, RetainedSiblingRecoveryPair,
+    SIBLING_RECOVERY_GRANT_TBS_DOMAIN, SIBLING_RECOVERY_KEY_PACKAGE_MIN_MARGIN_SECS,
+    SIBLING_RECOVERY_MAX_RECEIVE_TTL_SECS, SIBLING_RECOVERY_MAX_SEND_TTL_SECS,
+    SIBLING_RECOVERY_WIRE_VERSION, SiblingRecoveryGrantOptions, SiblingRecoveryIneligibleReason,
+    SiblingRecoveryJoinOutcome, SiblingRecoveryProbeEvaluation, SiblingRecoveryStageOutcome,
+    sibling_recovery_grant_tbs,
 };
 pub use storage::{
     CommittedMembers, CommittedRoster, CommittedRosterStorage, CommittedRosterWrite,
@@ -176,7 +178,8 @@ pub use storage::{
     DisbandTombstoneStorage, ED25519_SIGNATURE_SCHEME_ID, GroupStorage, HydrationMessages,
     LeaveRequest, LeaveRequestStorage, MaintenanceStorage, MessageStorage, OpenMlsContentFilter,
     OutboundFanoutStorage, OutboundIntentStorage, QueuedOutboundIntent, RatchetTreeCustodyStorage,
-    RosterRevision, StorageError, StorageProvider, StorageResult, WelcomeStorage,
+    RosterRevision, SiblingRecoveryGrantStorage, StorageError, StorageProvider, StorageResult,
+    WelcomeStorage,
 };
 pub use threads::{
     NIP22_COMMENT_KIND, is_chat_message, is_nip22_comment, thread_message_parent, thread_root_tag,

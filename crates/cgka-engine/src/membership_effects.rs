@@ -217,7 +217,9 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<(), EngineError> {
         let after = self.canonical_membership_snapshot(group_id)?;
         let effects = self.storage.with_transaction(|storage| {
-            self.prepare_canonical_membership_effects_on_storage(storage, group_id, before, &after)
+            self.prepare_canonical_membership_effects_on_storage(
+                storage, group_id, before, &after, None,
+            )
         })?;
         self.finish_canonical_membership_effects(group_id, effects);
         Ok(())
@@ -231,6 +233,7 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
         before: &MembershipSnapshot,
         after: &MembershipSnapshot,
+        self_removal_evidence: Option<&crate::sibling_recovery::SelfRemovalCommitEvidence>,
     ) -> Result<CanonicalMembershipEffects, EngineError> {
         let mut record = self.live_group_record_in(storage, group_id)?;
         let mut events = Vec::new();
@@ -240,10 +243,23 @@ impl<S: StorageProvider> Engine<S> {
         let mut termination = None;
         if record.disbanded.is_none() {
             if !after.local_active {
-                termination = Some(crate::message_processor::prepare_local_group_termination(
-                    storage, record,
-                )?);
+                let disposition = Self::reconcile_sibling_recovery_on_local_removal_in(
+                    storage,
+                    group_id,
+                    self_removal_evidence,
+                    self.wall_clock.now().0,
+                )?;
+                let preserve_leave_request = disposition
+                    == crate::sibling_recovery::SiblingRecoveryRemovalDisposition::Covered;
+                termination = Some(
+                    crate::message_processor::prepare_local_group_termination_with_options(
+                        storage,
+                        record,
+                        preserve_leave_request,
+                    )?,
+                );
             } else {
+                Self::clear_sibling_recovery_coverage_on_restore_in(storage, group_id)?;
                 // Historical selection can restore an old removed marker even
                 // when the source copy was already live. Normalize the selected
                 // record independently of whether membership actually changed.

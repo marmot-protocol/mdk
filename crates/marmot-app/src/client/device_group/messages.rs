@@ -254,6 +254,12 @@ impl AppClient {
             {
                 return Ok(());
             }
+            // Discard any unconsumed stashed/held/stored `kind 479` recovery
+            // Welcome carried by this withdrawn device-group message without
+            // mutating chat state, active grant, or its private KeyPackage,
+            // reverting any matching `AwaitingConfirmation` episode back to
+            // `Granted` so a resend still heals (`marmot#574`).
+            self.handle_withdrawn_sibling_recovery_welcome_carrier(message_id)?;
             self.device_group_message_withdrawn(group_id, message_id);
             return Ok(());
         }

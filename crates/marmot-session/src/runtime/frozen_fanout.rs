@@ -1090,6 +1090,109 @@ where
                 .await;
         }
 
+        // `marmot#574`: a restored unattempted sibling-recovery Commit (e.g.
+        // after a crash while awaiting relay-limit discovery) MUST repeat
+        // pre-publish deliverability and `Lifetime.not_after` checks before
+        // freezing a fanout so restart never publishes an expired Commit or
+        // removes the requester's old leaf when the replacement Welcome cannot
+        // be delivered.
+        if cgka_traits::OutboundFanoutStorage::outbound_fanout(&self.session.storage, &message.id)
+            .map_err(SessionError::from)?
+            .is_none()
+            && let Ok(group_id) = self.session.pending_group_id(pending)
+        {
+            // Register ownership BEFORE the fallible Welcome lookup so any
+            // storage error cannot strand the already-drained `AutoPublish`
+            // Commit without a maintenance rollback owner.
+            self.note_sealing_commit(pending);
+            let staged_json_bytes = match self.session.staged_sibling_recovery_welcome_bytes(
+                &group_id,
+                &message.id,
+                self.wall_clock.now(),
+            ) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let _ = self
+                        .rollback_unstaged_pending(Some(pending), output, queue)
+                        .await;
+                    self.note_ratchet_tree_custody_changed();
+                    return Err(error.into());
+                }
+            };
+            if let Some(json_bytes) = staged_json_bytes {
+                if self.session.staged_sibling_recovery_welcome_expired(
+                    &group_id,
+                    &message.id,
+                    self.wall_clock.now(),
+                )? {
+                    self.rollback_unstaged_pending(Some(pending), output, queue)
+                        .await?;
+                    self.note_ratchet_tree_custody_changed();
+                    return Ok(());
+                }
+                let device_group_id = match self.device_tag_group.clone() {
+                    Some(dg) => Some(dg),
+                    None => {
+                        let mut found = None;
+                        for gid in self.session.live_group_ids()? {
+                            match self.session.app_component(
+                                &gid,
+                                cgka_traits::app_components::DEVICE_ROSTER_COMPONENT_ID,
+                            ) {
+                                Ok(Some(_)) => {
+                                    found = Some(gid);
+                                    break;
+                                }
+                                Ok(None) => {}
+                                Err(error)
+                                    if matches!(
+                                        error.as_engine_error(),
+                                        EngineError::GroupNotHydrated(_)
+                                            | EngineError::UnknownGroup(_)
+                                    ) => {}
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                        found
+                    }
+                };
+                let has_device_group_route = device_group_id.as_ref().is_some_and(|dg_id| {
+                    self.routing.group_subscriptions().into_iter().any(|route| {
+                        route.group_id == *dg_id
+                            && route.retained_since.is_none()
+                            && !route.endpoints.is_empty()
+                    })
+                });
+                // Fail closed when deferred hydration or unset routing means
+                // the device group's delivery limits cannot be checked: roll
+                // back the unexposed Commit instead of publishing without a
+                // deliverability check.
+                if !has_device_group_route {
+                    self.rollback_unstaged_pending(Some(pending), output, queue)
+                        .await?;
+                    self.note_ratchet_tree_custody_changed();
+                    return Ok(());
+                }
+                let raw_equiv = json_bytes.saturating_mul(3) / 4;
+                let (_, relay_oversized, _) = self
+                    .evaluate_sibling_welcome_delivery_details(device_group_id.as_ref(), raw_equiv)
+                    .await;
+                if relay_oversized
+                    || json_bytes > cgka_engine::sibling_recovery::MAX_SIBLING_RECOVERY_BODY_BYTES
+                    || self.session.staged_sibling_recovery_welcome_expired(
+                        &group_id,
+                        &message.id,
+                        self.wall_clock.now(),
+                    )?
+                {
+                    self.rollback_unstaged_pending(Some(pending), output, queue)
+                        .await?;
+                    self.note_ratchet_tree_custody_changed();
+                    return Ok(());
+                }
+            }
+        }
+
         // A pending MLS state has one frozen group-message artifact. Its first
         // relay acknowledgement releases MLS inside `drive_outbound_fanout`;
         // remaining targets continue as an independent durable obligation.
@@ -1545,7 +1648,9 @@ where
         let yield_before_attempt = relay_wait_yield
             .as_ref()
             .is_some_and(|signal| signal.clone().now_or_never().is_some());
-        let due = if yield_before_attempt {
+        let expired_unexposed_sibling_recovery =
+            self.unexposed_sibling_recovery_commit_expired(&fanout)?;
+        let due = if yield_before_attempt || expired_unexposed_sibling_recovery {
             Vec::new()
         } else {
             due_fanout_targets(&fanout, now_ms)
@@ -1773,6 +1878,18 @@ where
                         index,
                         refusal: None,
                     } => {
+                        // `marmot#574`: if `Lifetime.not_after` passed while
+                        // awaiting relay size checks on an unexposed
+                        // sibling-recovery Commit, stop before marking the
+                        // first attempt so `abandon_unsent_pending_commit`
+                        // atomically rolls back the Commit and condemns any
+                        // external blob without contacting any relay.
+                        if self.unexposed_sibling_recovery_commit_expired(&fanout)? {
+                            checking.clear();
+                            ready.clear();
+                            pending_sends.clear();
+                            break;
+                        }
                         // Past quorum, a send started now would be cancelled or
                         // immediately detached before finishing; the target stays
                         // unmarked for the next pass. The attempt is dated now,
@@ -2138,6 +2255,35 @@ where
         Ok(true)
     }
 
+    /// Whether `fanout` is an unexposed (`accepted_targets == 0 && !possible_exposure`)
+    /// pending sibling-recovery Commit whose `Lifetime.not_after` (`deliver_until`)
+    /// has already passed (`marmot#574`).
+    fn unexposed_sibling_recovery_commit_expired(
+        &self,
+        fanout: &OutboundFanout,
+    ) -> AccountResult<bool> {
+        if !is_group_commit(fanout)
+            || fanout.outcome().accepted_targets > 0
+            || fanout.possible_exposure()
+        {
+            return Ok(false);
+        }
+        let Some(group_id) = fanout.group_id() else {
+            return Ok(false);
+        };
+        if fanout.pending_ref().is_none() {
+            return Ok(false);
+        }
+        let commit_id = fanout
+            .pending_origin_message_id()
+            .unwrap_or_else(|| fanout.message_id());
+        Ok(self.session.staged_sibling_recovery_welcome_expired(
+            group_id,
+            commit_id,
+            self.wall_clock.now(),
+        )?)
+    }
+
     /// Give up a pending commit that reached no relay (mdk#2332). Past the
     /// bound, when no target accepted the commit, none may hold it
     /// ([`OutboundFanout::possible_exposure`]) and some are still owed, every
@@ -2149,7 +2295,10 @@ where
     /// most hourly, any answer to a read of the commit from its relays. A read
     /// only shows that the device is online; whether the commit may roll back
     /// is the exposure record's alone (mdk#1577). A read that returns the
-    /// commit confirms it. Offline, nothing changes and the commit waits.
+    /// commit confirms it. Offline, nothing changes and the commit waits —
+    /// except for an unexposed sibling-recovery Commit whose `Lifetime.not_after`
+    /// has passed (`marmot#574`), which rolls back immediately and condemns any
+    /// uploaded external ratchet-tree blob even offline.
     pub(super) async fn abandon_unsent_pending_commit(
         &mut self,
         fanout: &mut OutboundFanout,
@@ -2160,64 +2309,72 @@ where
     ) -> AccountResult<()> {
         let now_ms = self.wall_clock.now_ms();
         let targets = fanout.request().target.endpoints().len();
-        let pending = match unsent_commit_recovery(fanout, now_ms) {
-            UnsentCommitRecovery::Wait => return Ok(()),
-            UnsentCommitRecovery::RollBack(pending) => pending,
-            UnsentCommitRecovery::ReadForReachability(pending) => {
-                // Record the read before it is sent, so a restart while it is in
-                // flight does not read again within the hour.
-                fanout.record_reachability_read(now_ms);
-                self.session.put_outbound_fanout(fanout)?;
-                let answers = self
-                    .adapter
-                    .read_back(
-                        &fanout.request().account_id,
-                        &fanout.request().message,
-                        fanout.request().target.endpoints(),
-                    )
-                    .await;
-                let mut found = 0_usize;
-                let mut answered = 0_usize;
-                for (index, answer) in answers.into_iter().enumerate().take(targets) {
-                    match answer {
-                        TransportReadBack::Found => {
-                            answered += 1;
-                            found += usize::from(
-                                fanout
-                                    .acknowledge_target(index, FanoutAcknowledgement::ReadBack)?,
-                            );
+        let pending = if self.unexposed_sibling_recovery_commit_expired(fanout)? {
+            let Some(pending) = fanout.pending_ref() else {
+                return Ok(());
+            };
+            pending
+        } else {
+            match unsent_commit_recovery(fanout, now_ms) {
+                UnsentCommitRecovery::Wait => return Ok(()),
+                UnsentCommitRecovery::RollBack(pending) => pending,
+                UnsentCommitRecovery::ReadForReachability(pending) => {
+                    // Record the read before it is sent, so a restart while it is in
+                    // flight does not read again within the hour.
+                    fanout.record_reachability_read(now_ms);
+                    self.session.put_outbound_fanout(fanout)?;
+                    let answers = self
+                        .adapter
+                        .read_back(
+                            &fanout.request().account_id,
+                            &fanout.request().message,
+                            fanout.request().target.endpoints(),
+                        )
+                        .await;
+                    let mut found = 0_usize;
+                    let mut answered = 0_usize;
+                    for (index, answer) in answers.into_iter().enumerate().take(targets) {
+                        match answer {
+                            TransportReadBack::Found => {
+                                answered += 1;
+                                found +=
+                                    usize::from(fanout.acknowledge_target(
+                                        index,
+                                        FanoutAcknowledgement::ReadBack,
+                                    )?);
+                            }
+                            TransportReadBack::NotFound => answered += 1,
+                            TransportReadBack::NoAnswer => {}
                         }
-                        TransportReadBack::NotFound => answered += 1,
-                        TransportReadBack::NoAnswer => {}
                     }
+                    tracing::debug!(
+                        target: TRACE_TARGET,
+                        method = "abandon_unsent_pending_commit",
+                        read = targets,
+                        answered,
+                        found,
+                        "read an unsent pending commit back to learn whether the device is online"
+                    );
+                    if found > 0 {
+                        // The acceptance is observed when the read answered.
+                        self.session
+                            .put_observed_outbound_fanout(fanout, self.wall_clock.now_ms())?;
+                        self.resolve_outbound_fanout_mls(
+                            fanout,
+                            output,
+                            queue,
+                            context,
+                            pass,
+                            MlsSettlementPoint::PassFinished,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    if answered == 0 {
+                        return Ok(());
+                    }
+                    pending
                 }
-                tracing::debug!(
-                    target: TRACE_TARGET,
-                    method = "abandon_unsent_pending_commit",
-                    read = targets,
-                    answered,
-                    found,
-                    "read an unsent pending commit back to learn whether the device is online"
-                );
-                if found > 0 {
-                    // The acceptance is observed when the read answered.
-                    self.session
-                        .put_observed_outbound_fanout(fanout, self.wall_clock.now_ms())?;
-                    self.resolve_outbound_fanout_mls(
-                        fanout,
-                        output,
-                        queue,
-                        context,
-                        pass,
-                        MlsSettlementPoint::PassFinished,
-                    )
-                    .await?;
-                    return Ok(());
-                }
-                if answered == 0 {
-                    return Ok(());
-                }
-                pending
             }
         };
         let mut abandoned = fanout.clone();
@@ -2226,6 +2383,7 @@ where
             give_up_unsent_commit(&mut self.session, pending, &mut abandoned, pass).await?;
         *fanout = abandoned;
         self.record_pending_commit_change(fanout, context, PendingCommitChange::GivenUp, now_ms);
+        self.note_ratchet_tree_custody_changed();
         tracing::info!(
             target: TRACE_TARGET,
             method = "abandon_unsent_pending_commit",

@@ -655,19 +655,16 @@ where
             })
     }
 
-    /// Evaluate an inline `SiblingWelcome` of `raw_inline_bytes` against
-    /// Policy A (64 KiB cap) and `device_group_id`'s group relay limits.
-    /// Returns `(needs_external_tree, inline_explicitly_admitted)`.
-    pub(super) async fn evaluate_sibling_welcome_delivery(
+    /// Evaluate an inline `SiblingWelcome` (or `kind 479` `recovery_welcome`)
+    /// of `raw_inline_bytes` against Policy A (64 KiB cap) and `device_group_id`'s
+    /// group relay limits.
+    /// Returns `(needs_external_tree, relay_oversized, inline_explicitly_admitted)`.
+    pub(super) async fn evaluate_sibling_welcome_delivery_details(
         &mut self,
         device_group_id: Option<&GroupId>,
         raw_inline_bytes: usize,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, bool) {
         let estimated_event_bytes = (raw_inline_bytes.saturating_mul(16) / 9).saturating_add(1_024);
-        if let Some(dg_id) = device_group_id {
-            self.warm_size_check_limits_for_group_and_recipients(Some(dg_id), &[])
-                .await;
-        }
         let device_group_target = device_group_id.and_then(|dg_id| {
             self.routing
                 .group_subscriptions()
@@ -679,6 +676,11 @@ where
                     endpoints: route.endpoints,
                 })
         });
+        if let Some(TransportPublishTarget::Group { endpoints, .. }) = &device_group_target
+            && !endpoints.is_empty()
+        {
+            self.adapter.warm_event_limits(endpoints).await;
+        }
         let limits = self.adapter.event_size_limits();
         let relay_oversized = device_group_target.as_ref().is_some_and(|target| {
             let eps = limits.publish_endpoints(target);
@@ -702,8 +704,23 @@ where
         let exceeds_threshold = estimated_event_bytes > self.ratchet_tree_inline_threshold_bytes;
         (
             exceeds_threshold || relay_oversized,
+            relay_oversized,
             inline_explicitly_admitted,
         )
+    }
+
+    /// Evaluate an inline `SiblingWelcome` of `raw_inline_bytes` against
+    /// Policy A (64 KiB cap) and `device_group_id`'s group relay limits.
+    /// Returns `(needs_external_tree, inline_explicitly_admitted)`.
+    pub(super) async fn evaluate_sibling_welcome_delivery(
+        &mut self,
+        device_group_id: Option<&GroupId>,
+        raw_inline_bytes: usize,
+    ) -> (bool, bool) {
+        let (needs_external_tree, _relay_oversized, inline_explicitly_admitted) = self
+            .evaluate_sibling_welcome_delivery_details(device_group_id, raw_inline_bytes)
+            .await;
+        (needs_external_tree, inline_explicitly_admitted)
     }
 
     async fn handle_drained_queued_upload_failure(

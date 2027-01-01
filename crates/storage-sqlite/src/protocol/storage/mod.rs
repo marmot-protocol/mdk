@@ -31,6 +31,7 @@ pub(crate) mod record_codec;
 pub(crate) mod reinit_lineage;
 mod roster_tag_keys;
 mod sibling_adds;
+mod sibling_recovery_grants;
 pub(crate) mod snapshots;
 mod transport_routes;
 mod welcome_delivery_ledger;

@@ -7637,6 +7637,7 @@ async fn a_published_key_package_with_a_refused_relay_is_due_at_its_backoff() {
 }
 include!("runtime/welcome_delivery_record.rs");
 include!("runtime/welcome_deadline.rs");
+include!("runtime/sibling_recovery.rs");
 
 #[tokio::test]
 async fn runtime_ciphersuite_accessors_and_chosen_id_group_creation() {

@@ -2658,7 +2658,19 @@ impl<S: StorageProvider> Engine<S> {
                 )?;
             }
             crate::reinit::delete_local_reinit_offers_for_group(storage, group_id)?;
-            super::prepare_local_group_termination(storage, group)
+            let disposition = Self::reconcile_sibling_recovery_on_local_removal_in(
+                storage,
+                group_id,
+                None,
+                self.wall_clock.now().0,
+            )?;
+            let preserve_leave_request =
+                disposition == crate::sibling_recovery::SiblingRecoveryRemovalDisposition::Covered;
+            super::prepare_local_group_termination_with_options(
+                storage,
+                group,
+                preserve_leave_request,
+            )
         })?;
         if account_departed {
             self.push_group_state_change(group_id, epoch, actor, change, None);

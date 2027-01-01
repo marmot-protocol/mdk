@@ -574,6 +574,8 @@ register_migrations! {
     mod migration_0276_attachment_keep_age_index;
     #[path = "migrations/0277_sibling_recovery_v574.rs"]
     mod migration_0277_sibling_recovery_v574;
+    #[path = "migrations/0278_sibling_recovery_active_grants.rs"]
+    mod migration_0278_sibling_recovery_active_grants;
 }
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,

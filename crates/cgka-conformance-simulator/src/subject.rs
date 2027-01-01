@@ -2744,7 +2744,9 @@ pub(crate) fn classify_engine_error(error: &EngineError) -> (SubjectFailureCateg
         // violation: the state is durable and names its own repair path.
         | EngineError::GroupUnrecoverableRepairRequired { .. }
         | EngineError::GroupRecoveryUnsettled { .. }
-        | EngineError::GroupRecoverySourceMismatch { .. } => {
+        | EngineError::GroupRecoverySourceMismatch { .. }
+        | EngineError::SiblingRecoveryGrantActive { .. }
+        | EngineError::SiblingRecoverySupersessionConfirmationRequired { .. } => {
             SubjectFailureCategory::ExpectedRefusal
         }
     };
@@ -2830,6 +2832,10 @@ fn observe_engine_error(error: &EngineError) -> String {
         EngineError::InvalidTransition(_) => "invalid_transition",
         EngineError::GroupRecoveryUnsettled { .. } => "group_recovery_unsettled",
         EngineError::GroupRecoverySourceMismatch { .. } => "group_recovery_source_mismatch",
+        EngineError::SiblingRecoveryGrantActive { .. } => "sibling_recovery_grant_active",
+        EngineError::SiblingRecoverySupersessionConfirmationRequired { .. } => {
+            "sibling_recovery_supersession_confirmation_required"
+        }
         EngineError::GroupUnrecoverableRepairRequired { .. } => {
             "group_unrecoverable_repair_required"
         }

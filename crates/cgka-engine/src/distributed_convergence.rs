@@ -2410,7 +2410,11 @@ impl<S: StorageProvider> Engine<S> {
                             );
                             Some(
                                 self.prepare_canonical_membership_effects_on_storage(
-                                    storage, group_id, before, &after,
+                                    storage,
+                                    group_id,
+                                    before,
+                                    &after,
+                                    output.self_removal_evidence.as_ref(),
                                 )
                                 .map_err(|error| {
                                     OpenMlsProjectionError::Storage(error.to_string())

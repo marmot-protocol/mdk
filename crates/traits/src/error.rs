@@ -298,6 +298,17 @@ pub enum EngineError {
     #[error("group recovery source no longer matches")]
     GroupRecoverySourceMismatch { group_id: GroupId },
 
+    /// Signing a new sibling recovery grant was refused because an active
+    /// grant for this group has not yet reached `grant.expires_at` or has
+    /// already observed a matching Commit or Welcome (`marmot#574`).
+    #[error("an active sibling recovery grant already exists for this group")]
+    SiblingRecoveryGrantActive { group_id: GroupId },
+
+    /// Superseding an expired sibling recovery grant that retained the chat
+    /// leaf signing key requires explicit caller confirmation (`marmot#574`).
+    #[error("superseding a sibling recovery grant with a retained signer requires confirmation")]
+    SiblingRecoverySupersessionConfirmationRequired { group_id: GroupId },
+
     /// Illegal state-machine transition (from
     /// [`crate::engine_state::InvalidTransition`]). Indicates an engine bug.
     #[error(transparent)]
@@ -478,8 +489,12 @@ impl EngineError {
                 "group_unrecoverable_repair_required"
             }
             EngineError::InvalidTransition(_) => "invalid_transition",
-            EngineError::GroupRecoveryUnsettled { .. } => "group_recovery_unsettled",
+            EngineError::GroupRecoveryUnsettled { .. }
+            | EngineError::SiblingRecoveryGrantActive { .. } => "group_recovery_unsettled",
             EngineError::GroupRecoverySourceMismatch { .. } => "group_recovery_source_mismatch",
+            EngineError::SiblingRecoverySupersessionConfirmationRequired { .. } => {
+                "rejoin_confirmation_required"
+            }
             EngineError::Storage(_) => "storage",
             EngineError::Peeler(_) => "peeler",
             EngineError::EventTooLarge { .. } => "event_too_large",

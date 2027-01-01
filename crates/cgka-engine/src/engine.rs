@@ -3950,15 +3950,47 @@ impl<S: StorageProvider> Engine<S> {
             if !valid_origin {
                 return Err(GroupHydrationQuarantineReason::PendingCommitRecoveryFailed);
             }
-            Some((
-                pending_ref,
-                prior_epoch,
-                origin_message_id,
-                fanout
-                    .pending_kind()
-                    .unwrap_or(cgka_traits::FanoutPendingKind::GroupEvolution),
-                fanout.queued_intent_id().cloned(),
-            ))
+            // `marmot#574`: if a durable pending fanout belongs to a never-attempted
+            // (zero relay acceptances, zero possible exposure) sibling-recovery
+            // Commit whose `Lifetime.not_after` (`deliver_until`) passed before
+            // first publication (or whose external ratchet-tree blob is unuploaded
+            // or condemned), abandon it cleanly during hydration so
+            // `drive_outbound_fanout` never publishes an expired Commit. Keep
+            // possibly-exposed or partially-accepted Commits retained.
+            let abandon_reason =
+                if fanout.outcome().accepted_targets == 0 && !fanout.possible_exposure() {
+                    self.never_attempted_sibling_recovery_abandon_reason(
+                        group_id,
+                        prior_epoch,
+                        stored_message_id,
+                        self.wall_clock.now(),
+                    )?
+                } else {
+                    None
+                };
+            if let Some(condemn_reason) = abandon_reason {
+                self.abandon_staged_sibling_recovery_commit_on_hydrate(
+                    group_id,
+                    &mut mls_group,
+                    &mut group,
+                    prior_epoch,
+                    stored_message_id,
+                    Some(fanout.message_id()),
+                    condemn_reason,
+                    self.wall_clock.now(),
+                )?;
+                None
+            } else {
+                Some((
+                    pending_ref,
+                    prior_epoch,
+                    origin_message_id,
+                    fanout
+                        .pending_kind()
+                        .unwrap_or(cgka_traits::FanoutPendingKind::GroupEvolution),
+                    fanout.queued_intent_id().cloned(),
+                ))
+            }
         } else {
             None
         };
@@ -4429,6 +4461,154 @@ impl<S: StorageProvider> Engine<S> {
         }
     }
 
+    /// Inspect whether a never-attempted (zero relay acceptances, zero possible
+    /// exposure) staged sibling-recovery Commit at `(group_id, source_epoch)`
+    /// must be abandoned during hydration because its `Lifetime.not_after`
+    /// (`deliver_until`) passed before first publication or its external
+    /// ratchet-tree blob is unuploaded/condemned (`marmot#574`).
+    fn never_attempted_sibling_recovery_abandon_reason(
+        &self,
+        group_id: &GroupId,
+        source_epoch: EpochId,
+        commit_message_id: &MessageId,
+        hydrate_now: cgka_traits::Timestamp,
+    ) -> Result<Option<&'static str>, GroupHydrationQuarantineReason> {
+        use GroupHydrationQuarantineReason::PendingCommitRecoveryFailed;
+        let mut active_staged = false;
+        let mut expired = false;
+        for row in self
+            .storage
+            .list_openmls_messages_in_states(
+                group_id,
+                &[MessageState::Sent],
+                source_epoch,
+                cgka_traits::storage::OpenMlsContentFilter::NoOpenMlsMessage,
+            )
+            .map_err(|_| PendingCommitRecoveryFailed)?
+        {
+            if row.epoch == source_epoch
+                && let Ok(StoredMessagePayload::StagedSiblingRecoveryWelcome {
+                    ref origin_commit_id,
+                    deliver_until,
+                    ..
+                }) = StoredMessagePayload::decode(&row.payload)
+                && origin_commit_id == commit_message_id
+            {
+                active_staged = true;
+                if hydrate_now >= deliver_until {
+                    expired = true;
+                }
+            }
+        }
+        if !active_staged {
+            return Ok(None);
+        }
+        let unuploaded_blob = self
+            .storage
+            .find_outbound_ratchet_tree_blob_by_commit(group_id, commit_message_id)
+            .map_err(|_| PendingCommitRecoveryFailed)?
+            .is_some_and(|blob| {
+                blob.locators.is_empty()
+                    || blob.state
+                        == cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState::Condemned
+            });
+        if unuploaded_blob {
+            Ok(Some("unuploaded_on_restart"))
+        } else if expired {
+            Ok(Some("kp_expired_before_publish"))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Atomically abandon a never-attempted staged sibling-recovery Commit
+    /// during hydration, retiring its staged Welcomes, condemning any external
+    /// ratchet-tree blob, clearing the pending OpenMLS commit, removing any
+    /// matching pending outbound fanout and `GroupEvolution`, and re-deriving
+    /// the stored `Group` projection.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hydration abandonment updates MLS state, group projection, staged welcomes, fanout, and blob custody atomically"
+    )]
+    fn abandon_staged_sibling_recovery_commit_on_hydrate(
+        &mut self,
+        group_id: &GroupId,
+        mls_group: &mut openmls::group::MlsGroup,
+        group: &mut Group,
+        source_epoch: EpochId,
+        commit_message_id: &MessageId,
+        fanout_message_id: Option<&MessageId>,
+        condemn_reason: &'static str,
+        now: cgka_traits::Timestamp,
+    ) -> Result<(), GroupHydrationQuarantineReason> {
+        use GroupHydrationQuarantineReason::PendingCommitRecoveryFailed;
+        let retention_secs = self.ratchet_tree_custody_policy.retention_secs;
+        self.storage
+            .with_transaction(|storage| {
+                crate::message_processor::transition_staged_invite_welcomes(
+                    storage,
+                    group_id,
+                    source_epoch,
+                    Some(commit_message_id),
+                    MessageState::Failed,
+                    now,
+                    retention_secs,
+                )?;
+                crate::ratchet_tree_custody::condemn_blob_for_commit(
+                    storage,
+                    group_id,
+                    commit_message_id,
+                    condemn_reason,
+                    true,
+                    now.0,
+                )?;
+                let tx_provider = crate::provider::EngineOpenMlsProvider::<S>::new(
+                    &self.crypto,
+                    storage.mls_storage(),
+                );
+                let tx_mls_storage =
+                    <crate::provider::EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::storage(
+                        &tx_provider,
+                    );
+                mls_group
+                    .clear_pending_commit(tx_mls_storage)
+                    .map_err(|e| EngineError::Backend(format!("clear_pending: {e:?}")))?;
+                if let Some(fid) = fanout_message_id {
+                    storage.delete_outbound_fanout(fid)?;
+                }
+                if let Some(tx_maint) = storage.maintenance_storage() {
+                    for evolution in tx_maint.list_group_evolutions_for_group(group_id)? {
+                        if evolution.signed_message_id.as_ref() == Some(commit_message_id) {
+                            tx_maint.delete_group_evolution(&evolution.id)?;
+                        }
+                    }
+                }
+                group.epoch = EpochId(mls_group.epoch().as_u64());
+                group.members = crate::group_lifecycle::marmot_members(mls_group);
+                group.required_capabilities =
+                    crate::capability_manager::required_capabilities_from_group(mls_group);
+                crate::group_lifecycle::mirror_app_components_into_record(mls_group, group);
+                storage.put_group_with_roster(
+                    group,
+                    &crate::group_lifecycle::committed_members(mls_group),
+                )?;
+                Ok::<_, EngineError>(())
+            })
+            .map_err(|_| PendingCommitRecoveryFailed)?;
+        self.audit_group(
+            group_id,
+            AuditEventKind::PendingCommitRecoveredOnOpen {
+                recovered_epoch: group.epoch.0,
+            },
+        );
+        self.events_buf
+            .push_back(cgka_traits::engine::GroupEvent::PendingCommitRecovered {
+                group_id: group_id.clone(),
+                recovered_epoch: group.epoch,
+            });
+        Ok(())
+    }
+
     /// Restore a prepared/attempted evolution from its exact signed transport
     /// record instead of clearing the surviving OpenMLS pending commit.
     ///
@@ -4519,7 +4699,9 @@ impl<S: StorageProvider> Engine<S> {
                 .unsealed_welcomes_for_evolution(group_id, source_epoch, &message_id)
                 .map_err(|_| PendingCommitRecoveryFailed)?;
             let mut active_staged_sibling_recovery = 0usize;
+            let mut active_staged_sibling_recovery_expired = false;
             let mut retired_staged_sibling_recovery = 0usize;
+            let hydrate_now = self.wall_clock.now();
             for row in self
                 .storage
                 .list_openmls_messages_in_states(
@@ -4531,16 +4713,18 @@ impl<S: StorageProvider> Engine<S> {
                 .map_err(|_| PendingCommitRecoveryFailed)?
             {
                 if row.epoch == source_epoch
-                    && matches!(
-                        StoredMessagePayload::decode(&row.payload),
-                        Ok(StoredMessagePayload::StagedSiblingRecoveryWelcome {
-                            ref origin_commit_id,
-                            ..
-                        }) if origin_commit_id == &message_id
-                    )
+                    && let Ok(StoredMessagePayload::StagedSiblingRecoveryWelcome {
+                        ref origin_commit_id,
+                        deliver_until,
+                        ..
+                    }) = StoredMessagePayload::decode(&row.payload)
+                    && origin_commit_id == &message_id
                 {
                     if row.state == MessageState::Sent {
                         active_staged_sibling_recovery += 1;
+                        if hydrate_now >= deliver_until {
+                            active_staged_sibling_recovery_expired = true;
+                        }
                     } else {
                         retired_staged_sibling_recovery += 1;
                     }
@@ -4553,11 +4737,18 @@ impl<S: StorageProvider> Engine<S> {
             }
             // If an active ExternalReference sibling recovery Commit crashed
             // BEFORE its ratchet-tree blob received upload locators (or its
-            // blob was condemned), do NOT push it into AutoPublish — doing so
-            // would publish a tree-less Commit whose Welcome cannot be joined.
-            // Roll back the unpublished staged Commit cleanly so the group
-            // returns to Stable and a fresh recovery attempt can proceed.
+            // blob was condemned), OR if `Lifetime.not_after` passed before
+            // first publication of a never-attempted Commit (`marmot#574`),
+            // abandon the staged Commit cleanly and condemn its blob so the
+            // group returns to Stable without publishing an unusable Commit.
             if active_staged_sibling_recovery > 0 {
+                let fanout_unexposed = self
+                    .storage
+                    .outbound_fanout(&message_id)
+                    .map_err(|_| PendingCommitRecoveryFailed)?
+                    .is_none_or(|fanout| {
+                        fanout.outcome().accepted_targets == 0 && !fanout.possible_exposure()
+                    });
                 let unuploaded_blob = self
                     .storage
                     .find_outbound_ratchet_tree_blob_by_commit(group_id, &message_id)
@@ -4567,68 +4758,24 @@ impl<S: StorageProvider> Engine<S> {
                             || blob.state
                                 == cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState::Condemned
                     });
-                if unuploaded_blob {
-                    let now = self.wall_clock.now();
-                    let retention_secs = self.ratchet_tree_custody_policy.retention_secs;
-                    self.storage
-                        .with_transaction(|storage| {
-                            crate::message_processor::transition_staged_invite_welcomes(
-                                storage,
-                                group_id,
-                                source_epoch,
-                                Some(&message_id),
-                                MessageState::Failed,
-                                now,
-                                retention_secs,
-                            )?;
-                            crate::ratchet_tree_custody::condemn_blob_for_commit(
-                                storage,
-                                group_id,
-                                &message_id,
-                                "unuploaded_on_restart",
-                                true,
-                                now.0,
-                            )?;
-                            let tx_provider = crate::provider::EngineOpenMlsProvider::<S>::new(
-                                &self.crypto,
-                                storage.mls_storage(),
-                            );
-                            let tx_mls_storage =
-                                <crate::provider::EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::storage(
-                                    &tx_provider,
-                                );
-                            mls_group
-                                .clear_pending_commit(tx_mls_storage)
-                                .map_err(|e| EngineError::Backend(format!("clear_pending: {e:?}")))?;
-                            if let Some(tx_maint) = storage.maintenance_storage() {
-                                tx_maint.delete_group_evolution(&evolution.id)?;
-                            }
-                            group.epoch = EpochId(mls_group.epoch().as_u64());
-                            group.members = crate::group_lifecycle::marmot_members(mls_group);
-                            group.required_capabilities =
-                                crate::capability_manager::required_capabilities_from_group(mls_group);
-                            crate::group_lifecycle::mirror_app_components_into_record(
-                                mls_group, group,
-                            );
-                            storage.put_group_with_roster(
-                                group,
-                                &crate::group_lifecycle::committed_members(mls_group),
-                            )?;
-                            Ok::<_, EngineError>(())
-                        })
-                        .map_err(|_| PendingCommitRecoveryFailed)?;
-                    self.audit_group(
+                let never_attempted_expired =
+                    active_staged_sibling_recovery_expired && fanout_unexposed;
+                if unuploaded_blob || never_attempted_expired {
+                    let condemn_reason = if unuploaded_blob {
+                        "unuploaded_on_restart"
+                    } else {
+                        "kp_expired_before_publish"
+                    };
+                    self.abandon_staged_sibling_recovery_commit_on_hydrate(
                         group_id,
-                        AuditEventKind::PendingCommitRecoveredOnOpen {
-                            recovered_epoch: group.epoch.0,
-                        },
-                    );
-                    self.events_buf.push_back(
-                        cgka_traits::engine::GroupEvent::PendingCommitRecovered {
-                            group_id: group_id.clone(),
-                            recovered_epoch: group.epoch,
-                        },
-                    );
+                        mls_group,
+                        group,
+                        source_epoch,
+                        &message_id,
+                        None,
+                        condemn_reason,
+                        hydrate_now,
+                    )?;
                     return Ok(false);
                 }
             }
@@ -4702,6 +4849,13 @@ impl<S: StorageProvider> Engine<S> {
         stored_message_records: &[cgka_traits::message::MessageRecord],
     ) -> Result<Option<LeaveRequest>, StorageError> {
         if !crate::identity::local_copy_is_member(group, self.identity.self_id()) {
+            // `marmot#574`: after a Commit-first covered removal, preserve an
+            // active `Leaving` gate across restarts and `grant.expires_at`
+            // until replacement installs or the grant is discarded / reaches
+            // `Lifetime.not_after`.
+            if self.has_live_covered_sibling_recovery_grant_in(self.storage.as_ref(), group_id)? {
+                return self.storage.leave_request(group_id);
+            }
             self.storage.clear_leave_request(group_id)?;
             return Ok(None);
         }

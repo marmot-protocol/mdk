@@ -130,6 +130,8 @@ fn reports_the_device(error: &EngineError) -> bool {
         | EngineError::AccountEntryChanged { .. }
         | EngineError::AccountEntryUnsettled { .. }
         | EngineError::GroupRecoverySourceMismatch { .. }
+        | EngineError::SiblingRecoveryGrantActive { .. }
+        | EngineError::SiblingRecoverySupersessionConfirmationRequired { .. }
         | EngineError::InvalidTransition(_)
         | EngineError::Serialize(_)
         // Every OpenMLS error, verdicts included; see the module docs.
