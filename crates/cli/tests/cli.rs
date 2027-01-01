@@ -1991,8 +1991,11 @@ fn stop_owned_test_daemon(mut daemon: DaemonGuard) {
     daemon.stop();
 }
 
-/// The pids of running `wnd` processes started with `--socket <socket>`. A
-/// zombie has no arguments left to match, so it is never returned.
+/// The pids of running `wnd` processes started with `--socket <socket>`, as
+/// given or in its resolved directory: `wn daemon start` resolves the home, so
+/// without a `--socket` of its own it passes on `/private/var/...` for a macOS
+/// temp dir in `/var/...`. A zombie has no arguments left to match, so it is
+/// never returned.
 fn wnd_pids_for_socket(socket: &Path) -> Vec<libc::pid_t> {
     // `ucomm` is the bare executable name, so the match does not depend on
     // how the path to `wnd` is spelled.
@@ -2003,7 +2006,15 @@ fn wnd_pids_for_socket(socket: &Path) -> Vec<libc::pid_t> {
     else {
         return Vec::new();
     };
-    wnd_pids_in_ps_output(&String::from_utf8_lossy(&ps.stdout), socket)
+    let ps = String::from_utf8_lossy(&ps.stdout);
+    let mut pids = wnd_pids_in_ps_output(&ps, socket);
+    if let (Some(dir), Some(name)) = (socket.parent(), socket.file_name())
+        && let Ok(dir) = dir.canonicalize()
+        && dir.join(name) != socket
+    {
+        pids.extend(wnd_pids_in_ps_output(&ps, &dir.join(name)));
+    }
+    pids
 }
 
 /// Pick the `wnd` processes serving `socket` out of `ps -o pid= -o ucomm=
@@ -2124,7 +2135,9 @@ fn daemon_guard_stops_a_detached_wnd_when_its_test_panics() {
 
     let pid = pid_after_panicking_with(|| {
         let daemon = DaemonGuard::detached(&socket);
-        let start = successful_output(&mut daemon_start_command(home.path(), &socket));
+        // No `--socket`: `wnd` gets the one of its resolved home, which in a
+        // macOS temp dir is spelled differently from `socket`.
+        let start = successful_output(wn(home.path()).args(["daemon", "start"]));
         let start: Value = serde_json::from_slice(&start.stdout).expect("start stdout JSON");
         let pid = start["result"]["pid"]
             .as_i64()
