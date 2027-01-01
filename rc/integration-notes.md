@@ -1,18 +1,18 @@
-# MDK 0.25.0 → 0.26.0-rc.3 Integration Guide
+# MDK 0.25.0 → 0.26.0-rc.4 Integration Guide
 
 ## Scope and provenance
 
 - **Baseline:** `v0.25.0` (`cf2cf675c4a39ceabaa182be62ccf134a731a0dd`)
-- **Target:** `0.26.0-rc.3` (`019889c2795b8a66b5365591c5188362134eb956`)
+- **Target:** `0.26.0-rc.4` (`ebf4b7f82a86a304f9963437c0f524f1788073a4`)
 - **Classified SemVer impact:** `minor`
 
 ## Impact triggers
 
 - UniFFI breaking ABI changes (2): changed UniFFI type `GroupRecoveryStatusFfi`, changed UniFFI type `MarmotKitError`
 - C ABI breaking changes (1): changed C type `MarmotGroupRecoveryStatus`
-- SQLite storage migrations (8): migrations.rs, 0270_group_other_account_activity.rs, 0271_group_local_mutations.rs, 0272_explicit_avatar_approvals.rs, 0273_sibling_recovery_runtime.rs
+- SQLite storage migrations (10): migrations.rs, 0270_group_other_account_activity.rs, 0271_group_local_mutations.rs, 0272_explicit_avatar_approvals.rs, 0273_sibling_recovery_runtime.rs
 - Pending changelog.d fragment contains `### Breaking changes`
-- Commit trailer `Release-Impact: minor` (9): 3f8a074ab (feat(marmot-app,bindings,cli): add bounded single-group catch-up before GroupCatchingUp (#2283) (#5100)), 765e27384 (feat(cgka-engine): add Phase 1 sibling device-group healing engine & traits (#5282)), a6431708c (feat(marmot-app,storage-sqlite,bindings): auto-load accepted/follow avatars and persist explicit taps (#5289))
+- Commit trailer `Release-Impact: minor` (13): 3f8a074ab (feat(marmot-app,bindings,cli): add bounded single-group catch-up before GroupCatchingUp (#2283) (#5100)), 765e27384 (feat(cgka-engine): add Phase 1 sibling device-group healing engine & traits (#5282)), a6431708c (feat(marmot-app,storage-sqlite,bindings): auto-load accepted/follow avatars and persist explicit taps (#5289))
 
 ## Storage migrations (required upgrade coordination)
 
@@ -25,6 +25,8 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `crates/storage-sqlite/src/base/migrations/0273_sibling_recovery_runtime.rs`
 - `crates/storage-sqlite/src/base/migrations/0274_sibling_recovery_phase2.rs`
 - `crates/storage-sqlite/src/base/migrations/0275_retry_blocked_profile_pictures.rs`
+- `crates/storage-sqlite/src/base/migrations/0276_attachment_keep_age_index.rs`
+- `crates/storage-sqlite/src/base/migrations/0277_sibling_recovery_v574.rs`
 - `crates/storage-sqlite/src/base/migrations/baseline.sql`
 
 ## Summary of changes
@@ -47,6 +49,9 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `storage-sqlite`: `SiblingRecoveryTriggerKind` gains `Automatic` (`"automatic"`), and migration `0274_sibling_recovery_phase2` widens `sibling_recovery_episodes.trigger_kind` and adds `sibling_recovery_auto_state` and `sibling_recovery_group_commits` (`#5252`).
 - `marmot-app`: `GroupRecoveryStatus` gains `sibling_recovery: Option<SiblingChatRecoveryStatus>` (defaulting to `None` in JSON and omitted when absent). Rust code constructing `GroupRecoveryStatus` or pattern-matching all of its fields must account for the new field (`#5252`).
 - `storage-sqlite`: `OwedHistoryDelivery` gains `from_epoch: Option<u64>` and `from_timestamp: Option<u64>` for scoped delta history deliveries (`#5252`).
+- `cgka-traits`, `cgka-engine`, `marmot-session`, `storage-sqlite`, and `marmot-app`: Cut trusted device-group sibling chat healing (`kind 479`) over from the superseded draft codec (`marmot#572`) to the strict `marmot#574` v1 wire protocol (`"v": 1`, four messages `probe`, `offer`, `grant`, `recovery_welcome`), canonical QUIC-varint `SiblingRecoveryGrantTBS` grant signing, exact-signer resolution on the coordinator's current settled epoch, and tentative Welcome validation (`#5252`).
+- `cgka-traits` and `cgka-engine`: Replaced `SiblingRecoveryProbeResponse` with `SiblingRecoveryOffer`, removed the wire-level 64-ID message diff (`recent_own_message_ids`, `missing_own_message_ids`, history floors) and pinned `source` from `probe`/`offer`/`grant`, added `SiblingRecoveryProbeTip` and `sibling_recovery_grant_tbs`, updated `ExpectedSiblingRecoveryGrant` and `SiblingRecoveryProbeEvaluation::Eligible`, and updated `Engine::build_sibling_recovery_probe`, `issue_sibling_recovery_key_package` (adding `retain_signer: bool`), `sign_sibling_recovery_grant`, `stage_sibling_recovery_grant`, `inspect_sibling_recovery_welcome_for_ratchet_tree_fetch`, and `join_sibling_recovery_welcome` (`#5252`).
+- `storage-sqlite`: Added migration `0277_sibling_recovery_v574` to clear incompatible pre-`#574` in-flight rows from `sibling_recovery_episodes`, `sibling_recovery_coordinator_state`, and `sibling_recovery_welcomes_stashed` while preserving durable parked decline/exhausted rows and `attempts_used` in `sibling_recovery_auto_state` (clearing only pre-`#574` `active_request_id` and rescheduling unparked rows), chat history, existing `sibling_recovery_fork_undelivered` markers, other-account activity, local mutations, and owed history deliveries; updated `SiblingRecoveryEpisodeRecord` / `SiblingRecoveryCoordinatorRecord`; and removed `SiblingRecoveryHistoryCoverage` / `sibling_recovery_history_coverage` (`#5252`).
 - Added account-database schema migration `0272_explicit_avatar_approvals` (`approved_avatar_owners`, `avatar_acquisition.explicit_request`, `avatar_acquisition.user_approved`, `avatar_acquisition.restricted_refusal`, `cgka_committed_roster_members_member_idx`, `chat_presentation_members_member_idx`, `avatar_approved_owner_blocked` trigger, and one-time requeue of `Blocked` `RemoteImage` rows), advancing schema version to 272; older binaries refuse upgraded account databases with `UnsupportedSchemaVersion`.
 - `storage_sqlite::AvatarWorkFilter` gains `acquire_public_avatars: bool` and `followed_accounts: HashSet<String>`; callers constructing struct literals must set the new fields (or use `..AvatarWorkFilter::default()`).
 - `cgka-engine`: canonicalization takes finished branches only. `CanonicalizationInput` has `candidates`, a list of
@@ -95,6 +100,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
   `attach_staged_ratchet_tree_locators`, and they fail with `EngineError`. `condemn_ratchet_tree_blob_by_commit`, which
   nothing called, is gone. On the session and the runtime, `set_ratchet_tree_custody_policy` needs the `test-support`
   feature (mdk#4936).
+- Removed vendored OpenSSL (`bundled-sqlcipher-vendored-openssl`) from `storage-sqlite` and all shipped MDK artifacts (`marmot-uniffi`, `marmot-c`, `wn-cli`). Prebuilt release artifacts and workspace builds now route SQLCipher through the pure-Rust `sqlcipher-crypto` RustCrypto provider automatically. Downstream Rust workspaces pulling MDK crates as a Git dependency do not inherit MDK's `[patch.crates-io]` section and must replace the `0.22.0` `rusqlite` `libsqlite3-sys` patch in their root `Cargo.toml` with `libsqlite3-sys = { git = "https://github.com/marmot-protocol/mdk.git", rev = "<mdk-commit-or-tag>" }` so `bundled-sqlcipher` compiles against `sqlcipher-crypto` without requiring system OpenSSL.
 - `cgka-traits`: added `StoredMessagePayload::StagedSiblingRecoveryWelcome`,
   `StoredMessagePayload::OutboundSiblingRecoveryWelcome`, and
   `PrivateKeyPackageKind::SiblingRecovery` to those exhaustive enums (`mdk#5252`).
@@ -106,8 +112,10 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `MarmotGroupRecoveryStatus` appends `struct MarmotSiblingChatRecoveryStatus *sibling_recovery` (NULL when absent, released by `marmot_group_recovery_status_free`). Rebuild against the regenerated `marmot.h` and matching library (`#5252`).
 - `GroupRecoveryStatusFfi` appends `sibling_recovery: Option<SiblingChatRecoveryStatusFfi>` (`#[uniffi(default = None)]`). Regenerate bindings and pair them with the matching native library (`#5252`).
 - `RecoveryUnitOutcome` gains `Narrowed`: the relay answered without covering anything, and the next request asks for less: at most half the span, or only the events this one did not bring. The attempt stays charged, but it is not a no-progress strike and waits out no backoff. Exhaustive matches need the new variant (`#5118`).
+- Account schema migration `0276_attachment_keep_age_index` bumps the account schema version from 275 to 276; older builds supporting only schema versions through 275 refuse to open the upgraded database (`#5202`).
 - Account schema migration `0275_retry_blocked_profile_pictures` bumps the account schema version from 274 to 275; older builds supporting only schema versions through 274 refuse to open the upgraded database (`#5254`).
 - Removed `AppEventReplayCursor` and `StoredAppMessageRecord::replay_cursor`. Only the message subscriptions of `marmot-app` used them, and those now recover by insertion position.
+- Switched `rusqlite` from `bundled-sqlcipher-vendored-openssl` to `bundled-sqlcipher` backed by the new `sqlcipher-crypto` RustCrypto provider (`mdk_sqlcipher_provider_setup`). Downstream Rust Git-dependency consumers must replace the `0.22.0` `rusqlite` `libsqlite3-sys` `[patch.crates-io]` entry in their root `Cargo.toml` with `libsqlite3-sys = { git = "https://github.com/marmot-protocol/mdk.git", rev = "<mdk-commit-or-tag>" }` to avoid linking system OpenSSL.
 
 ### Added
 
@@ -127,17 +135,25 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - Added `wn groups resync-from-device <group-hex>` (daemon-required via `wnd`, failing with `daemon_required` in one-shot mode) to trigger trusted device-group sibling chat healing, and surfaced `sibling_recovery` in `wn groups recovery-status` human-readable and `--json` output (`#5252`).
 - Added `MarmotAppRuntime::catch_up_group`, `GroupCatchUpOutcome` (`NotBehind`, `CaughtUp`, `StillBehind`, `TimedOut`, `Cancelled`), `DEFAULT_GROUP_CATCH_UP_BUDGET` (5 s), `MAX_GROUP_CATCH_UP_BUDGET` (30 s), and `RecoveryRunner` single-group `CatchUpGroup` preemption so callers can run a bounded, backoff-bypassing targeted catch-up for one group's current and retained routes before refusing or prompting on `AppError::GroupCatchingUp` (`#2283`).
 - The v5 audit log records when a group's new messages are held back behind missing history: how many, how old the oldest is, which relay the history is owed from, until when that relay is left alone and when the hold ends (`recovery_runner_held`, `#4908`). It holds no message content. An audit receiver that does not know this kind refuses the batch that holds it, so update the receiver before shipping an app with this version.
+- `MediaFileTransferControl::progress` tells what a file upload is doing (`MediaFileTransferPhase`), with bytes that
+  start again at 0 for each attempt and the number of that attempt. A server that fails, a pause before servers are
+  asked again and a deployment mirror no longer look like a stalled upload; `processed_bytes` is unchanged (`#5256`).
 - `MarmotAppRuntime::repair_full_history_reporting` is `repair_full_history` that also returns what the repair applied, as
   a `SyncSummary` or, when it failed or stayed incomplete, inside the `SyncFailure` (mdk#4936).
 - `MarmotAppRuntime::thread_reply_context` returns the root and parent that a thread reply to a message would name, from
   local storage only. It returns `None` when the parent or root is unavailable.
 - Exported `marmot_catch_up_group` and `MarmotGroupCatchUpOutcome` (`NotBehind`, `CaughtUp`, `StillBehind`, `TimedOut`, `Cancelled`) in the C ABI for bounded single-group history catch-up (`#2283`). Rebuild against the regenerated `marmot.h` and matching library to call it.
 - Exported `marmot_request_sibling_chat_resync` along with `MarmotSiblingChatRecoveryStatus`, `MarmotSiblingChatRecoveryState`, and `MarmotSiblingChatRecoveryTrigger` for trusted device-group sibling chat healing (`#5252`).
+- `marmot_media_file_transfer_control_progress` writes the phase of a file upload, its bytes for the current attempt and
+  the attempt's number to a caller-owned `MarmotMediaFileTransferProgress` (`#5256`).
 - `marmot_request_explicit_avatar_assets`: C ABI wrapper for explicit user-tap avatar loading that bypasses `HeldForPolicy`, queues durable cache acquisition, and persists owner approval. Free the returned list with `marmot_avatar_asset_list_free`. Requires matching `marmot.h` and library.
 - `marmot_thread_reply_context` writes the root and parent of a possible thread reply as `MarmotThreadReplyContext`, or
   NULL with `MARMOT_STATUS_OK` when the parent or root is unavailable. Free it with `marmot_thread_reply_context_free`.
 - Exported `Marmot::catch_up_group(account_ref, group_id_hex, max_wait_ms)` and `GroupCatchUpOutcomeFfi` (`NotBehind`, `CaughtUp`, `StillBehind`, `TimedOut`, `Cancelled`) so hosts can run a bounded single-group catch-up before prompting to call `acknowledge_group_catching_up` (`#2283`).
 - Exported `Marmot::request_sibling_chat_resync(account_ref, group_id_hex)` along with `SiblingChatRecoveryStatusFfi`, `SiblingChatRecoveryStateFfi`, and `SiblingChatRecoveryTriggerFfi` for trusted device-group sibling chat healing (`#5252`).
+- `MediaFileTransferControlFfi.progress()` returns `MediaFileTransferProgressFfi`: the phase of a file upload
+  (`Preparing`, `Encrypting`, `Uploading`, `Retrying`, `Mirroring` or `Finishing`), its bytes, which start again at 0
+  for each attempt, and the attempt's number. `processedBytes()` is unchanged (`#5256`).
 - `thread_reply_context` checks from local storage whether a thread reply to a message can be placed, before any upload.
   It returns the root's id and the kinds and authors of the root and parent as `ThreadReplyContextFfi`, or nothing when
   the parent or root is unavailable.
@@ -151,6 +167,10 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - When the database fails at the moment of going back to a past state of a group, the operation fails and can be tried
   again. MDK used to switch to a way that wrote the past state into the database, which could lock the group until the
   account was opened again (mdk#5144).
+- Release builds now optimize for binary size (`opt-level = "s"`) with active single-CGU thin LTO (`--crate-type` without `lib`) while keeping hot SQLCipher, OpenMLS/HPKE, and cryptographic crates at `opt-level = 3`.
+- Packaged MarmotKit release artifacts (`marmot-uniffi`) now build with `panic = "abort"`, so any Rust panic terminates the host process instead of unwinding across UniFFI; unexpected host callback exceptions from `SecretStore` or `ExternalAccountSignerFfi` are converted into a privacy-safe `MarmotKitError::Runtime` rather than panicking (older source checkouts without that conversion stay on `panic = "unwind"`). Android targets keep their default unwind tables (`.eh_frame` / `.ARM.exidx`) and Apple native slices pass `-C force-unwind-tables=yes` so crash reporters unwind and symbolicate aborts against dSYMs or unstripped symbols. Android JNI links also enable `-Wl,--icf=safe`.
+- `marmot-c` remains on `panic = "unwind"` to preserve `MARMOT_STATUS_PANIC_CAUGHT` and strips residual DWARF debug info (`strip = "debuginfo"`) on non-Darwin builds.
+- Replaced OpenSSL in `media-store` (64 KiB segment AEAD), `marmot-app` (streaming Blossom AEAD), and `storage-sqlite` (SQLCipher via `sqlcipher-crypto`) with zeroizing RustCrypto primitives and OS `getrandom`, preserving byte-for-byte on-disk and wire compatibility with existing encrypted databases and media files. For `media-store`, choosing zeroizing `chacha20poly1305` over OpenSSL / non-zeroizing `ring` trades about 1.1–1.8× raw in-memory cipher ceiling on x86_64 and 2–2.3× on the measured ARMv8 devices per mdk#2314 (iPhone RustCrypto throughput not measured; still ~440–1,150 MiB/s, well above flash sync and SQLCipher I/O) to preserve key erasure on drop while removing vendored OpenSSL.
 - Reduce storage reads when opening accounts with many groups by reusing ciphersuites and small application component results from batch hydration during read-state publication.
 - Reduce startup reads for small groups by reusing validated push and admin data during token cleanup and group projection.
 - `wn groups` and `wn group` now run one bounded `catch_up_group` and retry the group change once when a command hits `group_catching_up` and the group catches up, before failing or applying `--accept-stale` (`#2283`).
@@ -160,13 +180,34 @@ This release advances the SQLite account schema. Downgrade across these migratio
   what it found so far: run it again. Only relays that support NIP-77 can compare. From the others it reads what the
   daemon has not read yet of the account's groups, but no invitation that it missed. To read everything again, stop the
   daemon first. Without a daemon nothing changes (mdk#4936).
+- File uploads with more than 8 MiB of ciphertext to mirror return, and send their message, as soon as the primary
+  server has everything. The best-effort mirror to a deployment media server then runs in the background with the same
+  ciphertext, upload key and 30-second budget; before, a slow mirror server could hold the send for those 30 seconds.
+  Smaller uploads, payloads handed over as bytes, and a further large upload while two are being mirrored still wait for
+  their mirror. Receivers on older versions under `TrustedServersOnly` may park a large attachment at `UntrustedHost`
+  until tapped if the message arrives before the background mirror finishes (`#5255`).
 - Opening an account with many groups for the first time saves its initial history recovery records in batches, reducing the time spent waiting for disk writes.
+- Packaged `marmot-c` release artifacts now build with `opt-level = "s"` (keeping hot SQLCipher, OpenMLS/HPKE, and crypto crates at `opt-level = 3`), active thin LTO (`--crate-type cdylib,staticlib` without `lib`, removing unused dependency `.llvmbc` bitcode from `libmarmot_c.a`), and `strip = "debuginfo"` on non-Darwin builds while preserving `panic = "unwind"` (`MARMOT_STATUS_PANIC_CAUGHT`).
+- Packaged MarmotKit artifacts now build with `opt-level = "s"` (keeping hot SQLCipher, OpenMLS/HPKE, and crypto crates at `opt-level = 3`), active thin LTO (`--crate-type cdylib` for Android/host and `--crate-type staticlib` for Apple without `-C embed-bitcode=no`), `panic = "abort"`, and `-Wl,--icf=safe` on Android JNI links, substantially reducing shipped binary size.
+- With `panic = "abort"`, any Rust panic in packaged MarmotKit builds terminates the host process instead of unwinding into a UniFFI exception; unexpected host exceptions from `SecretStore` or `ExternalAccountSignerFfi` callbacks now map to a privacy-safe `MarmotKitError::Runtime` instead of panicking (older source checkouts without that conversion stay on `panic = "unwind"`), while Android default unwind tables (`.eh_frame` / `.ARM.exidx`) and Apple `-C force-unwind-tables=yes` preserve stack unwinding for crash symbolication.
+- Under `TrustedServersOnly`, an automatic attachment of a message less than five minutes old that returns HTTP 404
+  (missing blob) from trusted servers is looked up again after the message's age clamped between 15 seconds and two
+  minutes before parking for good, since the sender may still be mirroring a large file. Terminal integrity or
+  non-404 protocol failures stay out of mirror wait and park immediately. While waiting it shows as
+  `PolicyBlocked(UntrustedHost)`; a tap or explicit Retry starts immediately when parked or joins a live lookup so
+  sender-locator fallback starts once that lookup settles, switching to `AllowSenderLocators` starts it at once, and
+  missing-blob or interrupted delayed lookups spend none of a host-managed row's acquisition attempts, only its
+  network requests (`#5255`).
+- Replaced vendored OpenSSL with the pure-Rust `sqlcipher-crypto` provider (`aes`, `cbc`, `hmac`, `pbkdf2`, `sha1`, `sha2`, `getrandom`) with full byte-for-byte SQLCipher 3 and SQLCipher 4 on-disk compatibility.
 
 ### Fixed
 
 - When catching up on missed history, comparing what the app holds with a relay no longer waits five seconds if the relay is offline or drops the connection: the attempt ends at once and is retried later. A relay that is still connecting gets up to five seconds to finish. A slow comparison that keeps making progress may now run for up to seven and a half seconds instead of being cut at five (`#4966`).
 - A relay that publishes no information document (NIP-11) and drops its connection just before the app asks it about a crowded second of missed history is now treated as unreachable for that attempt. It used to count as an answer that brought nothing, and enough of those paused fetching that history from the relay for an hour (`#4966`).
 - Fixed bounded single-group `catch_up_group` edge cases: sub-bound remaining untried siblings against waiting cut relays so a hung cooling relay cannot starve a slow healthy relay's retry, propagate caller cancellation and deadlines into optional convergence settlement and relay size-limit warmup (`warm_size_check_limits`), keep route refresh scoped to the target group so unrelated groups' retained routes are untouched, use the bounded repair ceiling when deciding continued-visit refreshes with an older standing live tail, avoid double-counting per-group admission holds on retained ingest failures, and propagate `Ok(GroupCatchUpOutcome::Cancelled)` as shutdown in `wn groups` instead of acknowledging stale state (`#5128`).
+- Fixed `catch_up_group` returning `CaughtUp` prematurely after a partial multi-commit advance while deferred undecryptable messages still hold the group behind: convergence settlement now runs any due epoch-gap handoff before checking the catch-up hold, so `catch_up_group` keeps querying remaining relays (including cooling ones) when time remains and otherwise returns `StillBehind` (`#5130`).
+- Healthy idle write-only publish relays now sleep directly until their idle expiration deadline instead of polling every second, while still waking immediately on relay disconnects, status changes, and lease cleanup (`#5212`).
+- `marmot-app`: `request_sibling_chat_resync` now returns `AppError::UnknownGroup` when called for an unknown `group_id`, rejects `kind 479` events carrying non-empty app-event `tags`, sets `delivery_unverified = true` and requires user confirmation before replacing a usable local copy with own sent messages on the probed epoch (instead of auto-installing without wire diffing), enforces scoped `kind 473` delta history preconditions (including `group_id.len() <= 256` bytes, `bring_history`, and `history_key`), and cleanly retires pre-`#574` stored pending sibling-recovery offers on reopen without quarantining the group (`#5252`).
 - `cgka-engine`: Keep unconsumed standalone proposals (such as `SelfRemove`) retained in `ConvergenceDeferred` while their source epoch remains within the retained anchor window, and buffer in-horizon past-epoch proposals into convergence instead of rejecting them as `Stale` (`Failed`). Previously, advancing past a proposal's epoch on one branch retired the proposal before a competing deeper branch committing it arrived, permanently preventing convergence onto the winning branch. Also keep higher-epoch candidate commits deferred rather than dropping them as invalid while an earlier-epoch commit is still waiting on a missing proposal.
 - The audit row of a message that only an earlier epoch's state could open names in `error_kind` what the first attempt
   failed with: `decrypt_failed` or `stale_epoch`. Until now that was lost on the way into the audit log.
@@ -184,6 +225,11 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - While `wnd` runs, whoever subscribes to the daemon hears of the messages and invitations that `wn sync` finds. It used
   a second session beside the daemon's own, told nobody, and restarted the account in the daemon afterwards (mdk#4936).
 - Wired post-commit storage-work notifications from account SQLite storage into each account worker's wake loop so automatic attachment downloads in existing chats and imported history wake `AttachmentPass` immediately, and off-pass `media_files` / `attachment_partial` deletions (`clear_avatar_cache`, clearing file-backed drafts, partial-only deletes) wake `Housekeeping` and `AttachmentPass` without relying on the 15 s watchdog (`#2923`, `#3265`).
+- This device's own key rotation, group upgrade and activation commits in a chat now wait while it uploads media there,
+  so a slow upload is no longer encrypted and uploaded again because of them. They wait for at most an hour, and a
+  rotation the user asks for does not wait. A waiting rotation now reports `caller_hold` as its `last_failure_code`,
+  also when it waits for an epoch gap, which reported `epoch_gap_hold` (`#4161`).
+- A message you send no longer waits until a backlog of incoming messages or group updates is processed. It now takes turns with that work, though a single long step can still delay it (`#4187`).
 - Resumed onboarding respects the account's current relay restriction for lookups, approved repairs, automatic inbox
   retries and the destination preview. Onboarding also keeps implicit public indexers out of cached bootstrap routes
   used for later publications (mdk#4955).
@@ -194,7 +240,10 @@ This release advances the SQLite account schema. Downgrade across these migratio
   is by then. If a relay stops answering while the device stays connected, a changed token can reach the chat up to an
   hour after the relay answers again, because the outbox waits up to that long between its attempts (`#5101`).
 - Missed messages now load on slow connections. A history request was cut after 5 seconds even while messages were still arriving, what had arrived was thrown away, and the relay was put on hold for up to an hour after three of them. A request now goes on while messages keep coming, up to 7.5 seconds; what arrived is kept, and the next request is smaller. Time spent waiting for the app's other requests no longer counts against a relay (`#5118`).
+- Recent messages arrive sooner when several chats catch up together and the relay answers with complete, small, quick replies. Previously, a request for up to 16 chats covered only the oldest missing period, and the recent one waited until every other chat had its turn; the same turn now goes on to the next period while replies stay complete, small, and quick (`#5119`).
+- Schedule a prompt retry when sending owed sibling Welcomes (`kind:461`) hits an epoch mismatch or unsettled epoch, include sendable outbound sibling Welcomes in `device_group_due` (respecting epoch-gap holds and in-flight carriers), and back off relay-refused `kind:461` sends instead of retrying every 15 seconds. (#5231)
 - When a picture qualifies for automatic fetching solely because its URL matches a deployment-trusted origin, a redirect can now stay on the same registrable domain, scheme and port. This lets `blossom.primal.net` redirect to `r2a.primal.net`. In this case a redirect to a different domain still requires a deployment-trusted destination (`#5254`).
+- Runtime shutdown no longer starts a queued local send that was just selected or blocks in direct worker-loop read-state publishes behind a concurrent read-only database search (`#5380`).
 - A block-list subscription stays open when reading the list fails, and delivers the change once a read succeeds. It
   used to end as if the runtime had stopped.
 - A login with a host signer that fails no longer leaves the signer registered for an account that the rollback removed or
@@ -234,6 +283,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `marmot_download_media` no longer fetches an attachment while the chat is a pending invitation; it returns `MARMOT_STATUS_MEDIA_UNFETCHABLE` and contacts no server. Offer the download once the user accepts.
 - `download_media` no longer fetches an attachment while the chat is a pending invitation; it fails with `MediaUnfetchable` and contacts no server. Offer the download once the user accepts. This covers direct downloads only; the transfer controls are unchanged.
 - The display text of `MediaUnfetchable` no longer blames the locator policy for every refusal. It is now `media cannot be fetched: {details}`, and `details` names the reason.
+- Finite "Keep media" sweeps now use a trigger-maintained `attachment_acquisition.keep_age` column with a partial index covering only structurally sweep-eligible rows (excluding missing history, hidden/blocked-sender completed rows, body-less completed rows, and unfinished explicit downloads) plus a read-only `EXISTS` probe before opening a write transaction, keeping empty sweeps lock-free on WAL databases and making both empty sweeps and 64-row backlog drains `O(log N)` (`#5202`).
 - Account schema migration `0275_retry_blocked_profile_pictures` clears permanently refused profile-picture acquisition rows recorded under restricted fetch (`restricted_refusal = 1`) while leaving `avatar_assets` intact, so visible pending invites and reopened ended chats re-request them cleanly under the updated redirect rule without firing unsolicited startup fetches for hidden, evicted, or unviewed rows (`#5254`).
 - Serialized `CloseableConnection` closes per database file across `close()` and `Drop` so concurrent closes of the same WAL database no longer both lose SQLite's non-blocking WAL cleanup lock and leave `-wal`/`-shm` sidecars behind (`#5311`).
 
@@ -247,7 +297,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 ## Binding surface delta
 
 - **Baseline:** `v0.25.0` (`cf2cf675c4a39ceabaa182be62ccf134a731a0dd`)
-- **Target:** `019889c2795b8a66b5365591c5188362134eb956` (classified `minor`, target `0.26.0`)
+- **Target:** `ebf4b7f82a86a304f9963437c0f524f1788073a4` (classified `minor`, target `0.26.0`)
 
 ## UniFFI (`marmot-uniffi`)
 
@@ -262,10 +312,13 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `Marmot::request_explicit_avatar_assets`: `pub async fn request_explicit_avatar_assets( &self, account_ref: String, targets: Vec<String>, ) -> Result<Vec<AvatarAssetFfi>, MarmotKitError>`
 - `Marmot::request_sibling_chat_resync`: `pub async fn request_sibling_chat_resync( &self, account_ref: String, group_id_hex: String, ) -> Result<crate::conversions::GroupRecoveryStatusFfi, MarmotKitError>`
 - `Marmot::thread_reply_context`: `pub fn thread_reply_context( &self, account_ref: String, group_id_hex: String, parent_message_id: String, ) -> Result<Option<ThreadReplyContextFfi>, MarmotKitError>`
+- `MediaFileTransferControlFfi::progress`: `pub fn progress(&self) -> MediaFileTransferProgressFfi`
 
 ### Added exported types
 
 - `GroupCatchUpOutcomeFfi`
+- `MediaFileTransferPhaseFfi`
+- `MediaFileTransferProgressFfi`
 - `SiblingChatRecoveryStateFfi`
 - `SiblingChatRecoveryStatusFfi`
 - `SiblingChatRecoveryTriggerFfi`
@@ -280,6 +333,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 ### Added functions
 
 - `marmot_catch_up_group`: `MarmotStatus marmot_catch_up_group(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, uint8_t has_max_wait_ms, uint32_t max_wait_ms, enum MarmotGroupCatchUpOutcome *out);`
+- `marmot_media_file_transfer_control_progress`: `MarmotStatus marmot_media_file_transfer_control_progress(const struct MarmotMediaFileTransferControl *control, struct MarmotMediaFileTransferProgress *out);`
 - `marmot_request_explicit_avatar_assets`: `MarmotStatus marmot_request_explicit_avatar_assets(const struct MarmotClient *client, const char *account_ref, const char *const *targets, uintptr_t targets_len, struct MarmotAvatarAssetList **out);`
 - `marmot_request_sibling_chat_resync`: `MarmotStatus marmot_request_sibling_chat_resync(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, struct MarmotGroupRecoveryStatus **out);`
 - `marmot_thread_reply_context`: `MarmotStatus marmot_thread_reply_context(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, const char *parent_message_id, struct MarmotThreadReplyContext **out);`
@@ -288,6 +342,8 @@ This release advances the SQLite account schema. Downgrade across these migratio
 ### Added exported types
 
 - `MarmotGroupCatchUpOutcome`
+- `MarmotMediaFileTransferPhase`
+- `MarmotMediaFileTransferProgress`
 - `MarmotSiblingChatRecoveryState`
 - `MarmotSiblingChatRecoveryStatus`
 - `MarmotSiblingChatRecoveryTrigger`
@@ -304,4 +360,6 @@ Downgrade across these migrations is unsupported. Upgrade all processes sharing 
 - `crates/storage-sqlite/src/base/migrations/0273_sibling_recovery_runtime.rs`
 - `crates/storage-sqlite/src/base/migrations/0274_sibling_recovery_phase2.rs`
 - `crates/storage-sqlite/src/base/migrations/0275_retry_blocked_profile_pictures.rs`
+- `crates/storage-sqlite/src/base/migrations/0276_attachment_keep_age_index.rs`
+- `crates/storage-sqlite/src/base/migrations/0277_sibling_recovery_v574.rs`
 - `crates/storage-sqlite/src/base/migrations/baseline.sql`
