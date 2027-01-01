@@ -36,6 +36,9 @@ const ACCOUNT_SETUP_CONTEXT_FILE: &str = ".account-setup-context.json";
 /// Per-account NIP-49 KEY_SECURITY_BYTE status record. Records only a status
 /// byte, never key material, so it is written with public file permissions.
 const ACCOUNT_KEY_SECURITY_FILE: &str = "key-security.json";
+/// How the file of each [`WipeNote`] is named, before its random part. It goes
+/// with the account directory when the wipe removes it.
+const WIPE_NOTE_PREFIX: &str = ".wipe-requested-";
 pub(crate) const ACCOUNT_SECRET_FILE: &str = "secret.json";
 pub const EXTERNAL_SQLCIPHER_SECRET_FILE: &str = ".external-sqlcipher-secret";
 pub(crate) const LOCAL_FILE_SECRET_BACKEND: &str = "local-dev-file";
@@ -633,6 +636,22 @@ fn write_optional_bytes(path: PathBuf, bytes: Option<&[u8]>) -> AccountHomeResul
     match bytes {
         Some(bytes) => write_private_bytes(path, bytes),
         None => optional(fs::remove_file(path).map_err(Into::into)).map(|_| ()),
+    }
+}
+
+/// The durable note of one requested wipe, from
+/// [`AccountHome::note_wipe_request`]. Every wipe has its own file, so taking
+/// one back leaves the note of any other wipe alone.
+#[derive(Debug)]
+pub struct WipeNote(PathBuf);
+
+impl WipeNote {
+    /// Remove the note, unless it went with its account.
+    pub fn take_back(&self) -> AccountHomeResult<()> {
+        let removed = fs::remove_file(&self.0);
+        // A power loss must not bring the note back.
+        let synced = removed.and_then(|()| self.0.parent().map_or(Ok(()), sync_directory));
+        optional(synced.map_err(Into::into)).map(|_| ())
     }
 }
 
@@ -2067,6 +2086,47 @@ impl AccountHome {
         account.signed_out = true;
         self.write_account_record(&account)?;
         Ok(account)
+    }
+
+    /// Note in the account's directory that it is to be wiped, so a wipe that
+    /// first waits on the network survives a process that ends meanwhile. The
+    /// next start removes each of [`Self::accounts_to_wipe`]. Fails when the
+    /// label is gone or names another identity by now.
+    pub fn note_wipe_request(&self, account: &AccountSummary) -> AccountHomeResult<WipeNote> {
+        let _guard = self.lock_mutations();
+        // A label that is gone can still resolve, as a public key, to another
+        // label of the identity.
+        let current = self.account(&account.label)?;
+        if (&current.label, &current.account_id_hex) != (&account.label, &account.account_id_hex) {
+            return Err(AccountHomeError::UnknownAccount(
+                account.account_id_hex.clone(),
+            ));
+        }
+        let mut id = [0_u8; 16];
+        getrandom::fill(&mut id)
+            .map_err(|err| AccountHomeError::SecretStore(format!("OS CSPRNG failed: {err}")))?;
+        let name = format!("{WIPE_NOTE_PREFIX}{}", hex::encode(id));
+        let note = WipeNote(self.account_dir(&account.label).join(name));
+        if let Err(error) = write_private_bytes(&note.0, b"") {
+            // It may be there although its directory could not be synced.
+            let _ = note.take_back();
+            return Err(error);
+        }
+        Ok(note)
+    }
+
+    /// The accounts with a wipe that was requested and never finished.
+    pub fn accounts_to_wipe(&self) -> AccountHomeResult<Vec<AccountSummary>> {
+        let mut accounts = self.accounts()?;
+        accounts.retain(|account| {
+            fs::read_dir(self.account_dir(&account.label)).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name();
+                    name.to_string_lossy().starts_with(WIPE_NOTE_PREFIX)
+                })
+            })
+        });
+        Ok(accounts)
     }
 
     /// Remove an account's entire local footprint: its on-disk account

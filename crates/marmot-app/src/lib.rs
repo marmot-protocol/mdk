@@ -2659,8 +2659,9 @@ impl MarmotApp {
         // read from the keyring service recorded with them.
         network_policy::install_network_policy_at(&root)?;
         audit_log::cleanup_legacy_audit_logs(&root);
-        if std::fs::canonicalize(account_home.root()).is_ok_and(|path| path == root)
-            && let Err(_err) = account_home.reconcile_pending_credential_cleanups()
+        let owns_account_home =
+            std::fs::canonicalize(account_home.root()).is_ok_and(|path| path == root);
+        if owns_account_home && let Err(_err) = account_home.reconcile_pending_credential_cleanups()
         {
             tracing::warn!(
                 target: "marmot_app::account",
@@ -2670,6 +2671,9 @@ impl MarmotApp {
         }
         let app = Self::with_resolved_root(root, relay_urls, account_home, config);
         *app.inner.root_runtime_lease.lock() = Some(lease);
+        if owns_account_home {
+            app.finish_requested_wipes();
+        }
         audit_log::cleanup_expired_audit_logs(&app);
         Ok(app)
     }
@@ -8946,6 +8950,33 @@ impl MarmotApp {
             self.drop_deleted_account_context(label, removed.is_ok());
             Ok(removed?)
         })
+    }
+
+    /// Remove each account whose wipe the last process did not finish. Its
+    /// network steps are not repeated: its siblings remove a device that said
+    /// it is leaving, and the rest was best effort in the wipe too. An account
+    /// that cannot be removed keeps its note for the next start.
+    fn finish_requested_wipes(&self) {
+        let home = self.account_home();
+        let failures = home.accounts_to_wipe().map_or(1, |accounts| {
+            accounts
+                .iter()
+                .filter(|account| {
+                    self.evict_and_remove_account(&account.label, |home| {
+                        home.remove_account(&account.label)
+                    })
+                    .is_err()
+                })
+                .count()
+        });
+        if failures > 0 {
+            tracing::warn!(
+                target: "marmot_app::account",
+                method = "finish_requested_wipes",
+                failures,
+                "failed to finish a requested account wipe on startup"
+            );
+        }
     }
 
     /// Run `work` while no caller can open either of `label`'s databases.

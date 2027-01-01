@@ -452,6 +452,46 @@ pub(super) struct AccountTeardownGuard<'a> {
     account_id: String,
 }
 
+/// The durable note of one running `sign_out_and_wipe`. Dropping it takes the
+/// note back, unless the runtime is stopping: that interrupts the wipe, and the
+/// next start finishes it.
+struct WipeRequest {
+    lifecycle: RuntimeLifecycle,
+    /// `None` when it could not be written, which does not hold the wipe back.
+    note: Option<marmot_account::WipeNote>,
+}
+
+impl WipeRequest {
+    fn record(runtime: &MarmotAppRuntime, account: &AccountSummary) -> Self {
+        let home = runtime.accounts.app.account_home();
+        let note = home.note_wipe_request(account);
+        if note.is_err() {
+            tracing::warn!(
+                target: "marmot_app::runtime",
+                method = "sign_out_and_wipe",
+                "could not note the requested wipe; a restart would forget it"
+            );
+        }
+        Self {
+            lifecycle: runtime.shared.lifecycle(),
+            note: note.ok(),
+        }
+    }
+}
+
+impl Drop for WipeRequest {
+    fn drop(&mut self) {
+        let given_up = self.note.as_ref().filter(|_| !self.lifecycle.is_stopping());
+        if given_up.is_some_and(|note| note.take_back().is_err()) {
+            tracing::warn!(
+                target: "marmot_app::runtime",
+                method = "sign_out_and_wipe",
+                "could not take back the note of a wipe that was given up"
+            );
+        }
+    }
+}
+
 pub(super) struct Nip46RemovalGuard {
     _transaction: tokio::sync::OwnedMutexGuard<()>,
     adoptions: Arc<crate::lock_order::OrderedMutex<crate::Nip46Adoptions>>,
@@ -5960,6 +6000,10 @@ impl MarmotAppRuntime {
     /// - Stages 1 and 2 are network-bound; their per-target failures are
     ///   surfaced for the app's partial-failure sheet and never block local
     ///   cleanup.
+    /// - The wipe is noted in the account's directory first. When the process
+    ///   ends or the runtime shuts down before local cleanup, the next
+    ///   start that owns the root does the local cleanup, without stages 0 to
+    ///   2. A cancelled wipe, or one whose local cleanup fails, is given up.
     /// - An unlinked account (`ManagedAccount::unlinked`) skips stages 0, 1
     ///   and 2: its device group already removed this device.
     /// - This device never leaves its device group: its account is that
@@ -5983,6 +6027,9 @@ impl MarmotAppRuntime {
             // the same error the worker path uses.
             return Err(AccountHomeError::SecretNotFound(account.account_id_hex).into());
         }
+
+        // Before the first wait: every one of them can wait on the network.
+        let _wipe_request = WipeRequest::record(self, &account);
 
         // Finish foreground setup as well as fencing background attempts
         // before stage 2 withdraws the slot (whitenoise-ios#1302).

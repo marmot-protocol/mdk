@@ -3784,3 +3784,28 @@ fn external_db_key_rejects_symlink_permissive_mode_oversized_and_fifo() {
     assert!(store.keys.lock().unwrap().is_empty());
     assert_eq!(home.create_account("unwedged").unwrap().label, "unwedged");
 }
+
+/// A note in a label whose account is already gone would wipe the account that
+/// takes the label next.
+#[test]
+fn a_wipe_is_not_noted_for_an_account_its_label_no_longer_holds() {
+    let (_dir, home) = file_home();
+    let keys = Keys::generate();
+    let secret = keys.secret_key().to_secret_hex();
+    // Both labels also resolve as the identity's public key.
+    let npub = keys.public_key().to_bech32().unwrap();
+    let removed = home.import_account(&npub, &secret).unwrap();
+    let kept = home.import_nostr_account(&secret).unwrap();
+    home.remove_account(&npub).unwrap();
+    assert_eq!(home.account(&npub).unwrap(), kept);
+
+    assert!(home.note_wipe_request(&removed).is_err());
+    home.create_account(&npub).unwrap();
+    assert!(home.accounts_to_wipe().unwrap().is_empty());
+
+    assert!(home.note_wipe_request(&removed).is_err());
+    assert!(home.accounts_to_wipe().unwrap().is_empty());
+
+    home.note_wipe_request(&kept).unwrap();
+    assert_eq!(home.accounts_to_wipe().unwrap(), [kept]);
+}

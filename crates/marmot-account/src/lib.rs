@@ -20,7 +20,7 @@ pub use home::{
     AccountHome, AccountSetupKind, AccountSetupPhase, AccountSetupState, AccountSummary,
     EXTERNAL_SQLCIPHER_SECRET_FILE, ExternalSecretMode, ExternalSetupOrigin, Nip46Removal,
     Nip46Replacement, Nip46SessionRecord, Nip46SessionWrite, NostrAccountImport,
-    PendingCredentialCleanupReport, ReplaceableRecordAnswers,
+    PendingCredentialCleanupReport, ReplaceableRecordAnswers, WipeNote,
 };
 pub use secret_store::{
     AccountSecretStore, KeychainSecretStore, LocalFileSecretStore, NetworkPolicyKey,

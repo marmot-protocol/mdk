@@ -2526,53 +2526,105 @@ async fn an_unlinked_device_stops_its_account_for_good() {
     runtime.shutdown().await;
 }
 
+/// A secret store whose signing keys cannot be removed.
+struct FailSecretRemoval(marmot_account::LocalFileSecretStore);
+impl marmot_account::AccountSecretStore for FailSecretRemoval {
+    fn has_secret_for_label(&self, label: &str) -> marmot_account::AccountHomeResult<bool> {
+        self.0.has_secret_for_label(label)
+    }
+    fn write_secret(
+        &self,
+        account: &marmot_account::AccountSummary,
+        keys: &nostr::prelude::Keys,
+    ) -> marmot_account::AccountHomeResult<()> {
+        self.0.write_secret(account, keys)
+    }
+    fn load_secret(
+        &self,
+        account: &marmot_account::AccountSummary,
+    ) -> marmot_account::AccountHomeResult<nostr::prelude::Keys> {
+        self.0.load_secret(account)
+    }
+    fn write_raw_secret(
+        &self,
+        account: &marmot_account::AccountSummary,
+        secret: &[u8; 32],
+    ) -> marmot_account::AccountHomeResult<()> {
+        self.0.write_raw_secret(account, secret)
+    }
+    fn load_raw_secret(
+        &self,
+        account: &marmot_account::AccountSummary,
+    ) -> marmot_account::AccountHomeResult<zeroize::Zeroizing<[u8; 32]>> {
+        self.0.load_raw_secret(account)
+    }
+    fn remove_secret(
+        &self,
+        _account: &marmot_account::AccountSummary,
+    ) -> marmot_account::AccountHomeResult<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+    }
+}
+
+impl FailSecretRemoval {
+    fn new(root: &std::path::Path) -> Arc<Self> {
+        Arc::new(Self(marmot_account::LocalFileSecretStore::new(root)))
+    }
+}
+
+/// Two wipes the last process did not finish. Each one's secret cannot be
+/// removed, and the first failure does not keep the second account here.
+#[test]
+fn a_start_finishes_every_noted_wipe_although_one_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let home =
+        || AccountHome::open_with_secret_store(root.path(), FailSecretRemoval::new(root.path()));
+    for label in ["alice", "bob", "carol"] {
+        let account = home().create_account(label).unwrap();
+        if label != "carol" {
+            home().note_wipe_request(&account).unwrap();
+        }
+    }
+    let app = MarmotApp::try_with_relays_and_account_home_and_config(
+        root.path(),
+        Vec::new(),
+        home(),
+        crate::MarmotAppConfig::white_noise(),
+    )
+    .unwrap();
+    let left = app.account_home().accounts().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].label, "carol");
+}
+
+/// One identity under two labels has two directories. Giving up the wipes of
+/// both takes back both notes, or the next start would remove one of them.
+#[tokio::test]
+async fn giving_up_the_wipes_of_two_labels_of_one_identity_takes_back_both_notes() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(marmot_account::LocalFileSecretStore::new(root.path()));
+    let home = AccountHome::open_with_secret_store(root.path(), store);
+    let secret = nostr::prelude::Keys::generate()
+        .secret_key()
+        .to_secret_hex();
+    let [one, two] = ["one", "two"].map(|label| home.import_account(label, &secret).unwrap());
+    let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home.clone());
+    let runtime = MarmotAppRuntime::new(app.unwrap());
+
+    let wipes = [&one, &two].map(|account| WipeRequest::record(&runtime, account));
+    assert_eq!(home.accounts_to_wipe().unwrap().len(), 2);
+    drop(wipes);
+    assert!(home.accounts_to_wipe().unwrap().is_empty());
+}
+
 /// The wipe of an unlinked account commits its removal, then fails to remove
 /// its secret. The account is gone all the same, so its publish stop goes
 /// with it: the same account linked again here publishes (mdk#2628 D67).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unlinked_wipe_that_keeps_its_secret_still_lets_a_new_link_publish() {
-    use marmot_account::{
-        AccountHomeResult, AccountSecretStore, AccountSummary, LocalFileSecretStore,
-    };
-
-    struct FailSecretRemoval(LocalFileSecretStore);
-    impl AccountSecretStore for FailSecretRemoval {
-        fn has_secret_for_label(&self, label: &str) -> AccountHomeResult<bool> {
-            self.0.has_secret_for_label(label)
-        }
-        fn write_secret(
-            &self,
-            account: &AccountSummary,
-            keys: &nostr::prelude::Keys,
-        ) -> AccountHomeResult<()> {
-            self.0.write_secret(account, keys)
-        }
-        fn load_secret(&self, account: &AccountSummary) -> AccountHomeResult<nostr::prelude::Keys> {
-            self.0.load_secret(account)
-        }
-        fn write_raw_secret(
-            &self,
-            account: &AccountSummary,
-            secret: &[u8; 32],
-        ) -> AccountHomeResult<()> {
-            self.0.write_raw_secret(account, secret)
-        }
-        fn load_raw_secret(
-            &self,
-            account: &AccountSummary,
-        ) -> AccountHomeResult<zeroize::Zeroizing<[u8; 32]>> {
-            self.0.load_raw_secret(account)
-        }
-        fn remove_secret(&self, _account: &AccountSummary) -> AccountHomeResult<()> {
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
-        }
-    }
-
     let root = tempfile::tempdir().unwrap();
-    let home = AccountHome::open_with_secret_store(
-        root.path(),
-        Arc::new(FailSecretRemoval(LocalFileSecretStore::new(root.path()))),
-    );
+    let home =
+        AccountHome::open_with_secret_store(root.path(), FailSecretRemoval::new(root.path()));
     home.create_account("alice").unwrap();
     let keys = home.load_signing_keys("alice").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
