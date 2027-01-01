@@ -10,19 +10,19 @@ use super::*;
 const LABELS: [&str; 3] = ["alice", "bob", "carol"];
 
 /// alice and bob are admins, carol is not; all three start at the same epoch.
-struct Fork {
-    app: MarmotApp,
+pub(super) struct Fork {
+    pub(super) app: MarmotApp,
     clock: ManualSessionClock,
     relay: Arc<ScriptedPushRelayClient>,
-    clients: Vec<AppClient>,
+    pub(super) clients: Vec<AppClient>,
     cursors: [usize; 3],
-    group: GroupId,
+    pub(super) group: GroupId,
     accounts: [String; 3],
     _dir: tempfile::TempDir,
 }
 
 impl Fork {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         Self::with_device_groups(false).await
     }
 
@@ -96,7 +96,7 @@ impl Fork {
         fork
     }
 
-    fn epoch(&self, index: usize) -> u64 {
+    pub(super) fn epoch(&self, index: usize) -> u64 {
         self.clients[index]
             .runtime
             .group_record(&self.group)
@@ -105,12 +105,16 @@ impl Fork {
             .0
     }
 
-    fn name(&self, index: usize) -> String {
+    pub(super) fn name(&self, index: usize) -> String {
         self.clients[index]
             .runtime
             .group_record(&self.group)
             .unwrap()
             .name
+    }
+
+    pub(super) fn label(&self, index: usize) -> &'static str {
+        LABELS[index]
     }
 
     fn record(&self, index: usize) -> crate::AppGroupRecord {
@@ -121,17 +125,17 @@ impl Fork {
     }
 
     /// Close `index`'s client and open it again from its stored state.
-    async fn restart(&mut self, index: usize) {
+    pub(super) async fn restart(&mut self, index: usize) {
         drop(self.clients.remove(index));
         let client = self.app.client(LABELS[index]).await.unwrap();
         self.clients.insert(index, client);
     }
 
-    fn published_since(&self, start: usize) -> Vec<NostrTransportEvent> {
+    pub(super) fn published_since(&self, start: usize) -> Vec<NostrTransportEvent> {
         self.relay.published_events.lock().unwrap()[start..].to_vec()
     }
 
-    fn published(&self) -> usize {
+    pub(super) fn published(&self) -> usize {
         self.relay.published_events.lock().unwrap().len()
     }
 
@@ -149,7 +153,7 @@ impl Fork {
             .unwrap();
     }
 
-    async fn advance(&mut self, index: usize) {
+    pub(super) async fn advance(&mut self, index: usize) {
         self.wake(index).await;
         self.clients[index].run_due_maintenance().await.unwrap();
     }
@@ -158,7 +162,7 @@ impl Fork {
     /// for the deferred-peel sweeps that read the rival's later traffic. A
     /// removed copy never converges again, so a rival it had not resolved
     /// when its removal applied stays pending; it does not hold this up.
-    async fn settle(&mut self, indices: &[usize]) {
+    pub(super) async fn settle(&mut self, indices: &[usize]) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 for &index in indices {
@@ -187,7 +191,7 @@ impl Fork {
 
     /// alice publishes four commits from the fork's source epoch: a longer
     /// branch than the leaver's.
-    async fn longer_rival(&mut self) -> Vec<NostrTransportEvent> {
+    pub(super) async fn longer_rival(&mut self) -> Vec<NostrTransportEvent> {
         let start = self.published();
         for name in ["rival one", "rival two", "rival three", "rival four"] {
             self.clients[0]

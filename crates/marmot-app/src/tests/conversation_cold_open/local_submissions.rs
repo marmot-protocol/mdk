@@ -2563,3 +2563,49 @@ async fn edit_to_members_is_refused_while_a_member_is_unlisted() {
     );
     runtime.shutdown_and_close().await.unwrap();
 }
+
+/// Media is encrypted for the epoch it was uploaded in. A queued media message
+/// whose chat moves on before the worker sends it fails where the user sees
+/// it, reaches no relay, and does not hold up the message queued after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_media_send_a_commit_overtakes_fails_and_publishes_nothing() {
+    let h = History::new(0).await;
+    let (_, media) = prepared_media_snapshot_fixture(&h);
+    let (overtaken, _) = h
+        .app
+        .admit_local_message("alice", &h.group, "overtaken".into(), media, None)
+        .unwrap();
+    let mut client = h.app.client("alice").await.unwrap();
+    client
+        .update_group_profile(&h.group, Some("moved on"), None)
+        .await
+        .unwrap();
+    drop(client);
+    let published = h.relay.published_event_ids().len();
+
+    let runtime = MarmotAppRuntime::new(h.app.clone());
+    runtime
+        .submit_text("alice", &h.group, "next".into(), "next".into())
+        .await
+        .unwrap();
+    local_send_completed(&runtime, &h.group, "next").await;
+    assert_eq!(
+        local_send_settled(&runtime, &h.group, "overtaken").await,
+        crate::LocalSendStatus::Rejected
+    );
+    assert_eq!(h.relay.published_event_ids().len(), published + 1);
+    let row = h
+        .app
+        .timeline_message(
+            "alice",
+            &hex::encode(h.group.as_slice()),
+            &overtaken.message_id_hex,
+        )
+        .unwrap()
+        .expect("the failed message stays visible");
+    assert_eq!(
+        row.invalidation_status.as_deref(),
+        Some(crate::LOCAL_PUBLISH_FAILED_REASON)
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}

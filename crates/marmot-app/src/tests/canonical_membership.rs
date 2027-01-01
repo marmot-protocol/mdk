@@ -1948,6 +1948,9 @@ mod admin_sign_out;
 #[cfg(feature = "test-policy-overrides")]
 #[path = "canonical_membership/rival_branch_leave.rs"]
 mod rival_branch_leave;
+#[cfg(feature = "test-policy-overrides")]
+#[path = "canonical_membership/rival_branch_media.rs"]
+mod rival_branch_media;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_welcome_repairs_missing_then_stale_projection_across_restart() {
