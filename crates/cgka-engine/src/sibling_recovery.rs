@@ -3472,14 +3472,16 @@ impl<S: StorageProvider> Engine<S> {
                             .as_ref()
                             .is_some_and(|rt| now >= rt.available_until)
                 });
-                let active_grant_live = decoded_offer.as_ref().is_some_and(|offer| {
-                    self.active_sibling_recovery_grant(&group_id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|grant| {
+                let active_grant_live = match decoded_offer.as_ref() {
+                    Some(offer) => match self.active_sibling_recovery_grant(&group_id) {
+                        Ok(Some(grant)) => {
                             grant.request_id == offer.request_id && now < grant.kp_not_after
-                        })
-                });
+                        }
+                        Ok(None) => false,
+                        Err(_) => continue,
+                    },
+                    None => false,
+                };
                 let carrier_inactive = match decoded_offer.as_ref() {
                     Some(offer) => match self.stored_sibling_recovery_offer_carrier_active(offer) {
                         Ok(active) => !active,

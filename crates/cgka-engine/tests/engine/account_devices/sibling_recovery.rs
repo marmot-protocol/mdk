@@ -13840,3 +13840,464 @@ fn engine_same_epoch_app_send_and_non_self_update_commit_invalidate_probe_baseli
         "non-SelfUpdate own commit in publish.rs MUST invalidate active_grant.baseline_intact"
     );
 }
+
+mod grant_read_fault {
+    use super::*;
+    use crate::support::signed_builder;
+    use cgka_traits::storage::{
+        CommittedMembers, DisbandCandidateStorage, DisbandRequestStorage, DisbandTombstoneStorage,
+        GroupStateCheckpointRef, GroupStorage, KeyPackageBundleStorage, LeaveRequestStorage,
+        MaintenanceStorage, MessageStorage, OutboundIntentStorage, PrivateKeyPackageStorage,
+        SiblingRecoveryGrantStorage, StorageError, StorageProvider, StorageResult,
+        StoredKeyPackageBundle,
+    };
+    use cgka_traits::{
+        ActiveSiblingRecoveryGrant, Backend, DisbandCandidate, DisbandRequest,
+        DurableGroupEvolution, DurableTransportFanout, Group, GroupMaintenanceState,
+        KeyPackageLifecycleState, LeaveRequest, MaintenanceObligation, MessageRecord, MessageState,
+        PeriodicMaintenancePolicy, QueuedOutboundIntent,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FaultStorage {
+        inner: SqliteAccountStorage,
+        fail_active_grant_read: Arc<AtomicBool>,
+    }
+
+    include!("../../support/sqlite_forward.rs");
+
+    impl GroupStorage for FaultStorage {
+        forward_group_records!();
+        forward_sqlite! {
+            fn get_group(&self, id: &GroupId) -> StorageResult<Group>;
+            fn put_group_with_roster(
+                &self,
+                group: &Group,
+                committed: &CommittedMembers,
+            ) -> StorageResult<()>;
+            fn put_group_keeping_roster(&self, group: &Group) -> StorageResult<()>;
+            fn list_group_records(&self) -> StorageResult<Vec<Group>>;
+        }
+    }
+
+    impl MessageStorage for FaultStorage {
+        forward_message_records!();
+        forward_message_records!(deferred_metadata);
+        forward_sqlite! {
+            fn put_message(&self, record: &MessageRecord) -> StorageResult<()>;
+            fn update_message_state(&self, id: &MessageId, state: MessageState) -> StorageResult<()>;
+            fn list_messages(
+                &self,
+                group_id: &GroupId,
+                at_or_after_epoch: EpochId,
+            ) -> StorageResult<Vec<MessageRecord>>;
+            fn delete_message(&self, id: &MessageId) -> StorageResult<()>;
+            fn put_pending_application_event(
+                &self,
+                event: &cgka_traits::engine::GroupEvent,
+            ) -> StorageResult<()>;
+            fn create_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
+            fn rollback_group_to_snapshot(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<()>;
+            fn rollback_group_state_to_snapshot(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<()>;
+            fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
+            fn release_message_for_replay(&self, record: &MessageRecord) -> StorageResult<()>;
+            fn list_messages_in_states(
+                &self,
+                group_id: &GroupId,
+                states: &[MessageState],
+                at_or_after_epoch: EpochId,
+            ) -> StorageResult<Vec<MessageRecord>>;
+            fn create_group_state_snapshot(
+                &self,
+                group_id: &GroupId,
+                name: &str,
+            ) -> StorageResult<()>;
+        }
+    }
+
+    impl OutboundIntentStorage for FaultStorage {
+        forward_intent_records!();
+        forward_intent_records!(writes);
+        forward_sqlite! {
+            fn list_queued_outbound_intents(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Vec<QueuedOutboundIntent>>;
+        }
+    }
+
+    impl LeaveRequestStorage for FaultStorage {
+        forward_sqlite! {
+            fn put_leave_request(&self, request: &LeaveRequest) -> StorageResult<()>;
+            fn leave_request(&self, group_id: &GroupId) -> StorageResult<Option<LeaveRequest>>;
+            fn clear_leave_request(&self, group_id: &GroupId) -> StorageResult<()>;
+        }
+    }
+
+    impl DisbandRequestStorage for FaultStorage {
+        forward_sqlite! {
+            fn put_disband_request(&self, request: &DisbandRequest) -> StorageResult<()>;
+            fn disband_request(&self, group_id: &GroupId) -> StorageResult<Option<DisbandRequest>>;
+            fn clear_disband_request(&self, group_id: &GroupId) -> StorageResult<()>;
+        }
+    }
+
+    impl DisbandCandidateStorage for FaultStorage {
+        forward_disband_candidates!();
+        forward_sqlite! {
+            fn list_disband_candidates(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Vec<DisbandCandidate>>;
+        }
+    }
+
+    impl DisbandTombstoneStorage for FaultStorage {
+        forward_disband_tombstones!();
+        forward_sqlite! {
+            fn disband_tombstone(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Option<cgka_traits::DisbandTombstone>>;
+            fn mark_disband_tombstone_announced(&self, group_id: &GroupId) -> StorageResult<()>;
+        }
+    }
+
+    impl KeyPackageBundleStorage for FaultStorage {
+        forward_key_package_keys!();
+
+        fn stored_key_package_bundles<
+            B: openmls_traits::storage::traits::KeyPackage<
+                    { openmls_traits::storage::CURRENT_VERSION },
+                >,
+        >(
+            &self,
+        ) -> StorageResult<Vec<StoredKeyPackageBundle<B>>> {
+            self.inner.stored_key_package_bundles()
+        }
+    }
+
+    impl MaintenanceStorage for FaultStorage {
+        forward_sqlite! {
+            fn key_package_lifecycle(
+                &self,
+                ciphersuite: u16,
+            ) -> StorageResult<Option<KeyPackageLifecycleState>>;
+            fn put_key_package_lifecycle(
+                &self,
+                ciphersuite: u16,
+                state: &KeyPackageLifecycleState,
+            ) -> StorageResult<()>;
+            fn list_key_package_lifecycles(
+                &self,
+            ) -> StorageResult<Vec<(u16, KeyPackageLifecycleState)>>;
+            fn group_maintenance(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Option<GroupMaintenanceState>>;
+            fn put_group_maintenance(&self, state: &GroupMaintenanceState) -> StorageResult<()>;
+            fn delete_group_maintenance(&self, group_id: &GroupId) -> StorageResult<()>;
+            fn put_maintenance_obligation(&self, record: &MaintenanceObligation) -> StorageResult<()>;
+            fn maintenance_obligation(
+                &self,
+                id: &MessageId,
+            ) -> StorageResult<Option<MaintenanceObligation>>;
+            fn list_maintenance_obligations(&self) -> StorageResult<Vec<MaintenanceObligation>>;
+            fn list_maintenance_obligations_for_group(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Vec<MaintenanceObligation>>;
+            fn delete_maintenance_obligation(&self, id: &MessageId) -> StorageResult<()>;
+            fn put_group_evolution(&self, record: &DurableGroupEvolution) -> StorageResult<()>;
+            fn group_evolution(&self, id: &MessageId) -> StorageResult<Option<DurableGroupEvolution>>;
+            fn list_group_evolutions(&self) -> StorageResult<Vec<DurableGroupEvolution>>;
+            fn list_group_evolutions_for_group(
+                &self,
+                group_id: &GroupId,
+            ) -> StorageResult<Vec<DurableGroupEvolution>>;
+            fn delete_group_evolution(&self, id: &MessageId) -> StorageResult<()>;
+            fn put_transport_fanout(&self, record: &DurableTransportFanout) -> StorageResult<()>;
+            fn transport_fanout(
+                &self,
+                id: &MessageId,
+            ) -> StorageResult<Option<DurableTransportFanout>>;
+            fn list_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>>;
+            fn delete_transport_fanout(&self, id: &MessageId) -> StorageResult<()>;
+            fn transport_fanouts_by_ids(
+                &self,
+                ids: &[MessageId],
+            ) -> StorageResult<std::collections::HashMap<MessageId, DurableTransportFanout>>;
+            fn list_group_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>>;
+            fn list_transport_fanout_schedules(
+                &self,
+            ) -> StorageResult<Vec<cgka_traits::maintenance::TransportFanoutSchedule>>;
+            fn list_reinit_guard_group_ids(
+                &self,
+                group_ids: &[GroupId],
+            ) -> StorageResult<Vec<GroupId>>;
+            fn periodic_maintenance_policy(&self) -> StorageResult<PeriodicMaintenancePolicy>;
+            fn put_periodic_maintenance_policy(
+                &self,
+                policy: PeriodicMaintenancePolicy,
+            ) -> StorageResult<()>;
+        }
+    }
+
+    impl SiblingRecoveryGrantStorage for FaultStorage {
+        fn active_sibling_recovery_grant(
+            &self,
+            group_id: &GroupId,
+        ) -> StorageResult<Option<ActiveSiblingRecoveryGrant>> {
+            if self.fail_active_grant_read.load(Ordering::SeqCst) {
+                return Err(StorageError::Busy(
+                    "injected active_grant read error".into(),
+                ));
+            }
+            self.inner.active_sibling_recovery_grant(group_id)
+        }
+
+        forward_sqlite! {
+            fn put_active_sibling_recovery_grant(
+                &self,
+                grant: &ActiveSiblingRecoveryGrant,
+            ) -> StorageResult<()>;
+            fn delete_active_sibling_recovery_grant(&self, group_id: &GroupId) -> StorageResult<()>;
+            fn list_active_sibling_recovery_grants(
+                &self,
+            ) -> StorageResult<Vec<ActiveSiblingRecoveryGrant>>;
+        }
+    }
+
+    impl StorageProvider for FaultStorage {
+        type Mls = <SqliteAccountStorage as StorageProvider>::Mls;
+
+        forward_provider!();
+        forward_provider!(snapshot_loader);
+        forward_provider!(transactions);
+        forward_sqlite! {
+            fn private_key_package_storage(&self) -> Option<&dyn PrivateKeyPackageStorage>;
+        }
+
+        fn maintenance_storage(&self) -> Option<&dyn MaintenanceStorage> {
+            Some(self)
+        }
+
+        fn sibling_recovery_grant_storage(&self) -> Option<&dyn SiblingRecoveryGrantStorage> {
+            Some(self)
+        }
+    }
+
+    /// Regression (Wave 2B review round 2 codex #1 + claude #2):
+    /// When `retire_expired_sibling_recovery_offers` encounters a transient
+    /// storage read failure on `active_sibling_recovery_grant` (after
+    /// `list_active_sibling_recovery_grants` succeeded) for a withdrawn offer,
+    /// it MUST skip retirement rather than treating `Err` as `active_grant_live = false`
+    /// and deleting the live private KeyPackage!
+    #[test]
+    fn retire_expired_offers_skips_retirement_and_preserves_key_on_grant_read_error() {
+        let t0 = now_secs();
+        let clock = Arc::new(AtomicU64::new(t0));
+        let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+            v4_device_with_storage_and_clock(
+                b"bob",
+                SqliteAccountStorage::in_memory_for_test().unwrap(),
+                clock.clone(),
+            ),
+            v4_device_with_storage_and_clock(
+                b"bob",
+                SqliteAccountStorage::in_memory_for_test().unwrap(),
+                clock.clone(),
+            ),
+        ]);
+        let mut bob2 = rest.pop().unwrap();
+        let mut alice = v4_device_with_storage_and_clock(
+            b"alice",
+            SqliteAccountStorage::in_memory_for_test().unwrap(),
+            clock.clone(),
+        );
+        let kps = vec![
+            bob1.engine.fresh_key_package().unwrap(),
+            bob2.engine.fresh_key_package().unwrap(),
+        ];
+        let gid = found_routed_group_with_admins(
+            &mut alice,
+            kps,
+            true,
+            vec![bob1.engine.self_id()],
+            &mut [&mut bob1, &mut bob2],
+        );
+        let roster = current_roster(&bob1, &device_gid);
+        let coord_slot = slot(1);
+        let req_slot = slot(2);
+
+        let c1 = send_commit(&mut alice, self_update(&gid), &gid);
+        assert_accepted(&mut bob1, &c1, &gid);
+
+        let req_id = [0x99; 32];
+        let exp = t0 + 600;
+        let (SiblingRecoveryMessage::Probe(probe), tok, old_kh) = bob2
+            .engine
+            .build_sibling_recovery_probe(&gid, req_id, exp)
+            .unwrap()
+        else {
+            panic!("expected probe");
+        };
+        let SiblingRecoveryProbeEvaluation::Eligible {
+            coordinator_key_hash,
+            ..
+        } = bob1
+            .engine
+            .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &probe)
+            .unwrap()
+        else {
+            panic!("expected eligible");
+        };
+        let (kp, kp_ref) = bob2
+            .engine
+            .issue_sibling_recovery_key_package(&gid, &coord_slot, true)
+            .unwrap();
+        let SiblingRecoveryMessage::Grant(grant) = bob2
+            .engine
+            .sign_sibling_recovery_grant(
+                &gid,
+                coord_slot,
+                coordinator_key_hash,
+                req_id,
+                exp,
+                &tok,
+                &kp,
+                SiblingRecoveryGrantOptions {
+                    offer_corroborated: false,
+                    user_confirmed: true,
+                    confirm_supersede_retained_signer: false,
+                    probe_baseline_broken: false,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected grant");
+        };
+        let SiblingRecoveryStageOutcome::Staged(staged) = bob1
+            .engine
+            .stage_sibling_recovery_grant(
+                &gid,
+                &roster,
+                req_slot,
+                probe.tip,
+                false,
+                &grant,
+                OutboundRatchetTreeMode::Inline,
+            )
+            .unwrap()
+        else {
+            panic!("expected staged");
+        };
+        let SendResult::GroupEvolution { pending, .. } = *staged else {
+            panic!("expected evolution");
+        };
+        bob1.engine.confirm_published(pending).unwrap();
+        let (_owed, rw_msg) = take_owed_recovery_welcome_at(&bob1, &gid, Timestamp(t0));
+
+        // Deliver offer (lands in AwaitingConfirmation), cancel grant, then
+        // withdraw the device-group carrier.
+        let carrier = sha256_id(b"dg-carrier-grant-read-fault");
+        record_dg_carrier(&bob2, &carrier);
+        let outcome = bob2
+            .engine
+            .join_sibling_recovery_welcome(
+                &carrier,
+                coord_slot,
+                &rw_msg,
+                &ExpectedSiblingRecoveryGrant {
+                    group_id: gid.clone(),
+                    request_id: req_id,
+                    requester_slot: req_slot,
+                    local_state_token: tok,
+                    old_device_key_hash: old_kh,
+                    coordinator_slot: coord_slot,
+                    coordinator_key_hash,
+                    key_package_ref: kp_ref.clone(),
+                    expires_at: exp,
+                    corroborated_by_other_account: false,
+                    allow_auto_install: false,
+                },
+                None,
+                Some(Timestamp(t0)),
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            SiblingRecoveryJoinOutcome::AwaitingConfirmation { .. }
+        ));
+        bob2.engine.cancel_sibling_recovery_grant(&gid).unwrap();
+
+        let mut rec = MessageStorage::get_message(&bob2.storage, &carrier).unwrap();
+        rec.state = MessageState::EpochInvalidated;
+        MessageStorage::put_message(&bob2.storage, &rec).unwrap();
+
+        // Build an engine over `FaultStorage` wrapping bob2's SQLite store with
+        // `fail_active_grant_read = true`: `list_active_sibling_recovery_grants`
+        // succeeds, while `active_sibling_recovery_grant` fails with `Busy`.
+        let fail_flag = Arc::new(AtomicBool::new(true));
+        let faulty_storage = FaultStorage {
+            inner: bob2.storage.clone(),
+            fail_active_grant_read: Arc::clone(&fail_flag),
+        };
+        clock.store(t0 + 10, Ordering::SeqCst);
+        let mut faulty_engine = signed_builder(faulty_storage, b"bob")
+            .maintenance_sources(
+                Arc::new(AtomicWallClock(clock.clone())),
+                Arc::new(cgka_engine::OsEntropy),
+            )
+            .feature_registry(selfremove_registry())
+            .peeler(Box::new(MockPeeler::DEFAULT))
+            .build()
+            .unwrap();
+
+        let retired_during_fault = faulty_engine
+            .retire_expired_sibling_recovery_offers()
+            .unwrap();
+        assert!(
+            retired_during_fault.is_empty(),
+            "transient active_sibling_recovery_grant read error MUST skip retirement"
+        );
+        assert!(
+            PrivateKeyPackageStorage::issued_private_key_package(&bob2.storage, &kp_ref)
+                .unwrap()
+                .is_some(),
+            "private KeyPackage MUST NOT be deleted when active_grant lookup fails"
+        );
+        assert_eq!(
+            WelcomeStorage::list_welcomes(&bob2.storage).unwrap().len(),
+            1,
+            "pending welcome row stays untouched when skipped on transient read error"
+        );
+
+        // Once the transient read error clears, the sweep retires ONLY the
+        // withdrawn wrapper while still preserving the private KeyPackage!
+        fail_flag.store(false, Ordering::SeqCst);
+        let retired_after_recovery = faulty_engine
+            .retire_expired_sibling_recovery_offers()
+            .unwrap();
+        assert_eq!(retired_after_recovery, vec![gid.clone()]);
+        assert!(
+            WelcomeStorage::list_welcomes(&bob2.storage)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            PrivateKeyPackageStorage::issued_private_key_package(&bob2.storage, &kp_ref)
+                .unwrap()
+                .is_some(),
+            "private KeyPackage MUST remain intact after delivery-only retirement"
+        );
+    }
+}

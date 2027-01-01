@@ -2543,7 +2543,8 @@ heal the chat through the account's trusted device group:
   `updated_at`, `confirmed_missing_own_message_ids`, `delivery_unverified`, and `requires_admin_resync`. (Pre-grant
   `AwaitingGrantConfirmation` and `Cancelled` states plus `confirm_sibling_chat_resync` / `cancel_sibling_chat_resync`
   FFI bindings are planned for Wave 3 of `#5252`; until then `AwaitingGrantConfirmation` projects to
-  `AwaitingConfirmation` and `Cancelled` projects to `Failed`.)
+  `AwaitingConfirmation` (with an empty `rejoin_invitations` list indicating the pre-grant state) and `Cancelled`
+  projects to `Failed`.)
 - Re-read `group_recovery_status` on `MarmotEventFfi::GroupStateUpdated`. When `state` is `AwaitingConfirmation`,
   `SiblingChatRecoveryStatusFfi` does not carry a `welcome_id_hex` identifying a specific entry in `rejoin_invitations`;
   present the pending authenticated offers in `rejoin_invitations` (showing each offer's authenticated inviter) and
