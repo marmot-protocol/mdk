@@ -157,6 +157,8 @@ pub enum ReferenceDisposition {
 pub struct ReferenceResult {
     pub selected_branch_id: Option<String>,
     pub selected_tip_epoch: Option<u64>,
+    /// Each branch's score at the last split it was compared at, or over the
+    /// whole branch if it was never compared.
     pub scores: BTreeMap<String, ReferenceScore>,
     pub dispositions: BTreeMap<String, ReferenceDisposition>,
     pub accepted_commit_path: Vec<String>,
@@ -273,15 +275,24 @@ pub fn evaluate(input: &ReferenceInput) -> ReferenceResult {
     if input.witness_mode == WitnessMode::Enabled {
         attach_witnesses(input, &mut graph);
     }
-    let candidates: Vec<&ReferenceCandidate> = graph.values().map(|b| &b.candidate).collect();
-    let scores = candidates
-        .iter()
-        .map(|candidate| (candidate.id.clone(), score(candidate, &input.policy)))
+    let mut scores = graph
+        .values()
+        .map(|branch| {
+            let candidate = &branch.candidate;
+            (candidate.id.clone(), score(candidate, &input.policy))
+        })
         .collect();
-    let selected = select(input.current_tip_epoch, &candidates, &input.policy);
-    let selected_id = selected.map(|candidate| candidate.id.clone());
-    let selected_tip_epoch = selected.map(|candidate| candidate.tip_epoch);
-    let selected_branch = selected_id.as_ref().and_then(|id| graph.get(id));
+    let selected_branch = settle(
+        graph
+            .values()
+            .filter(|branch| eligible(input.current_tip_epoch, &branch.candidate, &input.policy))
+            .collect(),
+        0,
+        &input.policy,
+        &mut scores,
+    );
+    let selected_id = selected_branch.map(|branch| branch.candidate.id.clone());
+    let selected_tip_epoch = selected_branch.map(|branch| branch.candidate.tip_epoch);
     let selected_commit_set: BTreeSet<&str> = selected_branch
         .map(|branch| branch.commit_path.iter().map(String::as_str).collect())
         .unwrap_or_default();
@@ -521,6 +532,8 @@ pub fn score(candidate: &ReferenceCandidate, policy: &ReferencePolicy) -> Refere
     }
 }
 
+/// The best of the branches that part at one split, each scored from its
+/// `fork_epoch`. [`evaluate`] settles nested splits.
 pub fn select<'a>(
     current_tip_epoch: u64,
     candidates: &'a [&ReferenceCandidate],
@@ -531,6 +544,51 @@ pub fn select<'a>(
         .copied()
         .filter(|candidate| eligible(current_tip_epoch, candidate, policy))
         .max_by(|a, b| compare(&score(a, policy), &score(b, policy)))
+}
+
+/// The winner of a set of branches whose first `shared` commits are the same.
+///
+/// The branches that also share the next commit settle among themselves first,
+/// so every later split is decided before this one. What is left parts here
+/// and is scored from here, in `scores` too.
+fn settle<'a>(
+    branches: Vec<&'a MaterializedBranch>,
+    shared: usize,
+    policy: &ReferencePolicy,
+    scores: &mut BTreeMap<String, ReferenceScore>,
+) -> Option<&'a MaterializedBranch> {
+    if branches.len() <= 1 {
+        return branches.into_iter().next();
+    }
+    let mut parting = Vec::new();
+    let mut by_next_commit = BTreeMap::<&String, Vec<&MaterializedBranch>>::new();
+    for branch in branches {
+        match branch.commit_path.get(shared) {
+            Some(next) => by_next_commit.entry(next).or_default().push(branch),
+            None => parting.push(branch),
+        }
+    }
+    for branches in by_next_commit.into_values() {
+        parting.extend(settle(branches, shared + 1, policy, scores));
+    }
+    if parting.len() == 1 {
+        return parting.pop();
+    }
+    let score_here = |branch: &MaterializedBranch| {
+        let mut candidate = branch.candidate.clone();
+        candidate.fork_epoch += shared as u64;
+        let split_epoch = candidate.fork_epoch;
+        candidate
+            .app_witnesses
+            .retain(|witness| witness.epoch > split_epoch);
+        score(&candidate, policy)
+    };
+    for branch in &parting {
+        scores.insert(branch.candidate.id.clone(), score_here(branch));
+    }
+    parting
+        .into_iter()
+        .max_by(|a, b| compare(&scores[&a.candidate.id], &scores[&b.candidate.id]))
 }
 
 fn eligible(current_tip: u64, candidate: &ReferenceCandidate, policy: &ReferencePolicy) -> bool {

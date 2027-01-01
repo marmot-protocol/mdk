@@ -379,6 +379,238 @@ proptest! {
     }
 }
 
+/// One commit of a generated tree; its parent is an earlier commit or the root.
+#[derive(Clone, Debug)]
+struct TreeCommit {
+    parent: Option<usize>,
+    epoch: u64,
+    privileged: bool,
+    committer: u8,
+    /// Who sent an application at this commit's epoch, on this commit's branch.
+    voters: Vec<u8>,
+}
+
+const TREE_ROOT_EPOCH: u64 = 1;
+
+fn commit_tree() -> impl Strategy<Value = Vec<TreeCommit>> {
+    prop::collection::vec(
+        (
+            any::<prop::sample::Index>(),
+            any::<bool>(),
+            0u8..3,
+            prop::collection::vec(0u8..3, 0..4),
+        ),
+        1..10,
+    )
+    .prop_map(|shapes| {
+        let mut tree: Vec<TreeCommit> = Vec::new();
+        for (parent, privileged, committer, voters) in shapes {
+            let parent = parent.index(tree.len() + 1).checked_sub(1);
+            tree.push(TreeCommit {
+                parent,
+                epoch: parent.map_or(TREE_ROOT_EPOCH, |parent| tree[parent].epoch) + 1,
+                privileged,
+                committer,
+                voters,
+            });
+        }
+        tree
+    })
+}
+
+/// The commits after `start` up to `tip`, or `None` if `tip` is not past it.
+fn path_from(tree: &[TreeCommit], start: Option<usize>, tip: usize) -> Option<Vec<usize>> {
+    let mut path = Vec::new();
+    let mut next = Some(tip);
+    while next != start {
+        let commit = next?;
+        path.push(commit);
+        next = tree[commit].parent;
+    }
+    path.reverse();
+    (!path.is_empty()).then_some(path)
+}
+
+fn commit_id(commit: usize) -> String {
+    format!("commit-{commit}")
+}
+
+fn branch_id(tip: usize) -> String {
+    format!("branch-{tip}")
+}
+
+/// The selected branch, and the depth and witness score each branch last had.
+type Settled = (Option<String>, BTreeMap<String, (u64, usize)>);
+
+/// What a member that replays from `start` selects, by the production
+/// canonicalizer and by the reference model.
+fn settled_from(tree: &[TreeCommit], start: Option<usize>) -> (Settled, Settled) {
+    let start_epoch = start.map_or(TREE_ROOT_EPOCH, |start| tree[start].epoch);
+    let paths: Vec<Vec<usize>> = (0..tree.len())
+        .filter_map(|tip| path_from(tree, start, tip))
+        .collect();
+    let votes = || {
+        tree.iter().enumerate().flat_map(|(at, commit)| {
+            let decrypts_on: Vec<String> = paths
+                .iter()
+                .filter(|path| path.contains(&at))
+                .map(|path| branch_id(*path.last().unwrap()))
+                .collect();
+            commit.voters.iter().enumerate().map(move |(index, voter)| {
+                (
+                    format!("vote-{at}-{index}"),
+                    vec![*voter],
+                    commit.epoch,
+                    decrypts_on.clone(),
+                )
+            })
+        })
+    };
+
+    let candidates = paths
+        .iter()
+        .map(|path| {
+            let tip = *path.last().unwrap();
+            MaterializedCandidate {
+                branch: BranchCandidate {
+                    tip_priority: if tree[tip].privileged {
+                        CommitOrderingPriority::Privileged
+                    } else {
+                        CommitOrderingPriority::Ordinary
+                    },
+                    tip_committer: vec![tree[tip].committer],
+                    ..candidate(&branch_id(tip), start_epoch, tree[tip].epoch, tip as u8)
+                },
+                commit_message_ids: path.iter().copied().map(commit_id).collect(),
+                consumed_proposal_ids: Vec::new(),
+            }
+        })
+        .collect();
+    let messages = votes()
+        .map(
+            |(message_id, sender, epoch, decrypts_on_branches)| PeeledMessage {
+                message_id,
+                group_id: "group".into(),
+                sender,
+                source_epoch: epoch,
+                kind: PeeledMessageKind::AppMessage {
+                    epoch,
+                    decrypts_on_branches,
+                    decrypted_payload_ref: None,
+                    already_delivered: false,
+                },
+            },
+        )
+        .collect();
+    let mut production = canonical_input(candidates, messages);
+    production.state.current_tip_epoch = start_epoch;
+
+    let reference = ReferenceInput {
+        current_tip_epoch: start_epoch,
+        retained_anchor_epoch: TREE_ROOT_EPOCH,
+        candidates: Vec::new(),
+        commits: paths
+            .iter()
+            .map(|path| {
+                let tip = *path.last().unwrap();
+                ReferenceCommit {
+                    parent_branch_id: path.iter().rev().nth(1).copied().map(branch_id),
+                    sender: vec![tree[tip].committer],
+                    source_epoch: tree[tip].epoch - 1,
+                    fork_epoch: start_epoch,
+                    resulting_epoch: tree[tip].epoch,
+                    tip_priority: if tree[tip].privileged {
+                        ReferencePriority::Privileged
+                    } else {
+                        ReferencePriority::Ordinary
+                    },
+                    tip_digest: [tip as u8; 32],
+                    ..commit_at_tip(&commit_id(tip), &branch_id(tip))
+                }
+            })
+            .collect(),
+        proposals: Vec::new(),
+        app_messages: votes()
+            .map(
+                |(message_id, sender, epoch, decrypts_on_branches)| ReferenceAppMessage {
+                    message_id,
+                    sender,
+                    epoch,
+                    decrypts_on_branches,
+                    authenticated: true,
+                    authorized: true,
+                },
+            )
+            .collect(),
+        policy: ReferencePolicy::default(),
+        witness_mode: WitnessMode::Enabled,
+    };
+    let production = canonicalize(production);
+    let reference = evaluate(&reference);
+    (
+        (
+            production.selected_branch_id,
+            production
+                .selection_trace
+                .expect("a pass over branches leaves a trace")
+                .candidates
+                .into_iter()
+                .map(|candidate| {
+                    let score = candidate.score;
+                    (
+                        candidate.branch_id,
+                        (score.effective_commit_depth, score.app_witness_score),
+                    )
+                })
+                .collect(),
+        ),
+        (
+            reference.selected_branch_id,
+            reference
+                .scores
+                .into_iter()
+                .map(|(id, score)| (id, (score.effective_commit_depth, score.app_witness_score)))
+                .collect(),
+        ),
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 2_048,
+        rng_algorithm: RngAlgorithm::ChaCha,
+        rng_seed: RngSeed::Fixed(0x4d34_5127_464f_524b),
+        ..ProptestConfig::default()
+    })]
+
+    /// Members with the same commits settle alike wherever their replay starts
+    /// (mdk#5127): at the root, or at any state the selected branch passes
+    /// through, as for a member that joined there. Each answer also matches
+    /// the reference model, and is at most the witness boost shorter than the
+    /// longest branch.
+    #[test]
+    fn nested_forks_settle_alike_from_every_replay_start(tree in commit_tree()) {
+        let (production, reference) = settled_from(&tree, None);
+        prop_assert_eq!(&production, &reference);
+        let production = production.0;
+        let winner = (0..tree.len())
+            .find(|tip| Some(branch_id(*tip)) == production)
+            .expect("a pass with a commit selects a branch");
+        let longest = tree.iter().map(|commit| commit.epoch).max().unwrap();
+        prop_assert!(
+            longest - tree[winner].epoch <= ConvergencePolicy::default().max_witness_override_depth
+        );
+
+        let mut start = tree[winner].parent;
+        while let Some(joined_at) = start {
+            let (production_there, reference_there) = settled_from(&tree, start);
+            prop_assert_eq!(&production_there, &reference_there, "from {}", joined_at);
+            prop_assert_eq!(&production_there.0, &production, "from {}", joined_at);
+            start = tree[joined_at].parent;
+        }
+    }
+}
+
 #[test]
 fn witness_mode_is_a_first_class_input_not_a_policy_rewrite() {
     let apps = [("a", "alice"), ("b", "bob")]

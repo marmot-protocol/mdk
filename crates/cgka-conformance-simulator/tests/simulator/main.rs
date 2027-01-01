@@ -15,6 +15,7 @@ mod candidate_state_graph;
 mod canonical_scenarios;
 mod canonicalization_contract;
 mod failure_capsules;
+mod fork_epoch_scoring;
 mod generated_policy_cases;
 mod issue_494_admin_promote_delivery;
 mod large_group_family;

@@ -371,10 +371,11 @@ Ineligible branches MUST NOT be selected.
 
 Branch selection uses these values:
 
-- `fork_epoch`: the epoch where this branch diverged from the retained canonical state.
+- `fork_epoch`: the epoch where this branch diverged from the retained canonical state. It decides eligibility only.
+- `split_epoch`: the epoch of the state where the compared branches part.
 - `tip_epoch`: the epoch reached by replaying the branch's valid commits.
-- `raw_commit_depth`: the number of valid commits from `fork_epoch` to `tip_epoch`.
-- `app_witness`: an application message that decrypts against a candidate branch state.
+- `raw_commit_depth`: the number of valid commits from `split_epoch` to `tip_epoch`.
+- `app_witness`: an application message that decrypts against a candidate branch state after `split_epoch`.
 - `app_witness_score`: the sum of distinct app-message senders counted per branch epoch, capped by that epoch's sender
   quorum.
 - `witness_quorum_met`: true when the branch has enough distinct app-message senders in enough branch epochs under the
@@ -384,7 +385,11 @@ Branch selection uses these values:
 Witnesses are evidence that group members used a branch after it was created. They do not create epochs, apply commits,
 or replace MLS validation.
 
-Branches are compared in this order:
+The latest split among the eligible branches is settled first. Only the branches that part there are compared, the winner
+stays, and the next older split follows until one branch is left. Commits and application messages that the compared
+branches share count for none of them, so members whose replay starts at different epochs select the same branch.
+
+The branches that part at one split are compared in this order:
 
 1. Higher effective commit depth.
 2. Witness quorum beats no quorum.
