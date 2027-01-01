@@ -804,6 +804,36 @@ fn pruned_through_tx(conn: &Connection) -> StorageResult<i64> {
     .storage()
 }
 
+/// Post-mark un-covered ranges affecting `route` (both account-wide and
+/// route-scoped rows newer than `mark`), merged and sorted.
+fn route_uncovered_since_tx(
+    conn: &Connection,
+    route: &TransportReconciliationRoute,
+    mark: i64,
+) -> StorageResult<Vec<RecoveryCoverageRange>> {
+    let (kind, id) = route.storage_key();
+    let rows = crate::app::query_rows::<(i64, Option<i64>)>(
+        conn,
+        "SELECT since_seconds, until_seconds
+         FROM account_recovery_coverage_uncovers
+         WHERE route_kind IS NULL AND route_id IS NULL AND generation > ?1
+         UNION ALL
+         SELECT since_seconds, until_seconds
+         FROM account_recovery_coverage_uncovers
+         WHERE route_kind = ?2 AND route_id = ?3 AND generation > ?1",
+        params![mark, kind, id],
+        |row| row.try_into(),
+    )?;
+    let mut ranges = Vec::with_capacity(rows.len());
+    for (since, until) in rows {
+        ranges.push(RecoveryCoverageRange {
+            since_seconds: i64_to_u64(since)?,
+            until_seconds: until.map_or(Ok(u64::MAX), i64_to_u64)?,
+        });
+    }
+    Ok(union(ranges))
+}
+
 /// [`SqliteAppStorage::record_recovery_coverage_since`] inside the caller's
 /// transaction.
 pub(crate) fn record_coverage_since_tx(
@@ -825,41 +855,21 @@ pub(crate) fn record_coverage_since_tx(
     if pruned_through_tx(conn)? > mark {
         return Ok(false);
     }
-    let uncovered = crate::app::query_rows::<(Option<i64>, Option<Vec<u8>>, i64, Option<i64>)>(
-        conn,
-        "SELECT route_kind, route_id, since_seconds, until_seconds
-                 FROM account_recovery_coverage_uncovers WHERE generation > ?1",
-        [mark],
-        |row| row.try_into(),
-    )?;
-    let uncovered = uncovered
-        .into_iter()
-        .map(|(kind, id, since, until)| {
-            let route = match (kind, id) {
-                (Some(kind), Some(id)) => Some(route_from(kind, &id)?),
-                _ => None,
-            };
-            let range = RecoveryCoverageRange {
-                since_seconds: i64_to_u64(since)?,
-                until_seconds: until.map_or(Ok(u64::MAX), i64_to_u64)?,
-            };
-            Ok((route, range))
-        })
-        .collect::<StorageResult<Vec<_>>>()?;
+    let mut taken_by_route: BTreeMap<&TransportReconciliationRoute, Vec<RecoveryCoverageRange>> =
+        BTreeMap::new();
     for slice in slices {
-        let taken = union(
-            uncovered
-                .iter()
-                .filter(|(route, _)| route.as_ref().is_none_or(|route| route == slice.route))
-                .map(|(_, range)| *range)
-                .collect(),
-        );
+        let taken = match taken_by_route.entry(slice.route) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(route_uncovered_since_tx(conn, slice.route, mark)?)
+            }
+        };
         let kept = subtract(
             RecoveryCoverageRange {
                 since_seconds: slice.since_seconds,
                 until_seconds: slice.until_seconds,
             },
-            &taken,
+            taken,
         );
         for range in kept {
             record_slice(
@@ -3093,5 +3103,287 @@ mod tests {
 
         sibling_storage.close().unwrap();
         app_storage.close().unwrap();
+    }
+
+    /// Multi-slice `record_recovery_coverage_since` executes at most one
+    /// uncover lookup per distinct route in the batch while preserving pre-mark
+    /// exclusion, overlapping/non-overlapping slice subtraction, account-wide
+    /// loss, unrelated-route isolation, per-relay released-second rules, and
+    /// stale-mark rejection (`mdk#5211`).
+    #[test]
+    fn record_recovery_coverage_since_reuses_per_route_lookups_and_preserves_semantics() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::Cell;
+
+        thread_local! {
+            static UNCOVER_QUERIES: Cell<usize> = const { Cell::new(0) };
+        }
+        fn count_uncover_queries(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(_, sql) = event
+                && sql.contains("FROM account_recovery_coverage_uncovers")
+            {
+                UNCOVER_QUERIES.set(UNCOVER_QUERIES.get() + 1);
+            }
+        }
+
+        let storage = SqliteAccountStorage::in_memory().unwrap();
+        let app = storage.app_storage();
+        let route_a = group(1);
+        let route_b = group(2);
+        let unrelated = group(3);
+        let inbox = TransportReconciliationRoute::Inbox;
+        let now = i64_to_u64(crate::base::codec::unix_now_seconds_i64()).unwrap();
+        let base = now - 2_000;
+
+        // Pre-mark account-wide and route-scoped uncovers must NOT be subtracted
+        // from a fetch that starts after them.
+        storage
+            .connection
+            .with_transaction(|| {
+                let conn = storage.lock()?;
+                log_uncover_tx(&conn, None, None, &[(base + 50, Some(base + 80))], now)?;
+                log_uncover_tx(
+                    &conn,
+                    Some(&route_a),
+                    None,
+                    &[(base + 100, Some(base + 140))],
+                    now,
+                )
+            })
+            .unwrap();
+        let mark = app.recovery_coverage_mark().unwrap();
+
+        // Post-mark uncovers:
+        // - route_a: interior bounded range [base + 250, base + 299]
+        // - route_b: open range [base + 400, ∞)
+        // - unrelated: wide range [base, base + 1_500] (must not affect a, b, inbox)
+        // - account-wide: bounded [base + 600, base + 649]
+        // - route_a released second at base + 120 (live boundary must skip it on all relays,
+        //   while fetch proofs cover it on their own relay after the release mark).
+        storage
+            .connection
+            .with_transaction(|| {
+                let conn = storage.lock()?;
+                log_uncover_tx(
+                    &conn,
+                    Some(&route_a),
+                    None,
+                    &[(base + 250, Some(base + 299))],
+                    now,
+                )?;
+                log_uncover_tx(&conn, Some(&route_b), None, &[(base + 400, None)], now)?;
+                log_uncover_tx(
+                    &conn,
+                    Some(&unrelated),
+                    None,
+                    &[(base, Some(base + 1_500))],
+                    now,
+                )?;
+                log_uncover_tx(&conn, None, None, &[(base + 600, Some(base + 649))], now)?;
+                uncover_second_tx(&conn, &route_a, base + 120)
+            })
+            .unwrap();
+
+        // Interleaved multi-slice call spanning 3 distinct routes across 6 slices
+        // (repeated route_a on two relays and multiple ranges, plus route_b and inbox).
+        let slices = [
+            RecoveryCoverageSlice {
+                route: &route_a,
+                relay: RELAY_A,
+                since_seconds: base + 50,
+                until_seconds: base + 150,
+                proof: RecoveryCoverageProof::LiveBoundary,
+            },
+            RecoveryCoverageSlice {
+                route: &route_b,
+                relay: RELAY_A,
+                since_seconds: base + 200,
+                until_seconds: base + 700,
+                proof: RecoveryCoverageProof::Comparison,
+            },
+            RecoveryCoverageSlice {
+                route: &route_a,
+                relay: RELAY_B,
+                since_seconds: base + 200,
+                until_seconds: base + 700,
+                proof: RecoveryCoverageProof::SweepSlice,
+            },
+            RecoveryCoverageSlice {
+                route: &inbox,
+                relay: RELAY_A,
+                since_seconds: base + 50,
+                until_seconds: base + 700,
+                proof: RecoveryCoverageProof::Comparison,
+            },
+            RecoveryCoverageSlice {
+                route: &route_a,
+                relay: RELAY_A,
+                since_seconds: base + 800,
+                until_seconds: base + 900,
+                proof: RecoveryCoverageProof::SweepSlice,
+            },
+            RecoveryCoverageSlice {
+                route: &route_b,
+                relay: RELAY_B,
+                since_seconds: base + 100,
+                until_seconds: base + 150,
+                proof: RecoveryCoverageProof::SweepSlice,
+            },
+        ];
+
+        UNCOVER_QUERIES.set(0);
+        storage
+            .trace_queries_for_test(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(count_uncover_queries),
+            )
+            .unwrap();
+        let recorded = app
+            .record_recovery_coverage_since(&slices, now, mark)
+            .unwrap();
+        storage
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+
+        assert!(recorded);
+        assert_eq!(
+            UNCOVER_QUERIES.get(),
+            3,
+            "6 interleaved slices over 3 distinct routes must execute exactly 3 uncover queries"
+        );
+
+        let live = RecoveryCoverageProof::LiveBoundary;
+        let comparison = RecoveryCoverageProof::Comparison;
+        let sweep = RecoveryCoverageProof::SweepSlice;
+        // route_a on RELAY_A: [base+50..base+150] kept pre-mark uncovers, subtracted
+        // released second base+120 (both post-mark uncover and live-boundary hold),
+        // plus non-overlapping sweep [base+800..base+900].
+        assert_eq!(
+            ranges(&app, &route_a, RELAY_A),
+            vec![
+                (base + 50, base + 119, live),
+                (base + 121, base + 150, live),
+                (base + 800, base + 900, sweep),
+            ]
+        );
+        // route_a on RELAY_B: [base+200..base+700] minus route_a [250..299] and
+        // account-wide [600..649].
+        assert_eq!(
+            ranges(&app, &route_a, RELAY_B),
+            vec![
+                (base + 200, base + 249, sweep),
+                (base + 300, base + 599, sweep),
+                (base + 650, base + 700, sweep),
+            ]
+        );
+        // route_b on RELAY_A: [base+200..base+700] minus open [base+400..∞).
+        assert_eq!(
+            ranges(&app, &route_b, RELAY_A),
+            vec![(base + 200, base + 399, comparison)]
+        );
+        // route_b on RELAY_B: non-overlapping [base+100..base+150] kept whole.
+        assert_eq!(
+            ranges(&app, &route_b, RELAY_B),
+            vec![(base + 100, base + 150, sweep)]
+        );
+        // inbox on RELAY_A: [base+50..base+700] minus account-wide [600..649] only.
+        assert_eq!(
+            ranges(&app, &inbox, RELAY_A),
+            vec![
+                (base + 50, base + 599, comparison),
+                (base + 650, base + 700, comparison),
+            ]
+        );
+
+        // Per-relay evidence semantics: a fetch started AFTER the release covers
+        // the released second on RELAY_A only, while RELAY_B's live boundary still
+        // omits it.
+        let after_release = app.recovery_coverage_mark().unwrap();
+        assert!(
+            app.record_recovery_coverage_since(
+                &[
+                    RecoveryCoverageSlice {
+                        route: &route_a,
+                        relay: RELAY_A,
+                        since_seconds: base + 115,
+                        until_seconds: base + 125,
+                        proof: comparison,
+                    },
+                    RecoveryCoverageSlice {
+                        route: &route_a,
+                        relay: RELAY_B,
+                        since_seconds: base + 115,
+                        until_seconds: base + 125,
+                        proof: live,
+                    },
+                ],
+                now,
+                after_release,
+            )
+            .unwrap()
+        );
+        assert!(
+            app.recovery_coverage_covers(&route_a, &[RELAY_A.to_owned()], base + 120, base + 120)
+                .unwrap()
+        );
+        assert!(
+            !app.recovery_coverage_covers(&route_a, &[RELAY_B.to_owned()], base + 120, base + 120)
+                .unwrap()
+        );
+
+        // Expired invalidation history: once `pruned_through > mark`, a write
+        // returns `false` and skips even querying the uncover log; exact
+        // equality `pruned_through == after_release` still succeeds.
+        prune_expired_log(&storage);
+        UNCOVER_QUERIES.set(0);
+        storage
+            .trace_queries_for_test(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(count_uncover_queries),
+            )
+            .unwrap();
+        assert!(
+            !app.record_recovery_coverage_since(
+                &[slice(&unrelated, base + 10, base + 20)],
+                now,
+                mark,
+            )
+            .unwrap()
+        );
+        let stale_staged = app
+            .stage_recovery_slice(
+                &crate::RecoveryStagedSlice {
+                    route: &unrelated,
+                    relay: RELAY_A,
+                    events: &[],
+                    fetched_bytes: 0,
+                    covered: &[range(base + 10, base + 20)],
+                    proof: sweep,
+                    mark,
+                },
+                now,
+            )
+            .unwrap();
+        storage
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+        assert!(!stale_staged.covered);
+        assert_eq!(stale_staged.newly_covered_seconds, 0);
+        assert_eq!(UNCOVER_QUERIES.get(), 0);
+        assert!(ranges(&app, &unrelated, RELAY_A).is_empty());
+
+        // `pruned_through == after_release` still records cleanly.
+        assert!(
+            app.record_recovery_coverage_since(
+                &[slice(&unrelated, base + 10, base + 20)],
+                now,
+                after_release,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            ranges(&app, &unrelated, RELAY_A),
+            vec![(base + 10, base + 20, comparison)]
+        );
     }
 }

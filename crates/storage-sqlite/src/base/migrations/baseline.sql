@@ -2427,6 +2427,14 @@ CREATE INDEX idx_sibling_recovery_group_commits_group_time
 CREATE INDEX attachment_acquisition_keep_age
              ON attachment_acquisition(keep_age,group_id_hex,message_id_hex,attachment_index)
              WHERE keep_age IS NOT NULL;
+CREATE INDEX account_recovery_coverage_uncovers_account_wide
+             ON account_recovery_coverage_uncovers(generation)
+             WHERE route_kind IS NULL AND route_id IS NULL;
+CREATE INDEX account_recovery_coverage_uncovers_route_generation
+             ON account_recovery_coverage_uncovers(
+                 route_kind, route_id, generation, since_seconds, until_seconds
+             )
+             WHERE route_kind IS NOT NULL AND route_id IS NOT NULL;
 CREATE VIEW visible_message_timeline AS SELECT * FROM message_timeline
             WHERE sender NOT IN (SELECT public_key FROM user_blocks)
             AND group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites);
