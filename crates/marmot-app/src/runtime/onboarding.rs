@@ -146,11 +146,17 @@ impl SetupState {
     }
 
     /// Removal hook, called under the worker transaction after the removal
-    /// commit point: drops the account's update channel.
+    /// commit point: drops the account's update channel and any stale
+    /// inflight cancellation registration.
     pub(super) fn account_removed(&self, account_id: &str) {
         self.onboarding_updates
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .remove(account_id);
+        self.onboarding_cancellations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .inflight
             .remove(account_id);
     }
 

@@ -7078,6 +7078,15 @@ async fn cancelled_v1_and_v2_archives_migrate_and_overflow_fails_closed() {
     write_cancelled_checkpoint(dir.path(), &id, v2);
     assert!(setup.begin_with_keys(&keys, options()).await.is_ok());
     setup.cancel_onboarding(&id).await.unwrap();
+    assert!(manager.resolve(&id).unwrap().signed_out);
+    assert!(
+        manager
+            .app
+            .account_home()
+            .account_onboarding(&id)
+            .unwrap()
+            .is_none()
+    );
     let mut v1 = serde_json::to_value(&c).unwrap();
     v1["version"] = serde_json::json!(1);
     v1["snapshot"]["steps"].as_array_mut().unwrap().remove(4);
@@ -7085,13 +7094,267 @@ async fn cancelled_v1_and_v2_archives_migrate_and_overflow_fails_closed() {
     write_cancelled_checkpoint(dir.path(), &id, v1);
     assert!(setup.begin_with_keys(&keys, options()).await.is_ok());
     setup.cancel_onboarding(&id).await.unwrap();
+    assert!(manager.resolve(&id).unwrap().signed_out);
+    assert!(
+        manager
+            .app
+            .account_home()
+            .account_onboarding(&id)
+            .unwrap()
+            .is_none()
+    );
     let mut overflow = serde_json::to_value(&c).unwrap();
     overflow["snapshot"]["revision"] = serde_json::json!(u64::MAX);
     overflow["attempt_start_revision"] = serde_json::json!(u64::MAX);
     overflow["snapshot"]["cancellation_pending"] = serde_json::json!(true);
     write_cancelled_checkpoint(dir.path(), &id, overflow);
-    assert!(setup.begin_with_keys(&keys, options()).await.is_err());
+    assert!(matches!(
+        setup.begin_with_keys(&keys, options()).await,
+        Err(AppError::OnboardingActionUnavailable)
+    ));
     assert!(manager.resolve(&id).unwrap().signed_out);
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_clears_inflight_entry_before_waking_waiters() {
+    use std::sync::atomic::AtomicU8;
+    use std::task::{Context, Wake, Waker};
+
+    const NOT_WOKEN: u8 = 0;
+    const ABSENT_AT_WAKE: u8 = 1;
+    const PRESENT_AT_WAKE: u8 = 2;
+    const LOCK_HELD_AT_WAKE: u8 = 3;
+
+    struct InflightWakeProbe {
+        tasks: Arc<StdMutex<OnboardingCancellationTasks>>,
+        account_id: String,
+        observed: Arc<AtomicU8>,
+        done: Arc<Notify>,
+    }
+
+    impl Wake for InflightWakeProbe {
+        fn wake(self: Arc<Self>) {
+            let state = match self.tasks.try_lock() {
+                Ok(tasks) if tasks.inflight.contains_key(&self.account_id) => PRESENT_AT_WAKE,
+                Ok(_) => ABSENT_AT_WAKE,
+                Err(_) => LOCK_HELD_AT_WAKE,
+            };
+            self.observed.store(state, Ordering::SeqCst);
+            self.done.notify_one();
+        }
+    }
+
+    let (dir, runtime, _network, keys, id) = fixture().await;
+    let manager = runtime.accounts();
+    let setup = manager.account_setup();
+
+    // Case 1: successful cancellation clears its inflight entry before waking
+    // waiters, so a follow-up cancellation reusing the same attempt never
+    // observes the finished task's cached success.
+    let workers = manager.worker_transactions.lock().await;
+    let cancel = setup.cancel_onboarding(&id);
+    tokio::pin!(cancel);
+    assert!(futures::poll!(&mut cancel).is_pending());
+    let mut rx = manager
+        .setup
+        .onboarding_cancellations
+        .lock()
+        .unwrap()
+        .inflight
+        .get(&id)
+        .expect("inflight cancellation entry must exist while blocked")
+        .outcome
+        .subscribe();
+    let observed = Arc::new(AtomicU8::new(NOT_WOKEN));
+    let probe_done = Arc::new(Notify::new());
+    let waker = Waker::from(Arc::new(InflightWakeProbe {
+        tasks: Arc::clone(&manager.setup.onboarding_cancellations),
+        account_id: id.clone(),
+        observed: Arc::clone(&observed),
+        done: Arc::clone(&probe_done),
+    }));
+    let mut cx = Context::from_waker(&waker);
+    let mut changed = Box::pin(rx.changed());
+    assert!(changed.as_mut().poll(&mut cx).is_pending());
+    drop(workers);
+    cancel.await.unwrap();
+    timeout(Duration::from_secs(2), probe_done.notified())
+        .await
+        .expect("wake probe did not run");
+    assert_eq!(
+        observed.load(Ordering::SeqCst),
+        ABSENT_AT_WAKE,
+        "inflight entry must be removed before waking cancellation waiters"
+    );
+    assert!(manager.resolve(&id).unwrap().signed_out);
+    assert!(
+        manager
+            .app
+            .account_home()
+            .account_onboarding(&id)
+            .unwrap()
+            .is_none()
+    );
+
+    // Case 2: failed cancellation also clears its inflight entry before waking
+    // waiters, so an immediate retry of the same attempt runs instead of
+    // re-observing the finished failure.
+    assert!(setup.begin_with_keys(&keys, options()).await.is_ok());
+    let workers = manager.worker_transactions.lock().await;
+    let cancel = setup.cancel_onboarding(&id);
+    tokio::pin!(cancel);
+    assert!(futures::poll!(&mut cancel).is_pending());
+    let saved_checkpoint = manager
+        .app
+        .account_home()
+        .account_onboarding(&id)
+        .unwrap()
+        .unwrap();
+    let checkpoint_path = dir
+        .path()
+        .join("accounts")
+        .join(&id)
+        .join("onboarding.json");
+    std::fs::write(&checkpoint_path, b"not-json").unwrap();
+    let mut rx = manager
+        .setup
+        .onboarding_cancellations
+        .lock()
+        .unwrap()
+        .inflight
+        .get(&id)
+        .expect("inflight cancellation entry must exist while blocked")
+        .outcome
+        .subscribe();
+    let observed = Arc::new(AtomicU8::new(NOT_WOKEN));
+    let probe_done = Arc::new(Notify::new());
+    let waker = Waker::from(Arc::new(InflightWakeProbe {
+        tasks: Arc::clone(&manager.setup.onboarding_cancellations),
+        account_id: id.clone(),
+        observed: Arc::clone(&observed),
+        done: Arc::clone(&probe_done),
+    }));
+    let mut cx = Context::from_waker(&waker);
+    let mut changed = Box::pin(rx.changed());
+    assert!(changed.as_mut().poll(&mut cx).is_pending());
+    drop(workers);
+    assert!(matches!(
+        cancel.await,
+        Err(AppError::OnboardingActionUnavailable)
+    ));
+    timeout(Duration::from_secs(2), probe_done.notified())
+        .await
+        .expect("wake probe did not run");
+    assert_eq!(
+        observed.load(Ordering::SeqCst),
+        ABSENT_AT_WAKE,
+        "failed cancellation must clear inflight entry before waking waiters"
+    );
+    std::fs::write(&checkpoint_path, saved_checkpoint).unwrap();
+    setup.cancel_onboarding(&id).await.unwrap();
+    assert!(manager.resolve(&id).unwrap().signed_out);
+    assert!(
+        manager
+            .app
+            .account_home()
+            .account_onboarding(&id)
+            .unwrap()
+            .is_none()
+    );
+
+    // Case 3: account_removed clears any pending inflight cancellation entry
+    // without breaking existing waiters, and when that old task finishes it
+    // preserves a replacement registration sharing the same attempt.
+    assert!(setup.begin_with_keys(&keys, options()).await.is_ok());
+    let workers = manager.worker_transactions.lock().await;
+    let cancel = setup.cancel_onboarding(&id);
+    tokio::pin!(cancel);
+    assert!(futures::poll!(&mut cancel).is_pending());
+    let attempt = manager
+        .setup
+        .onboarding_cancellations
+        .lock()
+        .unwrap()
+        .inflight
+        .get(&id)
+        .expect("inflight cancellation entry must exist while blocked")
+        .attempt;
+    manager.setup.account_removed(&id);
+    assert!(
+        !manager
+            .setup
+            .onboarding_cancellations
+            .lock()
+            .unwrap()
+            .inflight
+            .contains_key(&id)
+    );
+    let (replacement_tx, _replacement_rx) = watch::channel(None);
+    manager
+        .setup
+        .onboarding_cancellations
+        .lock()
+        .unwrap()
+        .inflight
+        .insert(
+            id.clone(),
+            OnboardingCancellationInflight {
+                attempt,
+                outcome: replacement_tx.clone(),
+            },
+        );
+    drop(workers);
+    cancel.await.unwrap();
+    setup.await_onboarding_owned_handles_finished().await;
+    {
+        let mut tasks = manager.setup.onboarding_cancellations.lock().unwrap();
+        let kept = tasks
+            .inflight
+            .remove(&id)
+            .expect("finishing old task must not remove a replacement entry with the same attempt");
+        assert!(kept.outcome.same_channel(&replacement_tx));
+    }
+
+    // Case 4: dropping InflightCancellationGuard without finish() (unwind/abort)
+    // removes the inflight entry before closing the watch channel.
+    let (unwind_tx, mut unwind_rx) = watch::channel(None);
+    manager
+        .setup
+        .onboarding_cancellations
+        .lock()
+        .unwrap()
+        .inflight
+        .insert(
+            id.clone(),
+            OnboardingCancellationInflight {
+                attempt,
+                outcome: unwind_tx.clone(),
+            },
+        );
+    let observed = Arc::new(AtomicU8::new(NOT_WOKEN));
+    let waker = Waker::from(Arc::new(InflightWakeProbe {
+        tasks: Arc::clone(&manager.setup.onboarding_cancellations),
+        account_id: id.clone(),
+        observed: Arc::clone(&observed),
+        done: Arc::new(Notify::new()),
+    }));
+    let mut cx = Context::from_waker(&waker);
+    let mut changed = Box::pin(unwind_rx.changed());
+    assert!(changed.as_mut().poll(&mut cx).is_pending());
+    let guard = cancellation::InflightCancellationGuard {
+        tasks: Arc::clone(&manager.setup.onboarding_cancellations),
+        account_id: id.clone(),
+        sender: Some(unwind_tx),
+    };
+    drop(guard);
+    assert_eq!(
+        observed.load(Ordering::SeqCst),
+        ABSENT_AT_WAKE,
+        "unwind drop must remove inflight entry before closing the watch channel"
+    );
+    assert!(changed.await.is_err());
+
     runtime.shutdown_and_close().await.unwrap();
 }
 
