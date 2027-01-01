@@ -1076,37 +1076,21 @@ impl AppGroupRecord {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each input is a separate source of the group record it assembles"
-    )]
-    pub(crate) fn from_group(
-        group_id: &GroupId,
-        nostr_routing: AppGroupNostrRoutingComponent,
-        group: Option<&Group>,
-        admin_policy: AppGroupAdminPolicyComponent,
-        message_retention: AppGroupMessageRetentionComponent,
-        opaque_components: Vec<AppGroupOpaqueComponent>,
-        avatar_url: AppGroupAvatarUrlComponent,
-        encrypted_media: AppGroupEncryptedMediaComponent,
-        image: AppGroupImageInput,
-    ) -> Self {
-        let (profile_name, profile_description) = group
-            .map(|group| (group.name.clone(), group.description.clone()))
-            .unwrap_or_default();
+    fn from_group(group_id: &GroupId, projection: &EventGroupProjection<'_>) -> Self {
         let mut record = Self::new(
             hex::encode(group_id.as_slice()),
-            nostr_routing,
-            profile_name,
-            profile_description,
-            image,
-            admin_policy,
-            message_retention,
+            projection.nostr_routing.clone(),
+            String::new(),
+            String::new(),
+            projection.image.clone(),
+            projection.admin_policy.clone(),
+            projection.message_retention.clone(),
         );
-        record.unknown_components = opaque_components;
-        record.avatar_url = avatar_url;
-        record.encrypted_media = encrypted_media;
-        if let Some(group) = group {
+        record.profile = projection.profile.clone();
+        record.unknown_components = projection.opaque_components.clone();
+        record.avatar_url = projection.avatar_url.clone();
+        record.encrypted_media = projection.encrypted_media.clone();
+        if let Some(group) = projection.group_metadata {
             record.protocol_profile = group.protocol_profile.into();
             record.nostr_routing_last_epoch = group.epoch.0;
             record.member_count = u64::try_from(member_account_count(&group.members)).ok();
@@ -2764,21 +2748,7 @@ pub(crate) fn add_group(
         existing.apply_confirmation_state(confirmation);
         return;
     }
-    let mut group = AppGroupRecord::from_group(
-        group_id,
-        projection.nostr_routing.clone(),
-        projection.group_metadata,
-        projection.admin_policy.clone(),
-        projection.message_retention.clone(),
-        projection.opaque_components.clone(),
-        projection.avatar_url.clone(),
-        projection.encrypted_media.clone(),
-        projection.image.clone(),
-    );
-    group.profile = projection.profile.clone();
-    if let Some(metadata) = projection.group_metadata {
-        group.set_direct_member_ids_from_roster(&metadata.members);
-    }
+    let mut group = AppGroupRecord::from_group(group_id, projection);
     group.apply_confirmation_state(confirmation);
     state.groups.push(group);
 }
@@ -3567,6 +3537,71 @@ mod group_roster_api_tests {
             assert_eq!(record.presentation_member_ids_hex, None, "{roster:?}");
             assert_eq!(record.direct_member_ids_hex, None, "{roster:?}");
         }
+    }
+
+    #[test]
+    fn add_group_derives_direct_members_from_projection_profile() {
+        let pair = Some(vec!["aa".repeat(32), "bb".repeat(32)]);
+        let mut metadata = test_group(3, "mls-name", ProtocolProfile::Current);
+        metadata.members = leaves(&[0xaa, 0xbb]);
+
+        fn make_projection<'a>(
+            profile: AppGroupProfileComponent,
+            group_metadata: &'a Group,
+        ) -> EventGroupProjection<'a> {
+            EventGroupProjection {
+                nostr_routing: routing(1, "wss://relay.example"),
+                group_metadata: Some(group_metadata),
+                profile,
+                admin_policy: AppGroupAdminPolicyComponent::new(Vec::new()),
+                admin_policy_incomplete: false,
+                message_retention: AppGroupMessageRetentionComponent::disabled(),
+                opaque_components: Vec::new(),
+                avatar_url: AppGroupAvatarUrlComponent::absent(),
+                encrypted_media: AppGroupEncryptedMediaComponent::disabled(),
+                image: AppGroupImageInput::default(),
+                observed_at_secs: 1_800_000_000,
+            }
+        }
+
+        let mut state = AccountState {
+            label: "alice".to_owned(),
+            seen_events: Vec::new(),
+            last_transport_timestamp: None,
+            groups: Vec::new().into(),
+        };
+
+        // Absent/unnamed projection profile overrides non-empty MLS group name.
+        let dm_id = GroupId::new(vec![0x01; 16]);
+        let dm_projection = make_projection(AppGroupProfileComponent::absent(), &metadata);
+        add_group(
+            &mut state,
+            &dm_id,
+            &dm_projection,
+            GroupConfirmationProjection::Accepted,
+        );
+        let dm = state.groups.get(&dm_id).expect("dm group added");
+        assert_eq!(dm.profile, AppGroupProfileComponent::absent());
+        assert_eq!(dm.presentation_member_ids_hex, pair);
+        assert_eq!(dm.direct_member_ids_hex, pair);
+
+        // Named projection profile suppresses direct_member_ids_hex even when MLS name is empty.
+        let mut unnamed_metadata = metadata;
+        unnamed_metadata.name.clear();
+        let named_id = GroupId::new(vec![0x02; 16]);
+        let named_profile =
+            AppGroupProfileComponent::new("Named Chat".to_owned(), "desc".to_owned());
+        let named_projection = make_projection(named_profile.clone(), &unnamed_metadata);
+        add_group(
+            &mut state,
+            &named_id,
+            &named_projection,
+            GroupConfirmationProjection::Accepted,
+        );
+        let named = state.groups.get(&named_id).expect("named group added");
+        assert_eq!(named.profile, named_profile);
+        assert_eq!(named.presentation_member_ids_hex, pair);
+        assert_eq!(named.direct_member_ids_hex, None);
     }
 
     #[test]
