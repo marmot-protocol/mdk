@@ -440,6 +440,66 @@ class DependentsNextestTests(unittest.TestCase):
                 cmd = nextest_commands([path], WORKSPACE, justfile_test_features(), full=False)[0]
                 self.assertIn(expected_feature, features(cmd))
 
+    def test_fast_marmot_app_only_omits_crash_hooks_while_preserving_other_modes_and_features(self):
+        # Mirror real `crates/marmot-app/Cargo.toml`, where `cgka-engine` is a direct dev-dependency.
+        graph = metadata({
+            "cgka-engine": ("crates/cgka-engine", []),
+            "marmot-session": ("crates/marmot-session", ["cgka-engine"]),
+            "marmot-app": ("crates/marmot-app", ["marmot-session", "cgka-engine"]),
+            "wn-cli": ("crates/cli", ["marmot-app"]),
+            "marmot-markdown": ("crates/marmot-markdown", []),
+        })
+        solo_app_graph = metadata({
+            "cgka-engine": ("crates/cgka-engine", []),
+            "marmot-session": ("crates/marmot-session", ["cgka-engine"]),
+            "marmot-app": ("crates/marmot-app", ["marmot-session", "cgka-engine"]),
+        })
+        requested = [*justfile_test_features(), "marmot-app/otlp-export"]
+
+        # Fast `marmot-app`-only drops only `cgka-engine/test-crash-hooks` and preserves all other features.
+        fast_app = nextest_command(["crates/marmot-app/src/external_signer.rs"], graph, requested, full=False)
+        assert fast_app is not None
+        self.assertEqual(packages(fast_app), ["marmot-app"])
+        self.assertNotIn("cgka-engine/test-crash-hooks", features(fast_app))
+        for kept in (
+            "marmot-app/test-policy-overrides",
+            "marmot-session/test-policy-overrides",
+            "cgka-engine/test-policy-overrides",
+            "marmot-app/otlp-export",
+        ):
+            self.assertIn(kept, features(fast_app))
+
+        # Full vs fast must still differ even when both select the exact same `["marmot-app"]` package list.
+        solo_fast = nextest_command(["crates/marmot-app/src/external_signer.rs"], solo_app_graph, requested, full=False)
+        solo_full = nextest_command(["crates/marmot-app/src/external_signer.rs"], solo_app_graph, requested, full=True)
+        assert solo_fast is not None and solo_full is not None
+        self.assertEqual(packages(solo_fast), ["marmot-app"])
+        self.assertEqual(packages(solo_full), ["marmot-app"])
+        self.assertNotIn("cgka-engine/test-crash-hooks", features(solo_fast))
+        self.assertIn("cgka-engine/test-crash-hooks", features(solo_full))
+
+        # Full mode with dependents, shared inputs, engine/session, and mixed packages all keep crash hooks.
+        full_with_rdeps = nextest_command(["crates/marmot-app/src/external_signer.rs"], graph, requested, full=True)
+        assert full_with_rdeps is not None
+        self.assertIn("cgka-engine/test-crash-hooks", features(full_with_rdeps))
+
+        for label, files, full in (
+            ("shared-input", ["Cargo.lock"], False),
+            ("cgka-engine", ["crates/cgka-engine/src/lib.rs"], False),
+            ("marmot-session", ["crates/marmot-session/src/lib.rs"], False),
+            ("mixed-app-session", ["crates/marmot-app/src/lib.rs", "crates/marmot-session/src/lib.rs"], False),
+            ("mixed-app-markdown", ["crates/marmot-app/src/lib.rs", "crates/marmot-markdown/src/lib.rs"], False),
+        ):
+            with self.subTest(case=label):
+                cmd = nextest_command(files, graph, requested, full=full)
+                assert cmd is not None
+                self.assertIn("cgka-engine/test-crash-hooks", features(cmd))
+
+        # `stress_features` matches fast `marmot-app`-only and keeps crash hooks for engine/session.
+        self.assertEqual(dependents_nextest.stress_features("marmot-app", graph, requested), features(fast_app))
+        self.assertIn("cgka-engine/test-crash-hooks", dependents_nextest.stress_features("cgka-engine", graph, requested))
+        self.assertIn("cgka-engine/test-crash-hooks", dependents_nextest.stress_features("marmot-session", graph, requested))
+
     def test_main_propagates_failed_reverse_dependent_check(self):
         events: list[str] = []
 
@@ -845,6 +905,35 @@ sys.exit(0 if "--no-run" in sys.argv else int(os.environ["FAKE_EXIT_CODE"]))
                 build, test_run, _ = self.stress(crate, "test(=a)")
                 self.assertEqual(features(build), features(suite))
                 self.assertEqual(features(test_run), features(suite))
+
+    def test_flake_stress_omits_crash_hooks_for_marmot_app_only_and_preserves_explicit_features(self):
+        graph = metadata({
+            "cgka-engine": ("crates/cgka-engine", []),
+            "marmot-session": ("crates/marmot-session", ["cgka-engine"]),
+            "marmot-app": ("crates/marmot-app", ["marmot-session", "cgka-engine"]),
+        })
+        meta_json = json.dumps(graph)
+
+        app_suite = nextest_command(["crates/marmot-app/src/lib.rs"], graph, justfile_test_features(), full=False)
+        assert app_suite is not None
+        build, test_run, _ = self.stress("marmot-app", "test(=a)", FAKE_METADATA=meta_json)
+        self.assertEqual(features(build), features(app_suite))
+        self.assertEqual(features(test_run), features(app_suite))
+        self.assertNotIn("cgka-engine/test-crash-hooks", features(build))
+        self.assertIn("marmot-app/test-policy-overrides", features(build))
+
+        for crate in ("cgka-engine", "marmot-session"):
+            with self.subTest(crate=crate):
+                build, test_run, _ = self.stress(crate, "test(=a)", FAKE_METADATA=meta_json)
+                self.assertIn("cgka-engine/test-crash-hooks", features(build))
+                self.assertIn("cgka-engine/test-crash-hooks", features(test_run))
+
+        # Caller-supplied `--features cgka-engine/test-crash-hooks` still reaches both build and run.
+        explicit = ["--features", "cgka-engine/test-crash-hooks"]
+        build, test_run, _ = self.stress("marmot-app", "test(=a)", "5", *explicit, FAKE_METADATA=meta_json)
+        self.assertNotIn("cgka-engine/test-crash-hooks", features(build))
+        self.assertEqual(build[-2:], explicit)
+        self.assertEqual(test_run[-2:], explicit)
 
     def test_the_simulator_keeps_the_default_features_of_simulator_smoke(self):
         # `marmot-app` is a direct dependency, so Cargo would accept its test features here.

@@ -132,7 +132,9 @@ rows says in the same file when a delete or a forget removes them, and `src/cros
   `relax_storage_for_test_process()` (this crate's own unit tests start relaxed; see README). Setting
   `MDK_STRICT_STORAGE_DEFAULTS=1` disables both test relaxations in `test` / `test-support` builds so strict SQLCipher
   fidelity runs keep `cipher_memory_security=ON` and `synchronous=FULL`. Keep `test-support`
-  inert: nothing changes until a test calls a helper. Never call them from non-test code. The tests that pin the
+  inert: nothing changes until a test calls a helper (including the forwarded `media-store/test-support` hooks,
+  carried so SQLite-backed test builds share `media-store`, `storage-sqlite`, and `marmot-session` compilation units).
+  Never call them from non-test code. The tests that pin the
   production settings (`encrypted_connection_applies_operational_defaults`, the `orders_cipher_pragmas_around_keying`
   tests) and the ignored benchmarks of file-backed storage call `use_production_storage_for_test_process()` before
   opening anything; a new one must too.
