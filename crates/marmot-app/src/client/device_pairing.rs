@@ -397,6 +397,15 @@ impl AppClient {
         }
     }
 
+    /// Raise `DeviceLinkChanged` when a maintenance pass changed linking as
+    /// hosts read it. Never while device groups are off or this device signs
+    /// out.
+    pub(crate) fn note_device_link_progress(&mut self) {
+        if self.app.device_groups_enabled() && !self.signing_out() && !self.device_unlinked {
+            self.note_device_link_view();
+        }
+    }
+
     /// Note at once that a batch the engine applied removed this device
     /// from its device group, whichever ingest applied it, so that an
     /// unlinked device stops before the ingest's caller sends anything more

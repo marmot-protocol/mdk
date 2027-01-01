@@ -2632,6 +2632,9 @@ impl AppClient {
             },
         );
         self.note_key_package_refresh_overdue();
+        // The passes above join and add chats, which hosts read as link
+        // progress. A finished link runs no pairing drive that would notice.
+        self.note_device_link_progress();
         let mut activity = self.runtime.take_maintenance_activity();
         activity.absorb(previous);
         // Timed executions replace their matching count-only sample, never add
