@@ -158,7 +158,7 @@ pub use sibling_recovery::{
     SiblingRecoveryIneligibleReason, SiblingRecoveryJoinOutcome, SiblingRecoveryMessage,
     SiblingRecoveryOffer, SiblingRecoveryProbe, SiblingRecoveryProbeEvaluation,
     SiblingRecoveryProbeTip, SiblingRecoveryStageOutcome, SiblingRecoveryWelcome,
-    sibling_recovery_grant_tbs,
+    sibling_recovery_grant_tbs, sibling_recovery_welcome_id,
 };
 pub use wire_format::{
     DEFAULT_MAX_PAST_EPOCHS, PURE_PLAINTEXT_WIRE_FORMAT_POLICY, WIRE_FORMAT_POLICY_REVIEW_REQUIRED,

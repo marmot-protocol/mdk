@@ -1039,7 +1039,7 @@ impl SiblingRecoveryMessage {
 /// Distinct synthetic message id derived from the `kind 479` device-group
 /// carrier message id so it collides with neither the device-group message nor
 /// `kind 461`'s `sibling_welcome_id`.
-pub(crate) fn sibling_recovery_welcome_id(message_id: &MessageId) -> MessageId {
+pub fn sibling_recovery_welcome_id(message_id: &MessageId) -> MessageId {
     let mut hasher = Sha256::new();
     hasher.update(b"marmot sibling recovery welcome v1");
     hasher.update(message_id.as_slice());
@@ -3085,7 +3085,20 @@ impl<S: StorageProvider> Engine<S> {
         };
         let (msg, peeled) =
             self.build_recovery_welcome_messages(message_id, rw, encoded_offer, created_at);
-        self.inspect_welcome_route_for_ratchet_tree_fetch(&msg, &peeled, decision.route, false)
+        let inspection = self.inspect_welcome_route_for_ratchet_tree_fetch(
+            &msg,
+            &peeled,
+            decision.route,
+            false,
+        )?;
+        if matches!(inspection, RatchetTreeFetchInspection::Ready { .. })
+            && !decision.grant.matching_welcome_observed
+        {
+            let mut observed = decision.grant;
+            observed.matching_welcome_observed = true;
+            grant_storage(self.storage.as_ref())?.put_active_sibling_recovery_grant(&observed)?;
+        }
+        Ok(inspection)
     }
 
     /// Admit a `kind 479` `recovery_welcome` on the requester against the
@@ -3480,8 +3493,10 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Evaluate the normative `marmot#574` Installation Gate for an incoming
-    /// `recovery_welcome` WITHOUT mutating storage (callers perform any
-    /// `RefuseAndDiscard` cleanup cleanly outside read-only paths).
+    /// `recovery_welcome` without mutating group state or consuming keys
+    /// (durably recording `matching_welcome_observed = true` when holding on
+    /// `PendingSettlement`; callers perform any `RefuseAndDiscard` cleanup
+    /// cleanly outside read-only paths).
     fn evaluate_recovery_welcome_gate(
         &self,
         sender_slot: DeviceSlotId,

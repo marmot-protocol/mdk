@@ -77,7 +77,9 @@ pub use cgka_engine::reinit::{
     KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST,
     reinit_tombstone_encrypted_media_v2_blossom_endpoints,
 };
-pub use cgka_engine::{is_post_quantum_ciphersuite_id, known_secondary_ciphersuite_ids};
+pub use cgka_engine::{
+    is_post_quantum_ciphersuite_id, known_secondary_ciphersuite_ids, sibling_recovery_welcome_id,
+};
 pub use cgka_traits::peeler::WelcomeReceivePolicy;
 pub use session::{
     AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3ClassicalSigner,

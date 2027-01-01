@@ -254,17 +254,12 @@ impl AppClient {
             {
                 return Ok(());
             }
-            // Discard any unconsumed stashed/stored `kind 479` recovery
+            // Discard any unconsumed stashed/held/stored `kind 479` recovery
             // Welcome carried by this withdrawn device-group message without
-            // mutating chat state, active grant, or its private KeyPackage
-            // (`marmot#574`).
-            let message_id_hex = hex::encode(message_id.as_slice());
-            let app_storage = self.app.account_storage(&self.state.label)?.app_storage();
-            let _ = app_storage.delete_stashed_sibling_recovery_welcome(&message_id_hex);
-            let _ = app_storage.delete_held_ratchet_tree_welcome(&message_id_hex);
-            let _ = self
-                .runtime
-                .discard_withdrawn_sibling_recovery_welcome_carrier(message_id);
+            // mutating chat state, active grant, or its private KeyPackage,
+            // reverting any matching `AwaitingConfirmation` episode back to
+            // `Granted` so a resend still heals (`marmot#574`).
+            self.handle_withdrawn_sibling_recovery_welcome_carrier(message_id)?;
             self.device_group_message_withdrawn(group_id, message_id);
             return Ok(());
         }

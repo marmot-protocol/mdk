@@ -208,11 +208,21 @@ where
                 // and the 256 KiB body cap BEFORE publishing the Commit. If it
                 // still cannot fit, roll back (condemning the uploaded blob) so
                 // the requester's old leaf remains intact.
-                if let Some(json_bytes) = self.session.staged_sibling_recovery_welcome_bytes(
+                let staged_json_bytes = match self.session.staged_sibling_recovery_welcome_bytes(
                     target.group_id,
                     &ext_commit_id,
                     self.wall_clock.now(),
-                )? {
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.forget_sealing_commit(ext_pending);
+                        let rb = self.session.publish_failed(ext_pending).await?;
+                        let _ = self.publish_session_effects(rb).await;
+                        self.note_ratchet_tree_custody_changed();
+                        return Err(error.into());
+                    }
+                };
+                if let Some(json_bytes) = staged_json_bytes {
                     let raw_equiv = json_bytes.saturating_mul(3) / 4;
                     let (_, relay_oversized, _) = self
                         .evaluate_sibling_welcome_delivery_details(device_group_id, raw_equiv)
@@ -268,13 +278,20 @@ where
                                     "inline fallback sibling recovery missing evolution".into(),
                                 )
                             })?;
-                        if let Some(json_bytes) =
-                            self.session.staged_sibling_recovery_welcome_bytes(
+                        let fallback_json_bytes =
+                            match self.session.staged_sibling_recovery_welcome_bytes(
                                 target.group_id,
                                 &commit_id,
                                 self.wall_clock.now(),
-                            )?
-                        {
+                            ) {
+                                Ok(bytes) => bytes,
+                                Err(error) => {
+                                    let rb = self.session.publish_failed(inline_pending).await?;
+                                    let _ = self.publish_session_effects(rb).await;
+                                    return Err(error.into());
+                                }
+                            };
+                        if let Some(json_bytes) = fallback_json_bytes {
                             let raw_equiv = json_bytes.saturating_mul(3) / 4;
                             let (_, relay_oversized, _) = self
                                 .evaluate_sibling_welcome_delivery_details(
@@ -515,11 +532,19 @@ where
             )
             .into());
         };
-        if let Some(json_bytes) = self.session.staged_sibling_recovery_welcome_bytes(
+        let inline_json_bytes = match self.session.staged_sibling_recovery_welcome_bytes(
             target.group_id,
             &commit_id,
             self.wall_clock.now(),
-        )? {
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let rollback = self.session.publish_failed(pending).await?;
+                let _ = self.publish_session_effects(rollback).await;
+                return Err(error.into());
+            }
+        };
+        if let Some(json_bytes) = inline_json_bytes {
             let raw_equiv = json_bytes.saturating_mul(3) / 4;
             let (needs_external_tree, relay_oversized, inline_explicitly_admitted) = self
                 .evaluate_sibling_welcome_delivery_details(device_group_id, raw_equiv)

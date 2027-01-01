@@ -875,10 +875,15 @@ mod sibling_recovery_runtime_tests {
         );
     }
 
-    struct StaticOkUploader;
+    struct LocatorTightLimitUploader {
+        storage: SqliteAccountStorage,
+        chat_gid: GroupId,
+        adapter: RecordingAdapter,
+        pre_locator_est: Arc<std::sync::atomic::AtomicUsize>,
+    }
 
     #[async_trait]
-    impl RatchetTreeBlobUploader for StaticOkUploader {
+    impl RatchetTreeBlobUploader for LocatorTightLimitUploader {
         fn deployment_upload_endpoints(&self) -> Vec<String> {
             vec![SR_BLOSSOM.to_owned()]
         }
@@ -894,6 +899,36 @@ mod sibling_recovery_runtime_tests {
             blob_sha256: &[u8; 32],
             _upload_secret_key: &[u8; 32],
         ) -> Result<RatchetTreeLocator, RatchetTreeBlobUploadError> {
+            // Measure the exact staged pre-locator `recovery_welcome` JSON size
+            // before `attach_locators` runs, and set the device-group relay
+            // limit strictly ABOVE the pre-locator wrapped estimate (`+ 50`)
+            // and strictly BELOW the post-locator wrapped estimate (locators
+            // add > 200 JSON bytes -> > 260 wrapped bytes), proving the test
+            // fails if locator splicing is omitted.
+            let rows = cgka_traits::MessageStorage::list_messages_in_states(
+                &self.storage,
+                &self.chat_gid,
+                &[cgka_traits::MessageState::Sent],
+                EpochId(0),
+            )
+            .unwrap();
+            let pre_locator_json_len = rows
+                .into_iter()
+                .find_map(|row| match cgka_traits::message::StoredMessagePayload::decode(&row.payload) {
+                    Ok(cgka_traits::message::StoredMessagePayload::StagedSiblingRecoveryWelcome {
+                        recovery_welcome,
+                        ..
+                    }) => Some(recovery_welcome.len()),
+                    _ => None,
+                })
+                .expect("staged external recovery welcome row present during upload");
+            let raw_equiv = pre_locator_json_len.saturating_mul(3) / 4;
+            let pre_est = (raw_equiv.saturating_mul(16) / 9).saturating_add(1_024);
+            self.pre_locator_est
+                .store(pre_est, std::sync::atomic::Ordering::SeqCst);
+            self.adapter
+                .refuse_welcomes_as_too_large(vec![TransportEndpoint(SR_RELAY.into())]);
+            self.adapter.limit_welcomes_to(pre_est + 50);
             RatchetTreeLocator::canonical_blossom_v1(server, blob_sha256)
                 .map_err(RatchetTreeBlobUploadError::new)
         }
@@ -961,17 +996,24 @@ mod sibling_recovery_runtime_tests {
             panic!("expected grant");
         };
 
-        // Configure a valid external Blossom uploader AND a restrictive
-        // device-group relay limit smaller than even the external
-        // `recovery_welcome` envelope (with attached `ratchet_tree` locators).
+        // Force external Blossom delivery via a low inline threshold. During
+        // upload, set the device-group relay limit strictly between the
+        // pre-locator external Welcome estimate and the post-locator estimate
+        // (with attached `ratchet_tree` locators).
+        let pre_locator_est = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         phone.runtime.set_ratchet_tree_inline_threshold_bytes(1);
         phone
             .runtime
-            .set_ratchet_tree_uploader(Some(Arc::new(StaticOkUploader)));
-        phone
-            .adapter
-            .refuse_welcomes_as_too_large(vec![TransportEndpoint(SR_RELAY.into())]);
-        phone.adapter.limit_welcomes_to(1_024);
+            .set_ratchet_tree_uploader(Some(Arc::new(LocatorTightLimitUploader {
+                storage: SqliteAccountStorage::open_encrypted(
+                    dir.path().join("bob-phone.sqlite"),
+                    &raw_test_key("sr runtime test"),
+                )
+                .unwrap(),
+                chat_gid: chat_gid.clone(),
+                adapter: phone.adapter.clone(),
+                pre_locator_est: pre_locator_est.clone(),
+            })));
 
         let epoch_before = phone.runtime.group_record(&chat_gid).unwrap().epoch;
         let publishes_before = sr_group_messages(&phone).len();
@@ -988,6 +1030,10 @@ mod sibling_recovery_runtime_tests {
             )
             .await
             .unwrap();
+        assert!(
+            pre_locator_est.load(std::sync::atomic::Ordering::SeqCst) > 1_024,
+            "uploader must have measured non-trivial pre-locator external envelope size"
+        );
         assert!(
             matches!(outcome, SiblingRecoveryPublishOutcome::Undeliverable),
             "oversized external recovery_welcome with locators MUST return Undeliverable, got {outcome:?}"

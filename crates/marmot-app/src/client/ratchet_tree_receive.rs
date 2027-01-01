@@ -2336,12 +2336,18 @@ impl AppClient {
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
                     return Ok(false);
                 };
-                let Some(mut effective_grant) =
-                    super::sibling_recovery::expected_grant_from_episode(
-                        &expected_grant.group_id,
-                        &episode,
-                        expected_grant.requester_slot,
-                    )
+                let SiblingRecoveryMessage::RecoveryWelcome(ref rw) = envelope else {
+                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    return Ok(false);
+                };
+                let Some(mut effective_grant) = self.expected_grant_for_recovery_welcome(
+                    &expected_grant.group_id,
+                    &episode,
+                    expected_grant.requester_slot,
+                    rw.request_id,
+                    sender_slot,
+                    &rw.key_package_ref,
+                )?
                 else {
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
                     return Ok(false);

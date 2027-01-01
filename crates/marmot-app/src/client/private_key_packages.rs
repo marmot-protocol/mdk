@@ -1288,19 +1288,20 @@ impl AppClient {
         let account_storage = self.account_storage()?;
         let mut retained = Vec::new();
         for (id, carrier) in batch {
-            self.sibling_welcome_retirement_cursor = Some(id.clone());
             let original_id = MessageId::new(id.clone());
-            let is_recovery = matches!(
-                cgka_traits::storage::MessageStorage::get_message(&account_storage, &original_id)
-                    .ok()
-                    .and_then(|record| cgka_traits::message::StoredMessagePayload::decode(
-                        &record.payload
-                    )
-                    .ok()),
-                Some(
-                    cgka_traits::message::StoredMessagePayload::OutboundSiblingRecoveryWelcome { .. }
-                )
-            );
+            let is_recovery = match cgka_traits::storage::MessageStorage::get_message(
+                &account_storage,
+                &original_id,
+            ) {
+                Ok(record) => matches!(
+                    cgka_traits::message::StoredMessagePayload::decode(&record.payload),
+                    Ok(cgka_traits::message::StoredMessagePayload::OutboundSiblingRecoveryWelcome {
+                        ..
+                    })
+                ),
+                Err(cgka_traits::storage::StorageError::NotFound) => false,
+                Err(error) => return Err(error.into()),
+            };
             let ended = if is_recovery {
                 self.runtime.sibling_recovery_welcome_resend_has_ended(
                     &original_id,
@@ -1315,8 +1316,9 @@ impl AppClient {
             if ended {
                 storage.delete_sibling_welcome_resend(&id)?;
             } else {
-                retained.push((id, carrier));
+                retained.push((id.clone(), carrier));
             }
+            self.sibling_welcome_retirement_cursor = Some(id);
         }
         Ok(retained)
     }
