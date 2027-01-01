@@ -143,8 +143,9 @@ fn staged_frozen_fanout(pending: Option<PendingStateRef>) -> OutboundFanout {
 /// The retry delay follows the target's last recorded failure, not its
 /// exposure (mdk#2332). A relay's retryable answer exposes the target, yet
 /// it retries after 5 s like a connection never made; an ambiguous
-/// failure, or a definitive refusal on an exposed target, backs off from
-/// 30 s. The same for an application message and a commit.
+/// failure, or a commit's definitive refusal on an exposed target, backs off
+/// from 30 s. That refusal ends an application message's target, which is
+/// never due again. All else is the same for both.
 #[test]
 fn unavailable_fanout_retries_promptly_without_shortening_ambiguous_backoff() {
     use TransportEndpointFailureKind as Kind;
@@ -199,6 +200,7 @@ fn unavailable_fanout_retries_promptly_without_shortening_ambiguous_backoff() {
             ),
         ] {
             let mut fanout = staged_frozen_fanout(pending);
+            let ended = pending.is_none() && results.last().unwrap().kind == Kind::TerminalRejected;
             for result in results {
                 fanout.mark_attempt_started_at(0, 1_000).unwrap();
                 fanout.record_target_failure(0, result.clone()).unwrap();
@@ -211,7 +213,7 @@ fn unavailable_fanout_retries_promptly_without_shortening_ambiguous_backoff() {
             );
             assert_eq!(
                 due_fanout_targets(&fanout, due_at_ms).next(),
-                Some(0),
+                (!ended).then_some(0),
                 "{publication}, {case}: due at {due_at_ms} ms"
             );
         }

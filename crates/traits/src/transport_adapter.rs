@@ -1234,10 +1234,12 @@ impl OutboundFanout {
     ///
     /// A target whose bit is set stays `PossiblyExposed` whatever it is told
     /// later, so a pending commit that may have reached a relay never rolls
-    /// back (mdk#1577). The one exception is a size refusal of a confirmed
-    /// commit (mdk#2333): a confirmed commit cannot roll back, so its exposure
-    /// no longer matters, and these bytes can never be published there, so the
-    /// target ends `Failed` with the bit kept (see [`Self::refused_targets`]).
+    /// back (mdk#1577). Two refusals still end it `Failed`, with the bit kept,
+    /// because nothing is left to roll back:
+    /// - a size refusal of a confirmed commit (mdk#2333): these bytes can never
+    ///   be published there (see [`Self::refused_targets`]);
+    /// - any definitive refusal of an application message. Retrying it would
+    ///   get the same answer for good and hold back the group's later sends.
     pub fn record_target_failure(
         &mut self,
         index: usize,
@@ -1298,9 +1300,9 @@ impl OutboundFanout {
 
     /// Record a refusal made before the target is marked, such as the commit
     /// size floor or a known limit, through [`Self::record_target_failure`]
-    /// (mdk#2332). It sent nothing, so no attempt is marked. A target an
-    /// earlier attempt may have exposed stays outstanding, though, so the
-    /// refusal restarts its retry clock at `refused_at_ms` and counts toward
+    /// (mdk#2332). It sent nothing, so no attempt is marked. A target that
+    /// stays outstanding because an earlier attempt may have exposed it has
+    /// its retry paced, though: the refusal restarts its retry clock at `refused_at_ms` and counts toward
     /// its backoff as an attempt does; otherwise its last attempt's deadline,
     /// once passed, would make it due, and refused, on every pass.
     pub fn record_refusal_before_attempt(
@@ -1368,21 +1370,25 @@ impl OutboundFanout {
     }
 
     /// Whether `failure` ends a target this fanout's exposure bit marks: a
-    /// size refusal of a confirmed commit. A relay's size answer, MDK's
-    /// refusal over a known limit or the commit floor: either proves these
-    /// bytes cannot be published there now, though not that the relay lacks
-    /// an earlier copy. Only a pending commit can roll back, so only there
-    /// does that earlier copy matter.
+    /// size refusal of a confirmed commit, or any definitive refusal of an
+    /// application message. A size refusal is a relay's answer, MDK's refusal
+    /// over a known limit or the commit floor. Each proves these bytes cannot
+    /// be published there now, though not that the relay lacks an earlier
+    /// copy. Only a pending commit can roll back, so only there does that
+    /// earlier copy matter.
     fn ends_exposed_target(&self, failure: &TransportEndpointFailure) -> bool {
-        self.mls_state == FanoutMlsState::Confirmed && failure.is_size_refusal()
+        if self.application_message.is_some() {
+            failure.is_definitive_refusal()
+        } else {
+            self.mls_state == FanoutMlsState::Confirmed && failure.is_size_refusal()
+        }
     }
 
-    /// Whether storage admits `PossiblyExposed` → `Failed` for one target: the
-    /// successor is a confirmed commit, the target's bit is still set, and its
-    /// stored failure is a size refusal, the stored one or a new one recorded
-    /// before marking (mdk#2333). [`target_status_advances`] judges every
-    /// other pair.
-    fn size_refusal_ends_exposed_target(&self, index: usize) -> bool {
+    /// Whether storage admits `PossiblyExposed` → `Failed` for one target: its
+    /// bit is still set, and its stored failure, the stored one or a new one
+    /// recorded before marking, ends it ([`Self::ends_exposed_target`]).
+    /// [`target_status_advances`] judges every other pair.
+    fn refusal_ends_exposed_target(&self, index: usize) -> bool {
         self.exposure_bit(index)
             && self
                 .target_failure(index)
@@ -1602,7 +1608,7 @@ impl OutboundFanout {
                     target_status_advances(*prior, *next)
                         || (*prior == FanoutTargetStatus::PossiblyExposed
                             && *next == FanoutTargetStatus::Failed
-                            && self.size_refusal_ends_exposed_target(index))
+                            && self.refusal_ends_exposed_target(index))
                         || (*next == FanoutTargetStatus::Accepted && newly_acknowledged(index))
                         || (*next == FanoutTargetStatus::Abandoned
                             && (self.abandonment_admitted(previous, index)
@@ -2123,6 +2129,32 @@ impl TransportEndpointFailure {
     /// the category.
     pub fn is_size_refusal(&self) -> bool {
         self.rejection_category == Some(TransportEndpointRejectionCategory::TooLarge)
+    }
+
+    /// Whether the endpoint would refuse the same event again. As with
+    /// [`Self::is_size_refusal`], the category counts as much as the kind: an
+    /// answer after an earlier attempt in the same call reads
+    /// `PossiblyExposed`.
+    fn is_definitive_refusal(&self) -> bool {
+        use TransportEndpointRejectionCategory as Category;
+        self.kind == TransportEndpointFailureKind::TerminalRejected
+            || match self.rejection_category {
+                Some(
+                    Category::Pow
+                    | Category::Blocked
+                    | Category::Invalid
+                    | Category::Unsupported
+                    | Category::Restricted
+                    | Category::TooLarge,
+                ) => true,
+                Some(
+                    Category::Duplicate
+                    | Category::RateLimited
+                    | Category::Error
+                    | Category::AuthRequired,
+                )
+                | None => false,
+            }
     }
 
     /// The fixed reason of [`Self::over_known_limit`], which audit records as
@@ -2776,6 +2808,17 @@ mod tests {
         OutboundFanout::stage(request, pending, Some(GroupId::new(vec![0xD4; 16])), 55).unwrap()
     }
 
+    fn application() -> OutboundApplicationMessage {
+        OutboundApplicationMessage {
+            authority: None,
+            group_id: GroupId::new(vec![0xD4; 16]),
+            app_event_id: "app-event-1".into(),
+            source_epoch: EpochId(7),
+            retention: AppMessageRetentionDecision::new(100, 30),
+            gives_way: true,
+        }
+    }
+
     fn pending() -> OutboundFanout {
         stage_group(fanout_request(), Some(PendingStateRef::new(9)))
     }
@@ -2965,16 +3008,18 @@ mod tests {
     /// while the commit was pending, reclassified when it confirms. Storage
     /// admits that `PossiblyExposed` → `Failed` only with a confirmed MLS
     /// state, the bit set and a size refusal, the stored failure or a new
-    /// one. A pending commit, an application message, a Welcome and any other
-    /// final answer keep "bit set means `PossiblyExposed`".
+    /// one. An application message, which has no MLS state to roll back, ends
+    /// on any definitive refusal. A pending commit, a Welcome and any other
+    /// answer keep "bit set means `PossiblyExposed`".
     #[test]
-    fn a_size_refusal_ends_an_exposed_target_only_on_a_confirmed_commit() {
+    fn a_refusal_ends_an_exposed_target_only_when_nothing_can_roll_back() {
         use FanoutTargetStatus::{Failed, PossiblyExposed};
         #[derive(Clone, Copy, Debug)]
         enum Shape {
             PendingCommit,
             ConfirmedCommit,
             ApplicationMessage,
+            Proposal,
             Welcome,
         }
         let endpoint = TransportEndpoint::from(ENDPOINTS[0]);
@@ -2988,6 +3033,8 @@ mod tests {
         // A size answer after an ambiguous attempt in the same call.
         let rewritten = answer(Kind::PossiblyExposed, Some(Category::TooLarge), None);
         let blocked = answer(Kind::TerminalRejected, Some(Category::Blocked), None);
+        let rewritten_blocked = answer(Kind::PossiblyExposed, Some(Category::Blocked), None);
+        let busy = answer(Kind::PossiblyExposed, Some(Category::RateLimited), None);
         let preflight = TransportEndpointFailure::over_known_limit(endpoint.clone(), 70_000);
         // Target 0 timed out, so it may hold the event; target 1 accepted.
         let exposed = |shape: Shape| {
@@ -3005,6 +3052,9 @@ mod tests {
             let pending = matches!(shape, Shape::PendingCommit | Shape::ConfirmedCommit)
                 .then(|| PendingStateRef::new(9));
             let mut fanout = stage_group(request, pending);
+            if let Shape::ApplicationMessage = shape {
+                fanout.set_application_message(application()).unwrap();
+            }
             fanout.mark_attempt_started_at(1, 100).unwrap();
             fanout.mark_target_accepted(1).unwrap();
             fanout.mark_attempt_started_at(0, 100).unwrap();
@@ -3020,17 +3070,19 @@ mod tests {
             Shape::PendingCommit,
             Shape::ConfirmedCommit,
             Shape::ApplicationMessage,
+            Shape::Proposal,
             Shape::Welcome,
         ];
 
         // A relay's later answer, and MDK's refusal before marking.
         for shape in shapes {
-            let ends = matches!(shape, Shape::ConfirmedCommit);
             for (case, failure, retried) in [
                 ("too-large answer", &too_large, true),
                 ("rewritten too-large answer", &rewritten, true),
                 ("refusal before marking", &preflight, false),
                 ("blocked answer", &blocked, true),
+                ("rewritten blocked answer", &rewritten_blocked, true),
+                ("rewritten retryable answer", &busy, true),
             ] {
                 let before = exposed(shape);
                 let mut after = before.clone();
@@ -3042,12 +3094,12 @@ mod tests {
                         .record_refusal_before_attempt(0, failure.clone(), 200)
                         .unwrap();
                 }
-                let size_refusal = failure.is_size_refusal();
-                let status = if ends && size_refusal {
-                    Failed
-                } else {
-                    PossiblyExposed
+                let ends = match shape {
+                    Shape::ConfirmedCommit => failure.is_size_refusal(),
+                    Shape::ApplicationMessage => !std::ptr::eq(failure, &busy),
+                    Shape::PendingCommit | Shape::Proposal | Shape::Welcome => false,
                 };
+                let status = if ends { Failed } else { PossiblyExposed };
                 let case = format!("{shape:?}, {case}");
                 assert_eq!(after.target_status(0), Some(status), "{case}");
                 assert!(
@@ -3058,7 +3110,7 @@ mod tests {
                     .validate_successor_of(&before)
                     .unwrap_or_else(|error| panic!("{case}: storage refuses it: {error}"));
                 let refused = after.refused_targets();
-                if status == Failed {
+                if matches!(shape, Shape::ConfirmedCommit) && ends {
                     assert_eq!(
                         refused,
                         vec![RefusedTarget {
@@ -3126,10 +3178,14 @@ mod tests {
         unconfirmed.mls_state = FanoutMlsState::Pending(PendingStateRef::new(9));
         assert!(ended(&unconfirmed, &|_| {}).is_err(), "a pending commit");
         let mut application = exposed(Shape::ApplicationMessage);
-        application.target_failures[0] = Some(rewritten.clone());
         assert!(
             ended(&application, &|_| {}).is_err(),
-            "an application message"
+            "an application message no relay refused"
+        );
+        application.target_failures[0] = Some(blocked.clone());
+        assert!(
+            ended(&application, &|_| {}).is_ok(),
+            "an application message a relay refused"
         );
         // A row stored before the exposure bit existed reads as clear; the
         // edge needs the bit set in the successor.
@@ -3975,14 +4031,7 @@ mod tests {
     #[test]
     fn frozen_fanout_round_trip_preserves_application_message_context() {
         let mut fanout = OutboundFanout::stage(fanout_request(), None, None, 55).unwrap();
-        let application = OutboundApplicationMessage {
-            authority: None,
-            group_id: GroupId::new(vec![0xD4; 16]),
-            app_event_id: "app-event-1".into(),
-            source_epoch: EpochId(7),
-            retention: AppMessageRetentionDecision::new(100, 30),
-            gives_way: true,
-        };
+        let application = application();
         fanout.set_application_message(application.clone()).unwrap();
 
         let encoded = serde_json::to_vec(&fanout).unwrap();
