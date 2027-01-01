@@ -3303,10 +3303,16 @@ impl NostrSdkRelayClient {
         let local_failure =
             |reason: &str| ambiguous_publish_failure(transport_endpoint.clone(), reason);
         // Only the event-correlated relay rejection path can attach this
-        // coarse measurement. Never parse an SDK socket/error Display here.
+        // coarse measurement. Never parse an SDK socket/error Display here, and
+        // never attach whole-event `size_class` to content-only rejections so
+        // `observe_too_large_failures` only learns whole-event bounds (mdk#5184).
         let relay_failure = |message: &str| {
             let mut failure = relay_rejection_endpoint_failure(transport_endpoint.clone(), message);
-            if failure.rejection_category == Some(TransportEndpointRejectionCategory::TooLarge) {
+            if failure.rejection_category == Some(TransportEndpointRejectionCategory::TooLarge)
+                && nostr::message::MachineReadablePrefix::parse(message)
+                    .and_then(|prefix| classify_too_large_rejection(&prefix, message))
+                    == Some(TooLargeRejection::EventSize)
+            {
                 failure.size_class = Some(EventSizeClass::of_bytes(event.as_json().len()));
             }
             failure
@@ -5097,37 +5103,47 @@ fn difficulty_numbers(text: &str) -> impl Iterator<Item = u8> + '_ {
         })
 }
 
+/// Whether a NIP-20 `OK false` size rejection is about the serialized event as
+/// a whole or only `event.content` length (mdk#5184).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TooLargeRejection {
+    /// Serialized whole-event size limit (`event too large`, `event is too large`).
+    EventSize,
+    /// `event.content` length limit (`content too long`, `content is too long`).
+    ContentLength,
+}
+
 /// Whether a relay's NIP-20 `OK false` message with an `invalid:` or `blocked:`
 /// prefix matches a documented relay event-size / content-size rejection
 /// grammar (strfry, nostr-rs-relay, khatru, relay29, etc.) without relying on
 /// loose substring matching or leaking raw relay text (mdk#5184).
-fn is_too_large_rejection(
+fn classify_too_large_rejection(
     prefix: &nostr::message::MachineReadablePrefix,
     relay_message: &str,
-) -> bool {
-    let Some(body) = (match prefix {
+) -> Option<TooLargeRejection> {
+    let body = match prefix {
         nostr::message::MachineReadablePrefix::Invalid => relay_message.strip_prefix("invalid:"),
         nostr::message::MachineReadablePrefix::Blocked => relay_message.strip_prefix("blocked:"),
         _ => None,
-    }) else {
-        return false;
-    };
+    }?;
     let body = body.trim();
-    const PHRASES: &[&str] = &[
-        "event too large",
-        "event is too large",
-        "content too long",
-        "content is too long",
+    const PHRASES: &[(&str, TooLargeRejection)] = &[
+        ("event too large", TooLargeRejection::EventSize),
+        ("event is too large", TooLargeRejection::EventSize),
+        ("content too long", TooLargeRejection::ContentLength),
+        ("content is too long", TooLargeRejection::ContentLength),
     ];
-    PHRASES.iter().any(|phrase| {
-        if body.eq_ignore_ascii_case(phrase) {
-            return true;
-        }
-        body.get(..phrase.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(phrase))
-            && body[phrase.len()..]
-                .strip_prefix(": ")
-                .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+    PHRASES.iter().find_map(|&(phrase, kind)| {
+        let matched = body.eq_ignore_ascii_case(phrase)
+            || (body
+                .get(..phrase.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(phrase))
+                && body[phrase.len()..]
+                    .strip_prefix(": ")
+                    .is_some_and(|count| {
+                        !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())
+                    }));
+        matched.then_some(kind)
     })
 }
 
@@ -5136,7 +5152,7 @@ fn relay_rejection_endpoint_failure(
     relay_message: &str,
 ) -> TransportEndpointFailure {
     if let Some(prefix) = nostr::message::MachineReadablePrefix::parse(relay_message) {
-        let category = if is_too_large_rejection(&prefix, relay_message) {
+        let category = if classify_too_large_rejection(&prefix, relay_message).is_some() {
             TransportEndpointRejectionCategory::TooLarge
         } else {
             map_relay_rejection_category(prefix)
@@ -8736,6 +8752,44 @@ mod tests {
             assert_eq!(failure.reason, summary);
             assert!(!failure.reason.contains("evil.example"));
             assert!(!failure.reason.contains("leaked event payload"));
+        }
+
+        // Only explicit serialized event-size rejections classify as EventSize
+        // (eligible for whole-event `size_class` and learned-bound updates);
+        // content-length rejections stay `TooLarge` without EventSize proof.
+        for (message, expected) in [
+            (
+                "invalid: event too large: 65536",
+                Some(TooLargeRejection::EventSize),
+            ),
+            (
+                "invalid: event too large",
+                Some(TooLargeRejection::EventSize),
+            ),
+            (
+                "invalid: event is too large",
+                Some(TooLargeRejection::EventSize),
+            ),
+            (
+                "blocked: event too large",
+                Some(TooLargeRejection::EventSize),
+            ),
+            (
+                "invalid: content too long",
+                Some(TooLargeRejection::ContentLength),
+            ),
+            (
+                "invalid: content is too long",
+                Some(TooLargeRejection::ContentLength),
+            ),
+            ("invalid: event too large: 42 extra", None),
+        ] {
+            let prefix = nostr::message::MachineReadablePrefix::parse(message).unwrap();
+            assert_eq!(
+                classify_too_large_rejection(&prefix, message),
+                expected,
+                "{message}"
+            );
         }
     }
 

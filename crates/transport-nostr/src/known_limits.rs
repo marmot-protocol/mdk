@@ -428,7 +428,10 @@ pub(crate) fn join_refusals(
 }
 
 /// Record runtime-learned serialized event byte upper bounds for every relay
-/// that rejected an actually-sent event as `TooLarge` (`pre_send == false`).
+/// that rejected an actually-sent event as an explicit serialized event-size
+/// `TooLarge` refusal (`pre_send == false`, `size_class.is_some()`).
+/// Content-only `TooLarge` rejections carry `size_class: None` so they never
+/// poison the cached whole-event bound (mdk#5184).
 pub(crate) fn observe_too_large_failures(
     limits: Option<&dyn RelayEventLimits>,
     failures: &[TransportEndpointFailure],
@@ -443,6 +446,7 @@ pub(crate) fn observe_too_large_failures(
     for failure in failures {
         if !failure.pre_send
             && failure.rejection_category == Some(TransportEndpointRejectionCategory::TooLarge)
+            && failure.size_class.is_some()
         {
             limits.note_max_event_bytes(&failure.endpoint, upper_bound);
         }
@@ -869,6 +873,66 @@ mod tests {
         assert_eq!(
             limits.verified_max_event_bytes(&ep("wss://unknown.example/")),
             None
+        );
+    }
+
+    #[test]
+    fn observe_too_large_failures_learns_only_from_event_size_rejections() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct RecordingLimits(Mutex<Vec<(String, usize)>>);
+
+        #[async_trait]
+        impl RelayEventLimits for RecordingLimits {
+            async fn max_event_bytes(
+                &self,
+                _endpoint: &TransportEndpoint,
+                _event_bytes: usize,
+            ) -> Option<usize> {
+                None
+            }
+
+            fn cached_max_event_bytes(&self, _endpoint: &TransportEndpoint) -> Option<usize> {
+                None
+            }
+
+            fn note_max_event_bytes(&self, endpoint: &TransportEndpoint, max_event_bytes: usize) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((endpoint.as_str().to_owned(), max_event_bytes));
+            }
+        }
+
+        let limits = RecordingLimits::default();
+        let failures = [
+            // Content-only TooLarge (size_class: None) must NOT learn a whole-event bound.
+            TransportEndpointFailure {
+                pre_send: false,
+                endpoint: TransportEndpoint("wss://content-only.example/".into()),
+                reason: "relay rejected event (too-large)".into(),
+                kind: TransportEndpointFailureKind::TerminalRejected,
+                rejection_category: Some(TransportEndpointRejectionCategory::TooLarge),
+                size_class: None,
+                required_pow_difficulty: None,
+            },
+            // Explicit serialized event-size TooLarge (size_class: Some) learns event_bytes - 1.
+            TransportEndpointFailure {
+                pre_send: false,
+                endpoint: TransportEndpoint("wss://event-size.example/".into()),
+                reason: "relay rejected event (too-large)".into(),
+                kind: TransportEndpointFailureKind::TerminalRejected,
+                rejection_category: Some(TransportEndpointRejectionCategory::TooLarge),
+                size_class: Some(EventSizeClass::of_bytes(80_000)),
+                required_pow_difficulty: None,
+            },
+        ];
+
+        observe_too_large_failures(Some(&limits), &failures, 80_000);
+        assert_eq!(
+            *limits.0.lock().unwrap(),
+            vec![("wss://event-size.example/".to_owned(), 79_999)]
         );
     }
 }

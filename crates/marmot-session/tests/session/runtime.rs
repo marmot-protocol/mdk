@@ -514,6 +514,11 @@ struct RecordingAdapterInner {
     /// Those relays' limit: none of an event's bytes fit unless a test
     /// raises it.
     welcome_limit: Mutex<usize>,
+    /// Optional override for `EventSizeLimits::verified_max_event_bytes` on
+    /// looked-up relays (`None` = default to `welcome_limit`, `Some(v)` =
+    /// return `v`, allowing tests to model a frame-only NIP-11 limit without
+    /// a verified event-size limit above 64 KiB).
+    welcome_verified_limit: Mutex<Option<Option<usize>>>,
     /// Each warm-up's endpoints, in order.
     warm_ups: Mutex<Vec<Vec<TransportEndpoint>>>,
     /// Fail every warm-up's lookups, leaving the limits unknown.
@@ -694,6 +699,13 @@ impl RecordingAdapter {
     /// names to `max_event_bytes`, so only larger Welcomes are over it.
     fn limit_welcomes_to(&self, max_event_bytes: usize) {
         *self.inner.welcome_limit.lock().unwrap() = max_event_bytes;
+    }
+
+    /// Override `verified_max_event_bytes` for looked-up relays independently
+    /// of `max_event_bytes` (for example, `Some(64 * 1024)` or `None` with a
+    /// 1 MB frame limit).
+    fn limit_welcomes_verified_to(&self, verified_max_event_bytes: Option<usize>) {
+        *self.inner.welcome_verified_limit.lock().unwrap() = Some(verified_max_event_bytes);
     }
 
     /// Each warm-up's endpoints, in order.
@@ -1021,6 +1033,7 @@ impl TransportAdapter for RecordingAdapter {
         Arc::new(LookedUpLimits(
             self.inner.looked_up.lock().unwrap().clone(),
             *self.inner.welcome_limit.lock().unwrap(),
+            *self.inner.welcome_verified_limit.lock().unwrap(),
         ))
     }
 
@@ -1383,14 +1396,24 @@ async fn invite_dropped_mid_seal_is_rolled_back_by_maintenance() {
     assert_eq!(staged_welcome_publishes(&adapter).len(), 2);
 }
 
-/// [`RecordingAdapter`]'s cached limits: each looked-up relay's is the
-/// second field (0 unless a test raises it), and every other limit is
-/// unknown.
-struct LookedUpLimits(Vec<TransportEndpoint>, usize);
+/// [`RecordingAdapter`]'s cached limits: each looked-up relay's `max_event_bytes`
+/// is the second field (0 unless a test raises it), its optional third field
+/// overrides `verified_max_event_bytes`, and every other limit is unknown.
+struct LookedUpLimits(Vec<TransportEndpoint>, usize, Option<Option<usize>>);
 
 impl cgka_traits::EventSizeLimits for LookedUpLimits {
     fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
         self.0.contains(endpoint).then_some(self.1)
+    }
+
+    fn verified_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+        if !self.0.contains(endpoint) {
+            return None;
+        }
+        match self.2 {
+            Some(override_limit) => override_limit,
+            None => Some(self.1),
+        }
     }
 }
 

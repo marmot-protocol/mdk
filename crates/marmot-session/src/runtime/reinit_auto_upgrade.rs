@@ -506,7 +506,9 @@ where
             group_id,
             target,
             transition,
-            self.has_deployment_ratchet_tree_upload_endpoints(),
+            !self
+                .ratchet_tree_upload_endpoints(Some(group_id))
+                .is_empty(),
         )?;
         let inline = &measured.inline.welcomes;
         let recipients = inline

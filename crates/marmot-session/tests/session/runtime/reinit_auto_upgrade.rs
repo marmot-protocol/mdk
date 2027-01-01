@@ -1601,9 +1601,10 @@ mod reinit_auto_upgrade {
     }
 
     /// mdk#5184: when an inline Phase 2 Welcome exceeds the 64 KiB threshold
-    /// and by-reference delivery is unavailable, Phase 1 must NOT commit unless
-    /// the recipient's inbox relays explicitly admit that size via verified
-    /// limits (not an unknown limit or unverified NIP-11 `max_message_length`).
+    /// and by-reference delivery is unavailable, Phase 1 must NOT commit when
+    /// the recipient's inbox relay only advertises a large frame limit
+    /// (`max_event_bytes`) with no verified event-size limit admitting the
+    /// payload; once a verified event-size limit admits it, the retry commits.
     #[tokio::test]
     async fn a_commit_refuses_inline_phase_2_over_threshold_without_explicit_relay_admission() {
         use cgka_traits::ReInitPhase2Undeliverable as Undeliverable;
@@ -1625,13 +1626,23 @@ mod reinit_auto_upgrade {
             .set_ratchet_tree_inline_threshold_bytes(1_024);
         let commit_due = commit_countdown(&mut fixture).await.due_at;
 
-        // No Blossom uploader and Bob lacks 0xF2E1; relay has no verified limit
-        // (unknown limit => welcome_inline_explicitly_admitted == false).
+        // No Blossom uploader and Bob lacks 0xF2E1. Bob's relay advertises a
+        // large frame limit (`999_990`, like strfry's NIP-11 1 MB
+        // `max_message_length`) that admits the payload, but has NO verified
+        // event-size limit above the threshold (`verified_max_event_bytes: Some(512)`).
+        let relay = TransportEndpoint(REINIT_RELAY.into());
+        fixture
+            .alice
+            .adapter
+            .refuse_welcomes_as_too_large(vec![relay]);
+        fixture.alice.adapter.limit_welcomes_to(999_990);
+        fixture.alice.adapter.limit_welcomes_verified_to(Some(512));
+
         fixture.run_at(commit_due.0).await;
         let maintenance = fixture.alice.maintenance(&group_id);
         assert_eq!(
             maintenance.reinit_request, None,
-            "Phase 1 must not retire G_old when >threshold inline Phase 2 lacks explicit relay admission"
+            "Phase 1 must not retire G_old when only a frame limit admits >threshold inline Phase 2"
         );
         let schedule = maintenance
             .reinit_auto_upgrade
@@ -1644,17 +1655,141 @@ mod reinit_auto_upgrade {
 
         // Once the relay has an explicit verified limit (e.g. deployment 2 MiB
         // preset) that admits the inline Welcome, the retry commits Phase 1.
-        let relay = TransportEndpoint(REINIT_RELAY.into());
         fixture
             .alice
             .adapter
-            .refuse_welcomes_as_too_large(vec![relay]);
-        fixture.alice.adapter.limit_welcomes_to(2 * 1024 * 1024);
+            .limit_welcomes_verified_to(Some(2 * 1024 * 1024));
         fixture.run_at(schedule.due_at.0).await;
         let maintenance = fixture.alice.maintenance(&group_id);
         assert!(
             maintenance.reinit_request.is_some(),
             "Phase 1 commits once the relay has a verified limit admitting the inline Welcome"
+        );
+        assert_eq!(maintenance.reinit_auto_upgrade, None);
+    }
+
+    /// mdk#5184: Phase 1 preflight must recognize a usable group-only
+    /// predecessor Blossom endpoint (`encrypted-media.v2`) even when no
+    /// deployment-wide Blossom endpoints are configured, so an unverified
+    /// frame-only relay limit does not block Phase 1 when all members support
+    /// ratchet-tree references.
+    #[tokio::test]
+    async fn a_commit_uses_group_only_predecessor_endpoint_when_frame_limit_is_unverified() {
+        use cgka_traits::app_components::{
+            AppComponentData, EncryptedMediaPolicyV2, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+            encode_encrypted_media_policy_v2,
+        };
+
+        struct GroupOnlyUploader;
+        #[async_trait::async_trait]
+        impl cgka_traits::RatchetTreeBlobUploader for GroupOnlyUploader {
+            fn deployment_upload_endpoints(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn upload_endpoint_allowed(&self, _raw_endpoint: &str) -> bool {
+                true
+            }
+            async fn upload_blob(
+                &self,
+                server: &str,
+                _payload: &[u8],
+                blob_sha256: &[u8; 32],
+                _upload_secret_key: &[u8; 32],
+            ) -> Result<cgka_traits::RatchetTreeLocator, cgka_traits::RatchetTreeBlobUploadError>
+            {
+                cgka_traits::RatchetTreeLocator::canonical_blossom_v1(server, blob_sha256)
+                    .map_err(|_| cgka_traits::RatchetTreeBlobUploadError::new("invalid_url"))
+            }
+        }
+
+        let mut fixture = ReInitFixture::direct_message_with_admins(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+            false,
+            true,
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+
+        // Install a group-only Blossom policy endpoint on G_old (and no
+        // deployment-level upload endpoints on the uploader).
+        let media = encode_encrypted_media_policy_v2(
+            &EncryptedMediaPolicyV2::blossom_default(vec![
+                "https://group-blossom.example".to_owned(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = fixture
+            .alice
+            .runtime
+            .send(cgka_traits::SendIntent::UpdateAppComponents {
+                group_id: group_id.clone(),
+                updates: vec![AppComponentData {
+                    component_id: GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+                    data: media,
+                }],
+            })
+            .await
+            .unwrap();
+        fixture.exchange().await;
+        fixture.alice.settle(&group_id).await;
+        fixture.bob.settle(&group_id).await;
+
+        fixture
+            .alice
+            .runtime
+            .set_ratchet_tree_uploader(Some(Arc::new(GroupOnlyUploader)));
+        assert!(
+            !fixture
+                .alice
+                .runtime
+                .has_deployment_ratchet_tree_upload_endpoints()
+        );
+        assert!(
+            !fixture
+                .alice
+                .runtime
+                .ratchet_tree_upload_endpoints(Some(&group_id))
+                .is_empty()
+        );
+
+        fixture
+            .alice
+            .runtime
+            .set_ratchet_tree_inline_threshold_bytes(1_024);
+        // Drive to the Commit countdown; settle Alice if Bob's post-update
+        // maintenance rotated his leaf before answering the offer request.
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        fixture.run_at(noticed + REINIT_DELAY_SECS).await;
+        fixture.exchange().await;
+        fixture.alice.settle(&group_id).await;
+        let answered = noticed + 2 * REINIT_DELAY_SECS;
+        fixture.run_at(answered).await;
+        fixture.exchange().await;
+        fixture.run_at(answered).await;
+        let schedule = fixture.alice.schedule(&group_id).expect("scheduled");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        let commit_due = schedule.due_at;
+
+        // Relay has only a large unverified frame limit (no verified event-size
+        // limit above threshold): inline is NOT admitted, but Phase 2 can use
+        // the group-only predecessor endpoint, so Phase 1 commits cleanly.
+        let relay = TransportEndpoint(REINIT_RELAY.into());
+        fixture
+            .alice
+            .adapter
+            .refuse_welcomes_as_too_large(vec![relay]);
+        fixture.alice.adapter.limit_welcomes_to(999_990);
+        fixture.alice.adapter.limit_welcomes_verified_to(Some(512));
+
+        fixture.run_at(commit_due.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert!(
+            maintenance.reinit_request.is_some(),
+            "Phase 1 must commit when a group-only predecessor Blossom endpoint can deliver Phase 2 by reference"
         );
         assert_eq!(maintenance.reinit_auto_upgrade, None);
     }
