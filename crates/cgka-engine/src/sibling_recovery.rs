@@ -3050,8 +3050,12 @@ impl<S: StorageProvider> Engine<S> {
         }))
     }
 
-    /// Non-consuming pre-fetch R9 ratchet-tree inspection for a `kind 479`
-    /// `recovery_welcome` carrying an external `ratchet_tree` reference.
+    /// Pre-fetch R9 ratchet-tree inspection for a `kind 479` `recovery_welcome`
+    /// carrying an external `ratchet_tree` reference. Does not consume the
+    /// KeyPackage on `Ready` or `Hold` (recording `matching_welcome_observed`
+    /// on `Ready`), while a `GateDecision::RefuseAndDiscard` refusal discards
+    /// the active grant, deletes its unused private KeyPackage, and resolves
+    /// any covered `Disbanding`/`Leaving` gate.
     pub fn inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
         &mut self,
         message_id: &MessageId,

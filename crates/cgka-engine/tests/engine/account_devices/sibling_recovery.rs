@@ -12735,10 +12735,12 @@ fn second_convergence_advance_after_covered_removal_preserves_durable_leave_requ
     assert!(bob2.storage.leave_request(&gid).unwrap().is_some());
 
     // A SECOND convergence advance arrives on the already-removed copy while
-    // the covered grant is still live (`discard_queued_outbound_intents_with_termination`).
+    // the covered grant is still live (`prepare_convergence_input_advance` ->
+    // `discard_queued_outbound_intents_with_termination`).
     let c2 = send_commit(&mut alice, self_update(&gid), &gid);
     assert_accepted(&mut bob1, &c2, &gid);
     let _ = bob2.engine.ingest(c2).unwrap();
+    let _ = bob2.engine.advance_convergence(&gid).unwrap();
 
     assert!(
         bob2.storage.leave_request(&gid).unwrap().is_some(),

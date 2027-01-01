@@ -268,10 +268,13 @@ owned `GroupContextSnapshot` (exporter secret derived while the state exists) be
 - **Native member recovery retains its publication owner.** `maintenance.rs` owns source/grant validation and
   atomic `RecoverMembers` preparation; `engine.rs` restores its exact artifacts during hydration. `Preparing`
   proves no publication handle escaped and may roll back. `Prepared`/`Attempting` retain exact Commit/Welcome bytes
-  and pending references across restart, and Welcomes wait for Commit confirmation — with two explicit exceptions:
+  and pending references across restart, and Welcomes wait for Commit confirmation — with three explicit exceptions:
   an unpublished `ExternalReference` sibling recovery Commit that crashed before attaching blob locators (or whose
   blob was condemned) rolls back cleanly to `Stable` (emitting `PendingCommitRecoveredOnOpen` and
-  `PendingCommitRecovered`) instead of publishing an unjoinable tree-less Commit, and a `StagedSiblingRecoveryWelcome`
+  `PendingCommitRecovered`) instead of publishing an unjoinable tree-less Commit; a never-attempted (zero relay
+  acceptances, zero possible exposure) sibling recovery Commit whose `Lifetime.not_after` (`deliver_until`) passed
+  before first publication rolls back cleanly to `Stable` and condemns any external blob even when a durable pending
+  fanout already exists (while possibly-exposed Commits stay retained); and a `StagedSiblingRecoveryWelcome`
   deliberately retired (`MessageState::Failed`) by a device-group trust cut is recognized on hydration so the chat
   Commit can settle without quarantine and without producing an owed Welcome. Never blindly reissue a signed
   recovery request. Existing-group Welcome origins follow held/ready/withdrawn eligibility: reversible deferral

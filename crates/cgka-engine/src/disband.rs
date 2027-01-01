@@ -507,7 +507,7 @@ impl<S: StorageProvider> Engine<S> {
                 storage.delete_deferred_peel_generation(group_id)?;
                 // The generation barrier is gone and the rows it tracked
                 // must go with it (see
-                // `crate::message_processor::prepare_local_group_termination`).
+                // `crate::message_processor::prepare_local_group_termination_with_options`).
                 // Durably retired on this transaction, not after it: the early
                 // return above makes a re-entry after a crash skip this body
                 // forever.

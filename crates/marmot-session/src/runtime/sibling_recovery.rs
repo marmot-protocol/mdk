@@ -854,8 +854,11 @@ where
             .discard_withdrawn_sibling_recovery_welcome_carrier(carrier_message_id)?)
     }
 
-    /// Non-consuming pre-fetch R9 ratchet-tree inspection for a `kind 479`
-    /// `recovery_welcome` carrying an external `ratchet_tree` reference.
+    /// Pre-fetch R9 ratchet-tree inspection for a `kind 479` `recovery_welcome`
+    /// carrying an external `ratchet_tree` reference. Does not consume the
+    /// KeyPackage on `Ready` or `Hold`, while a `GateDecision::RefuseAndDiscard`
+    /// refusal discards the active grant, deletes its unused private
+    /// KeyPackage, and resolves any covered `Disbanding`/`Leaving` gate.
     pub fn inspect_sibling_recovery_welcome_for_ratchet_tree_fetch(
         &mut self,
         message_id: &MessageId,
