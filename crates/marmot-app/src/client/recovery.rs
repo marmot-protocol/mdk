@@ -489,11 +489,8 @@ impl AppClient {
             .filter(|group_id| self.is_post_join_projected(group_id))
             .collect();
         if projected_candidates.is_empty() {
+            self.history_recovery.clear_post_join_skipped_groups();
             return false;
-        }
-        let skipped = self.history_recovery.post_join_skipped_groups();
-        if skipped.is_empty() {
-            return true;
         }
         let generations = self
             .runtime
@@ -502,9 +499,7 @@ impl AppClient {
             .into_iter()
             .zip(generations)
             .any(|(group_id, generation)| {
-                !skipped
-                    .get(&group_id)
-                    .is_some_and(|stamp| generation.state.unchanged_since(stamp))
+                !self.post_join_group_is_skipped(&group_id, generation.state)
             })
     }
 

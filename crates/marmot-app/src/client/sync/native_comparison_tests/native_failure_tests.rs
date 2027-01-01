@@ -1831,12 +1831,66 @@ async fn post_join_healthy_fetch_ignores_unreadable_terminal_obligation_and_goes
             .history_recovery
             .test_state()
             .post_join_skipped_groups
+            .lock()
+            .unwrap()
             .contains_key(&terminal_group),
         "terminal group must be cached as skipped"
     );
     assert!(
         !receiver.post_join_owed(),
         "worker post-join schedule must go idle once the healthy fetch completes"
+    );
+
+    // An unrelated state write on `terminal_group` (advancing `generation.state`)
+    // while it remains terminal must refresh its cached `ChangeStamp` in place
+    // inside `post_join_owed()` rather than falsely reporting owed work.
+    let current_terminal = storage.get_group(&terminal_group).unwrap();
+    storage.put_group(&current_terminal).unwrap();
+    assert!(
+        !receiver.post_join_owed(),
+        "unrelated state write on a still-terminal skipped group must keep post_join_owed false"
+    );
+
+    // Restoring `terminal_group` from terminal (`removed = false`) via
+    // `LocalGroupCopyRestored` must clear its skipped entry and arm
+    // `post_join_wake_owed` even though the group never left `state.groups`.
+    let mut restored_record = storage.get_group(&terminal_group).unwrap();
+    restored_record.removed = false;
+    storage.put_group(&restored_record).unwrap();
+    receiver.post_join_wake_owed = false;
+    let mut summary = crate::SyncSummary::default();
+    let _ = receiver
+        .observe_event_projection_effects(
+            &cgka_traits::engine::GroupEvent::LocalGroupCopyRestored {
+                group_id: terminal_group.clone(),
+            },
+            &mut summary,
+        )
+        .unwrap();
+    assert!(
+        receiver.post_join_wake_owed,
+        "LocalGroupCopyRestored on an already-projected group with owed post-join work must arm post_join_wake_owed"
+    );
+    assert!(
+        receiver.post_join_owed(),
+        "restored group must report post_join_owed true and drop from post_join_skipped_groups"
+    );
+    assert!(
+        !receiver
+            .history_recovery
+            .test_state()
+            .post_join_skipped_groups
+            .lock()
+            .unwrap()
+            .contains_key(&terminal_group),
+        "restored group must be removed from post_join_skipped_groups"
+    );
+    // Re-mark `terminal_group` terminal for the remainder of the test.
+    restored_record.removed = true;
+    storage.put_group(&restored_record).unwrap();
+    assert!(
+        !receiver.post_join_owed(),
+        "re-terminated group must return to post_join_skipped_groups"
     );
 
     // A `post_join` obligation tagged `complete` but missing required fields

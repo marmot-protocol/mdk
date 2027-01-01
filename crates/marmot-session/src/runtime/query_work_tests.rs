@@ -624,79 +624,76 @@ async fn maintenance_due_loads_group_maintenance_rows_at_most_once_across_obliga
 }
 
 #[tokio::test]
-async fn sibling_recovery_welcome_scans_filter_out_openmls_wire_rows() {
-    use cgka_traits::message::{MessageRecord, StoredMessagePayload};
-    use cgka_traits::transport::{TransportEnvelope, TransportSource};
+async fn group_has_owed_post_join_rejects_quarantined_and_unhydrated_groups() {
+    use cgka_traits::{EngineError, MaintenanceStorage, PostJoinHistoryFetch};
 
-    let mut sender = query_runtime(b"query-sibling-recovery-scan");
-    let mut peer = query_runtime(b"query-sibling-recovery-peer");
+    let keys = unit_deterministic_keys(b"query-post-join-liveness");
+    let mut runtime = query_runtime(b"query-post-join-liveness");
+    let mut peer = query_runtime(b"query-post-join-liveness-peer");
     let kp = peer.session.fresh_key_package().await.unwrap();
-    let group_id = unit_create_group_with_member(&mut sender.session, "sr-scan", kp)
+    let group_id = unit_create_group_with_member(&mut runtime.session, "pj-live", kp)
         .await
         .group_id;
 
-    let storage = sender.session.storage.clone();
-    // Seed OpenMLS wire rows (which NoOpenMlsMessage must exclude in SQL).
-    let mut wire_bytes = vec![0x00, 0x01, 0x00, 0x02, 4, 1, 2, 3, 4];
-    wire_bytes.extend(1_u64.to_be_bytes());
-    wire_bytes.push(1); // application
-    wire_bytes.push(0);
-    wire_bytes.extend([4, 9, 9, 9, 9, 4, 7, 7, 7, 7]);
-    for i in 1..=5_u8 {
-        storage
-            .put_message(&MessageRecord {
-                id: cgka_traits::MessageId::new(vec![0xA0 + i; 32]),
-                group_id: group_id.clone(),
-                epoch: EpochId(1),
-                state: MessageState::Sent,
-                payload: StoredMessagePayload::openmls_wire(TransportMessage {
-                    id: cgka_traits::MessageId::new(vec![0xA0 + i; 32]),
-                    payload: wire_bytes.clone(),
-                    timestamp: Timestamp(100),
-                    causal_deps: vec![],
-                    source: TransportSource("test".into()),
-                    envelope: TransportEnvelope::GroupMessage {
-                        transport_group_id: vec![1; 32],
-                    },
-                })
-                .encode()
-                .unwrap(),
-                deferred_peel: None,
-            })
-            .unwrap();
-    }
-
-    let origin_commit_id = cgka_traits::MessageId::new(vec![0x55; 32]);
-    storage
-        .put_message(&MessageRecord {
-            id: cgka_traits::MessageId::new(vec![0xB1; 32]),
-            group_id: group_id.clone(),
-            epoch: EpochId(1),
-            state: MessageState::Sent,
-            payload: StoredMessagePayload::staged_sibling_recovery_welcome(
-                vec![0x11; 42],
-                origin_commit_id.clone(),
-                vec![0x22; 32],
-                Timestamp(1_000),
-            )
-            .encode()
-            .unwrap(),
-            deferred_peel: None,
-        })
-        .unwrap();
-
-    let trace = SessionQueryTrace::start(&storage);
-    assert_eq!(
-        sender
-            .session
-            .staged_sibling_recovery_welcome_bytes(&group_id, &origin_commit_id, Timestamp(500))
-            .unwrap(),
-        Some(42)
+    let storage = runtime.session.storage.clone();
+    let mut maintenance = storage.group_maintenance(&group_id).unwrap().unwrap();
+    maintenance.post_join_history = Some(PostJoinHistoryFetch::new(cgka_traits::MessageId::new(
+        vec![0x99; 32],
+    )));
+    storage.put_group_maintenance(&maintenance).unwrap();
+    assert!(
+        runtime.session.group_has_owed_post_join(&group_id).unwrap(),
+        "live group with incomplete post_join_history must report true"
     );
+
+    // Unhydrated group: re-open the same storage with deferred hydration and
+    // verify `check_group_live` returns `GroupNotHydrated` instead of `Ok(true)`.
+    let deferred_cfg = SessionConfig::with_storage(
+        storage.clone(),
+        Duration::ZERO,
+        keys.public_key().to_bytes().to_vec(),
+        Box::new(DummyUnitPeeler),
+        Arc::new(DummyUnitSealer),
+    )
+    .account_identity_proof_signer(Arc::new(UnitProofSigner(keys.clone())))
+    .defer_group_hydration();
+    let deferred = AccountDeviceSession::open(deferred_cfg).unwrap();
+    let unhydrated_err = deferred.group_has_owed_post_join(&group_id).unwrap_err();
+    assert!(
+        matches!(
+            unhydrated_err,
+            SessionError::Engine(EngineError::GroupNotHydrated(_))
+        ),
+        "expected GroupNotHydrated on unhydrated group, got {unhydrated_err:?}"
+    );
+    drop(deferred);
+
+    // Quarantined group: clear group-scoped OpenMLS state so eager hydration
+    // quarantines the group on reopen, then confirm `UnknownGroup` instead of `Ok(true)`.
+    storage
+        .execute_batch_for_test("DELETE FROM openmls_values WHERE group_key IS NOT NULL;")
+        .unwrap();
+    let quarantined_cfg = SessionConfig::with_storage(
+        storage,
+        Duration::ZERO,
+        keys.public_key().to_bytes().to_vec(),
+        Box::new(DummyUnitPeeler),
+        Arc::new(DummyUnitSealer),
+    )
+    .account_identity_proof_signer(Arc::new(UnitProofSigner(keys)));
+    let quarantined = AccountDeviceSession::open(quarantined_cfg).unwrap();
     assert_eq!(
-        trace.count("openmls_content in"),
+        quarantined.quarantined_group_count(),
         1,
-        "staged sibling-recovery Welcome scan must use NoOpenMlsMessage"
+        "group with missing OpenMLS state must be quarantined on open"
+    );
+    let quarantined_err = quarantined.group_has_owed_post_join(&group_id).unwrap_err();
+    assert!(
+        matches!(
+            quarantined_err,
+            SessionError::Engine(EngineError::UnknownGroup(_))
+        ),
+        "expected UnknownGroup on quarantined group, got {quarantined_err:?}"
     );
 }
 

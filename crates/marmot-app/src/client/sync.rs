@@ -6584,6 +6584,9 @@ impl AppClient {
                         .map_err(marmot_session::SessionError::from)? =>
             {
                 routes_dirty |= self.restore_canonical_self_membership(group_id)?;
+                if self.is_post_join_projected(group_id) {
+                    self.wake_post_join_if_newly_projected(group_id);
+                }
                 self.cleanup_stale_push_v2_tokens_best_effort(group_id);
             }
             _ => {}

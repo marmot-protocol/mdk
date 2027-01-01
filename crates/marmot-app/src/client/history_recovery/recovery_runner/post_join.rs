@@ -39,6 +39,74 @@ impl AppClient {
         self.state.groups.contains(group_id)
     }
 
+    /// Whether `group_id` is currently skipped by post-join because it is
+    /// terminal or unrecoverable, refreshing its cached `ChangeStamp` in place
+    /// on a stamp miss so unrelated state writes on a still-skipped group do
+    /// not falsely report owed post-join work or trip the missed-wake watchdog.
+    pub(in crate::client) fn post_join_group_is_skipped(
+        &self,
+        group_id: &GroupId,
+        stamp: marmot_session::ChangeStamp,
+    ) -> bool {
+        {
+            let skipped = self
+                .history_recovery
+                .state
+                .post_join_skipped_groups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if skipped
+                .get(group_id)
+                .is_some_and(|cached| stamp.unchanged_since(cached))
+            {
+                return true;
+            }
+        }
+        match self.runtime.group_record(group_id) {
+            Ok(record) if record.is_terminal() || record.unrecoverable => {
+                self.history_recovery
+                    .state
+                    .post_join_skipped_groups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(group_id.clone(), stamp);
+                true
+            }
+            Ok(_) => {
+                self.history_recovery
+                    .state
+                    .post_join_skipped_groups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(group_id);
+                false
+            }
+            Err(error) => {
+                let app_error = AppError::from(error);
+                let unrecoverable = self.unrecoverable_fact(group_id, Err(&app_error));
+                if unrecoverable.value {
+                    if unrecoverable.settled {
+                        self.history_recovery
+                            .state
+                            .post_join_skipped_groups
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(group_id.clone(), stamp);
+                    }
+                    true
+                } else {
+                    self.history_recovery
+                        .state
+                        .post_join_skipped_groups
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(group_id);
+                    false
+                }
+            }
+        }
+    }
+
     pub(crate) fn advance_runner_post_join(
         &mut self,
     ) -> futures::future::BoxFuture<'_, Result<(), AppError>> {
@@ -51,13 +119,20 @@ impl AppClient {
             if projected_candidates.is_empty()
                 && self.history_recovery.state.runner_post_join.is_empty()
             {
-                self.history_recovery.state.post_join_skipped_groups.clear();
+                self.history_recovery
+                    .state
+                    .post_join_skipped_groups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
                 return Ok(());
             }
             let candidate_set: HashSet<&GroupId> = projected_candidates.iter().collect();
             self.history_recovery
                 .state
                 .post_join_skipped_groups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|group_id, _| candidate_set.contains(group_id));
 
             let generations = self
@@ -66,47 +141,8 @@ impl AppClient {
 
             let mut eligible = Vec::new();
             for (group_id, generation) in projected_candidates.into_iter().zip(generations) {
-                let stamp = generation.state;
-                if self
-                    .history_recovery
-                    .state
-                    .post_join_skipped_groups
-                    .get(&group_id)
-                    .is_some_and(|skipped| stamp.unchanged_since(skipped))
-                {
+                if self.post_join_group_is_skipped(&group_id, generation.state) {
                     continue;
-                }
-                match self.runtime.group_record(&group_id) {
-                    Ok(record) if record.is_terminal() || record.unrecoverable => {
-                        self.history_recovery
-                            .state
-                            .post_join_skipped_groups
-                            .insert(group_id, stamp);
-                        continue;
-                    }
-                    Ok(_) => {
-                        self.history_recovery
-                            .state
-                            .post_join_skipped_groups
-                            .remove(&group_id);
-                    }
-                    Err(error) => {
-                        let app_error = AppError::from(error);
-                        let unrecoverable = self.unrecoverable_fact(&group_id, Err(&app_error));
-                        if unrecoverable.value {
-                            if unrecoverable.settled {
-                                self.history_recovery
-                                    .state
-                                    .post_join_skipped_groups
-                                    .insert(group_id, stamp);
-                            }
-                            continue;
-                        }
-                        self.history_recovery
-                            .state
-                            .post_join_skipped_groups
-                            .remove(&group_id);
-                    }
                 }
                 eligible.push(group_id);
             }

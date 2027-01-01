@@ -839,12 +839,24 @@ impl AppClient {
             || !claimant_is_eligible(&exchange, &exchange.own_slot)
             || !exchange.tagged;
         let sender_ready = !sender_blocked && self.group_quiet(&exchange.group_id)?;
-        if current_held.contains(&exchange.group_id) || (!sender_blocked && !sender_ready) {
-            // Look again when the device group's hold ends.
-            self.retry_when_quiet(&exchange.group_id)?;
+        let device_group_held = current_held.contains(&exchange.group_id);
+        let quiet_retry = if device_group_held || (!sender_blocked && !sender_ready) {
+            self.quiet_retry_at(&exchange.group_id)?
+        } else {
+            None
+        };
+        if let Some(at) = quiet_retry {
+            if at > 0 {
+                // Look again when the device group's epoch-gap hold ends,
+                // including a hold recorded after the pass-start snapshot.
+                self.device_group_retry_at =
+                    Some(self.device_group_retry_at.map_or(at, |next| next.min(at)));
+            } else if device_group_held {
+                self.device_group_work_changed = true;
+            }
         }
-        self.sibling_chat_gaps.sender_waiting = sender_blocked
-            || (!sender_ready && self.quiet_retry_at(&exchange.group_id)? != Some(0));
+        self.sibling_chat_gaps.sender_waiting =
+            sender_blocked || (!sender_ready && quiet_retry != Some(0));
         if eligible.is_empty() {
             self.sibling_chat_gaps.sender_waiting = false;
             self.sibling_chat_gaps.eligibility = None;
