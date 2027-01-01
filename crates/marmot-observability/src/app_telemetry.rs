@@ -1038,6 +1038,151 @@ fn uninstrumented_build_reports_no_samples() {
     assert_eq!(perf.snapshot(), AppPerformanceSnapshot::default());
 }
 
+#[cfg(all(test, feature = "product-analytics-export"))]
+fn product_telemetry() -> (crate::ProductAnalytics, AppPerformanceTelemetry) {
+    let (collector, clock) = crate::configured();
+    crate::grant(&collector);
+    clock
+        .mono
+        .store(1_000, std::sync::atomic::Ordering::Relaxed);
+    let telemetry = AppPerformanceTelemetry::with_product_analytics(collector.clone());
+    (collector, telemetry)
+}
+
+#[cfg(all(test, feature = "product-analytics-export"))]
+#[test]
+fn performance_recording_forwards_only_reviewed_product_operations() {
+    use AppPerformanceOperation as Op;
+
+    for (operation, event, name) in [
+        (Op::AppStart, "mdk_runtime_summary", "startup"),
+        (Op::AccountOpen, "mdk_storage_summary", "open"),
+        (
+            Op::AccountSetupNetworkReady,
+            "mdk_account_summary",
+            "network_ready",
+        ),
+        (
+            Op::AccountSetupKeyPackageLocal,
+            "mdk_key_package_summary",
+            "generate",
+        ),
+        (
+            Op::AccountDefaultProfilePublish,
+            "mdk_account_summary",
+            "profile_update",
+        ),
+        (
+            Op::GroupCreateTotalCallerLatency,
+            "mdk_group_summary",
+            "create",
+        ),
+        (Op::GroupInviteMembers, "mdk_group_summary", "invite"),
+        (Op::GroupAcceptInvite, "mdk_group_summary", "accept_invite"),
+        (Op::GroupPromoteAdmin, "mdk_group_summary", "promote_admin"),
+        (Op::MediaUpload, "mdk_media_summary", "upload"),
+        (Op::MediaDownload, "mdk_media_summary", "download"),
+        (
+            Op::GroupCreateImageUpload,
+            "mdk_media_summary",
+            "group_image",
+        ),
+        (
+            Op::AccountWorkerReadiness,
+            "mdk_runtime_summary",
+            "readiness",
+        ),
+        (
+            Op::HostForegroundLocalReady,
+            "mdk_runtime_summary",
+            "readiness",
+        ),
+        (
+            Op::AccountTransportActivation,
+            "mdk_connectivity_summary",
+            "connect",
+        ),
+        (
+            Op::AccountGroupHydration,
+            "mdk_recovery_summary",
+            "hydration",
+        ),
+        (
+            Op::GroupCreateWelcomePublish,
+            "mdk_welcome_summary",
+            "publish",
+        ),
+        (
+            Op::GroupInviteWelcomePublish,
+            "mdk_welcome_summary",
+            "publish",
+        ),
+        (
+            Op::MediaDownloadLocatorFailover,
+            "mdk_media_summary",
+            "failover",
+        ),
+        (
+            Op::MediaDownloadCiphertextVerify,
+            "mdk_media_summary",
+            "integrity",
+        ),
+        (
+            Op::MediaDownloadPlaintextVerify,
+            "mdk_media_summary",
+            "integrity",
+        ),
+        (Op::MediaDownloadDecrypt, "mdk_media_summary", "decrypt"),
+        // An internal substage must not duplicate the canonical product operation.
+        (Op::AccountSetupLocalReadyHandoff, "", ""),
+    ] {
+        for success in [true, false] {
+            let (collector, telemetry) = product_telemetry();
+            let recorder = crate::PerformanceRecorder::from(&telemetry);
+            if matches!(operation, Op::AccountOpen | Op::GroupAcceptInvite) {
+                recorder.record_classified_result(
+                    operation,
+                    Duration::from_millis(50),
+                    (!success).then_some(SyncFailureClassification::UNKNOWN),
+                );
+            } else {
+                recorder.record(operation, Duration::from_millis(50), success);
+            }
+            let payloads: Vec<_> = collector
+                .test_payloads()
+                .into_iter()
+                .filter(|row| row["props"]["unit"] == "attempt")
+                .collect();
+            let suppressed = name.is_empty()
+                || (success
+                    && matches!(
+                        operation,
+                        Op::MediaDownloadCiphertextVerify
+                            | Op::MediaDownloadPlaintextVerify
+                            | Op::MediaDownloadDecrypt
+                    ));
+            if suppressed {
+                assert!(
+                    payloads.is_empty(),
+                    "{operation:?}: only the canonical operation reports product activity"
+                );
+            } else {
+                assert_eq!(payloads.len(), 1, "{operation:?}");
+                let row = &payloads[0];
+                assert_eq!(row["eventName"], event, "{operation:?}");
+                assert_eq!(row["props"]["operation"], name, "{operation:?}");
+                assert_eq!(
+                    row["props"]["outcome"],
+                    if success { "success" } else { "failure" }
+                );
+                assert_eq!(row["props"]["duration_bucket"], "le_50ms");
+                assert_eq!(row["props"]["count_bucket"], "1");
+                assert!(row["props"].get("media_kind").is_none());
+            }
+        }
+    }
+}
+
 #[cfg(all(test, feature = "app-performance-telemetry"))]
 mod tests {
     use super::*;
@@ -1473,151 +1618,6 @@ mod tests {
         assert_eq!(snapshot.host_splash_ready.duration_ms.sum_ms, 100);
         assert_eq!(snapshot.host_foreground_local_ready.successes, 1);
         assert_eq!(snapshot.host_foreground_local_ready.duration_ms.sum_ms, 200);
-    }
-
-    #[cfg(feature = "product-analytics-export")]
-    fn product_telemetry() -> (crate::ProductAnalytics, AppPerformanceTelemetry) {
-        let (collector, clock) = crate::configured();
-        crate::grant(&collector);
-        clock
-            .mono
-            .store(1_000, std::sync::atomic::Ordering::Relaxed);
-        let telemetry = AppPerformanceTelemetry::with_product_analytics(collector.clone());
-        (collector, telemetry)
-    }
-
-    #[cfg(feature = "product-analytics-export")]
-    #[test]
-    fn performance_recording_forwards_only_reviewed_product_operations() {
-        use AppPerformanceOperation as Op;
-
-        for (operation, event, name) in [
-            (Op::AppStart, "mdk_runtime_summary", "startup"),
-            (Op::AccountOpen, "mdk_storage_summary", "open"),
-            (
-                Op::AccountSetupNetworkReady,
-                "mdk_account_summary",
-                "network_ready",
-            ),
-            (
-                Op::AccountSetupKeyPackageLocal,
-                "mdk_key_package_summary",
-                "generate",
-            ),
-            (
-                Op::AccountDefaultProfilePublish,
-                "mdk_account_summary",
-                "profile_update",
-            ),
-            (
-                Op::GroupCreateTotalCallerLatency,
-                "mdk_group_summary",
-                "create",
-            ),
-            (Op::GroupInviteMembers, "mdk_group_summary", "invite"),
-            (Op::GroupAcceptInvite, "mdk_group_summary", "accept_invite"),
-            (Op::GroupPromoteAdmin, "mdk_group_summary", "promote_admin"),
-            (Op::MediaUpload, "mdk_media_summary", "upload"),
-            (Op::MediaDownload, "mdk_media_summary", "download"),
-            (
-                Op::GroupCreateImageUpload,
-                "mdk_media_summary",
-                "group_image",
-            ),
-            (
-                Op::AccountWorkerReadiness,
-                "mdk_runtime_summary",
-                "readiness",
-            ),
-            (
-                Op::HostForegroundLocalReady,
-                "mdk_runtime_summary",
-                "readiness",
-            ),
-            (
-                Op::AccountTransportActivation,
-                "mdk_connectivity_summary",
-                "connect",
-            ),
-            (
-                Op::AccountGroupHydration,
-                "mdk_recovery_summary",
-                "hydration",
-            ),
-            (
-                Op::GroupCreateWelcomePublish,
-                "mdk_welcome_summary",
-                "publish",
-            ),
-            (
-                Op::GroupInviteWelcomePublish,
-                "mdk_welcome_summary",
-                "publish",
-            ),
-            (
-                Op::MediaDownloadLocatorFailover,
-                "mdk_media_summary",
-                "failover",
-            ),
-            (
-                Op::MediaDownloadCiphertextVerify,
-                "mdk_media_summary",
-                "integrity",
-            ),
-            (
-                Op::MediaDownloadPlaintextVerify,
-                "mdk_media_summary",
-                "integrity",
-            ),
-            (Op::MediaDownloadDecrypt, "mdk_media_summary", "decrypt"),
-            // An internal substage must not duplicate the canonical product operation.
-            (Op::AccountSetupLocalReadyHandoff, "", ""),
-        ] {
-            for success in [true, false] {
-                let (collector, telemetry) = product_telemetry();
-                let recorder = crate::PerformanceRecorder::from(&telemetry);
-                if matches!(operation, Op::AccountOpen | Op::GroupAcceptInvite) {
-                    recorder.record_classified_result(
-                        operation,
-                        Duration::from_millis(50),
-                        (!success).then_some(SyncFailureClassification::UNKNOWN),
-                    );
-                } else {
-                    recorder.record(operation, Duration::from_millis(50), success);
-                }
-                let payloads: Vec<_> = collector
-                    .test_payloads()
-                    .into_iter()
-                    .filter(|row| row["props"]["unit"] == "attempt")
-                    .collect();
-                let suppressed = name.is_empty()
-                    || (success
-                        && matches!(
-                            operation,
-                            Op::MediaDownloadCiphertextVerify
-                                | Op::MediaDownloadPlaintextVerify
-                                | Op::MediaDownloadDecrypt
-                        ));
-                if suppressed {
-                    assert!(
-                        payloads.is_empty(),
-                        "{operation:?}: only the canonical operation reports product activity"
-                    );
-                } else {
-                    assert_eq!(payloads.len(), 1, "{operation:?}");
-                    let row = &payloads[0];
-                    assert_eq!(row["eventName"], event, "{operation:?}");
-                    assert_eq!(row["props"]["operation"], name, "{operation:?}");
-                    assert_eq!(
-                        row["props"]["outcome"],
-                        if success { "success" } else { "failure" }
-                    );
-                    assert_eq!(row["props"]["duration_bucket"], "le_50ms");
-                    assert_eq!(row["props"]["count_bucket"], "1");
-                    assert!(row["props"].get("media_kind").is_none());
-                }
-            }
-        }
     }
 
     #[cfg(feature = "product-analytics-export")]

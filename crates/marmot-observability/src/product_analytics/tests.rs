@@ -1653,45 +1653,6 @@ fn notification_setting_operations_remain_separate_aggregate_cells() {
 
 #[cfg(feature = "product-analytics-export")]
 #[test]
-fn local_ready_handoff_does_not_duplicate_the_complete_phase_observation() {
-    use crate::app_telemetry::{AppPerformanceOperation, AppPerformanceTelemetry};
-    let (collector, clock) = configured();
-    grant(&collector);
-    let telemetry = AppPerformanceTelemetry::with_product_analytics(collector.clone());
-    let phase = collector
-        .begin(ProductFamily::Account, "local_ready", ProductUnit::Attempt)
-        .unwrap();
-    clock.mono.store(10, Ordering::Relaxed);
-    phase.finish("success");
-    telemetry.record(
-        AppPerformanceOperation::AccountSetupLocalReadyHandoff,
-        Duration::from_millis(10),
-        true,
-    );
-    telemetry.record(
-        AppPerformanceOperation::AccountSetupNetworkReady,
-        Duration::from_millis(10),
-        true,
-    );
-    let state = collector.lock();
-    let attempts = |operation| {
-        state
-            .cells
-            .iter()
-            .filter(|((event, props), _)| {
-                event == "mdk_account_summary"
-                    && props.get("operation").is_some_and(|v| v == operation)
-                    && props.get("unit").is_some_and(|v| v == "attempt")
-            })
-            .map(|(_, count)| *count)
-            .sum::<u64>()
-    };
-    assert_eq!(attempts("network_ready"), 1);
-    assert_eq!(attempts("local_ready"), 1);
-}
-
-#[cfg(feature = "product-analytics-export")]
-#[test]
 fn host_event_admission_checks_each_rule_before_queueing() {
     let (collector, _) = configured();
     let mut config = collector.lock().config.clone();

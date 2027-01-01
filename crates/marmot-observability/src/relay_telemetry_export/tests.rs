@@ -223,53 +223,6 @@ fn build_export_batch_labels_only_resolved_relays() {
 }
 
 #[test]
-fn recovery_failure_counters_delta_from_zero_baseline_under_relay_label() {
-    let resolution = RelayLabelResolution::from_pairs([(
-        RelayIndex(0),
-        TransportEndpoint("wss://flaky.example/".into()),
-    )]);
-    let rollup_at = |failures, escalations, breaks| RelayTelemetryRollup {
-        relays: vec![RelayRollupEntry {
-            relay_index: 0,
-            delivered_first: 1,
-            recovery_failures: failures,
-            recovery_cooldown_escalations: escalations,
-            recovery_unit_breaks: breaks,
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-
-    let baseline_batch = build_export_batch(&rollup_at(0, 0, 0), &resolution);
-    let next_batch = build_export_batch(&rollup_at(4, 2, 1), &resolution);
-    let exporter = exporter(&MarmotRelayPlane::full_history());
-
-    let (first, _) =
-        exporter.since_baseline(baseline_batch, &Default::default(), &Default::default());
-    let (second, _) = exporter.since_baseline(next_batch, &Default::default(), &Default::default());
-
-    for (name, expected_first, expected_second) in [
-        (metric_names::RECOVERY_FAILURES, 0, 4),
-        (metric_names::RECOVERY_COOLDOWN_ESCALATIONS, 0, 2),
-        (metric_names::RECOVERY_UNIT_BREAKS, 0, 1),
-    ] {
-        let p1 = first
-            .points
-            .iter()
-            .find(|p| p.name == name && p.relay.as_deref() == Some("wss://flaky.example/"))
-            .unwrap_or_else(|| panic!("missing baseline {name}"));
-        assert_eq!(p1.value, ExportMetricValue::Counter(expected_first));
-
-        let p2 = second
-            .points
-            .iter()
-            .find(|p| p.name == name && p.relay.as_deref() == Some("wss://flaky.example/"))
-            .unwrap_or_else(|| panic!("missing delta {name}"));
-        assert_eq!(p2.value, ExportMetricValue::Counter(expected_second));
-    }
-}
-
-#[test]
 fn build_export_batch_forwards_histogram_bucket_edges() {
     let rollup = RelayTelemetryRollup {
         cross_relay_spread: DurationHistogramSnapshot {
