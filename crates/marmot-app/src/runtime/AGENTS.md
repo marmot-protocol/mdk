@@ -56,7 +56,7 @@ Related module rules (read when editing the named files under `src/runtime/`):
   invitees, mdk#2261; `account_worker/tests/welcome_route_lookup_tests.rs`), `account_worker/push_triggers.rs`
   (bounded off-lane `kind 446` push-trigger retries and opportunistic server `kind 10050` lookups, mdk#4668),
   `account_worker/pairing_outbox.rs` (single-flight detached `kind:1059` pairing outbox publishes and bounded
-  `PairingCancel` / `PairingConfirm` shutdown draining, mdk#5229),
+  `PairingCancel` / new-device `PairingConfirm` shutdown draining, mdk#5229),
   `conversation_window.rs`, `chat_list_window.rs`,
   `presentation.rs`, `presented_chat_list.rs`, `account_attention.rs` (presentation windows and account-switcher
   attention), `chat_list_selection.rs` (select-all IDs and revalidation), `user_blocks.rs`, `moderation.rs` (reports, admin labels and operator moderation reports),

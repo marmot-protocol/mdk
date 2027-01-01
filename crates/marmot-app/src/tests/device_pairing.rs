@@ -7119,6 +7119,89 @@ async fn shutdown_drains_pairing_confirm_after_confirm_device_link_match() {
     );
 }
 
+/// An existing device's `PairingConfirm` must NOT be drained across shutdown:
+/// its approval session lives only in memory, so draining `Confirm` on teardown
+/// would move the new device into `Joining` while leaving nobody alive to
+/// commit the Welcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn existing_device_confirm_is_not_drained_across_shutdown() {
+    let (relay, [phone, mut laptop]) = alice_devices::<2>().await;
+    let laptop_slot_hex = laptop.slot_hex();
+    let (_dir, app, account_label, account_id_hex, runtime) = reopen_pairing_phone(phone).await;
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+
+    let count_published_1059 = || {
+        relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+            .count()
+    };
+
+    // 1. Laptop starts -> phone answers -> laptop reveals.
+    let before_req = relay.published_events.lock().unwrap().len();
+    laptop.op(DeviceLinkOp::Start).await;
+    let request = pairing_request(&relay, before_req, "laptop PairingRequest");
+    let before_answer = count_published_1059();
+    route_pairing_request(&app, &account_id_hex, &request);
+    wait_for_relay_kind_count(
+        &relay,
+        transport_nostr_peeler::KIND_NIP59_GIFT_WRAP,
+        before_answer + 1,
+        false,
+        "phone PairingAnswer must land on relay",
+    )
+    .await;
+    let before_reveal = relay.published_events.lock().unwrap().len();
+    let _laptop_comparing = laptop.step(&relay).await;
+    let reveal = pairing_request(&relay, before_reveal, "laptop PairingReveal");
+    route_pairing_request(&app, &account_id_hex, &reveal);
+    boxed(|| runtime.catch_up_accounts()).await.unwrap();
+    let snap = boxed(|| runtime.device_link_snapshot(&account_label))
+        .await
+        .unwrap();
+    let (prompt_id, _) = prompt_code(&snap, &laptop_slot_hex);
+
+    // 2. Hold existing-device PairingConfirm on the relay, tap Link, verify it
+    //    does NOT acquire welcome_waves_in_flight, and shutdown cancels it
+    //    immediately without waiting for relay release.
+    let before_confirm = count_published_1059();
+    let (entered, _release) = relay.hold_next_publish_of_kind(1059);
+    boxed(|| {
+        runtime.link_device(
+            &account_label,
+            &prompt_id,
+            DeviceLinkChoices {
+                add_to_all_chats: false,
+                bring_history: false,
+                ..DeviceLinkChoices::new("Laptop")
+            },
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        app.inner.welcome_waves_in_flight.count(),
+        0,
+        "existing-device PairingConfirm must not hold welcome_waves_in_flight"
+    );
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("existing-device Confirm must reach the held relay");
+    tokio::time::timeout(Duration::from_secs(5), boxed(|| runtime.shutdown()))
+        .await
+        .expect("shutdown must cancel existing-device Confirm immediately without waiting");
+    assert_eq!(
+        count_published_1059(),
+        before_confirm,
+        "existing-device Confirm must not publish during shutdown"
+    );
+}
+
 /// Bug 3: existing-device `Decline`, `ReportPromptMismatch`, and inbound peer
 /// cancellation, as well as cancelling a new-device `Joining` link, must purge
 /// any backed-off/stale `Answer`/`Confirm` entries from the pairing outbox so
@@ -7544,9 +7627,9 @@ async fn hung_detached_pairing_publish_times_out_and_unblocks_subsequent_start()
         "nothing published while first Answer is hung"
     );
 
-    // Advance past PAIRING_OUTBOX_PUBLISH_TIMEOUT (30 s): the hung signer
+    // Advance past PAIRING_OUTBOX_SIGN_TIMEOUT (180 s): the hung signer
     // publish times out, clears the single-flight slot, and backs off 5 s.
-    let timeout_secs = crate::client::device_pairing::PAIRING_OUTBOX_PUBLISH_TIMEOUT.as_secs() + 1;
+    let timeout_secs = crate::client::device_pairing::PAIRING_OUTBOX_SIGN_TIMEOUT.as_secs() + 1;
     clock.advance_ms(timeout_secs * 1_000);
     tokio::time::advance(Duration::from_secs(timeout_secs)).await;
     boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
@@ -7563,6 +7646,66 @@ async fn hung_detached_pairing_publish_times_out_and_unblocks_subsequent_start()
         before_hung_published + 2,
         false,
         "after hung publish times out, retried Answer and queued Start must both publish",
+    )
+    .await;
+
+    boxed(|| runtime.shutdown()).await;
+}
+
+/// A slow manual external-signer approval (e.g. 100 s on Amber/NIP-46, past
+/// the 30 s relay timeout but within `PAIRING_OUTBOX_SIGN_TIMEOUT`) must still
+/// complete and publish on the first signer request without timing out.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn slow_external_signer_approval_within_sign_timeout_publishes_once() {
+    let clock = ManualSessionClock::from_system_now();
+    let signer = TestExternalAccountSigner::new(nostr::prelude::Keys::generate());
+    let (relay, [phone, mut laptop]) = boxed(|| {
+        alice_devices_with_options::<2>(0, false, false, Some(&signer), Some(clock.clone()))
+    })
+    .await;
+    let (_dir, app, account_label, account_id_hex, runtime) = reopen_pairing_phone(phone).await;
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+
+    let count_published_1059 = || {
+        relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+            .count()
+    };
+
+    let before_request = relay.published_events.lock().unwrap().len();
+    laptop.op(DeviceLinkOp::Start).await;
+    let request = pairing_request(&relay, before_request, "laptop PairingRequest");
+
+    let hold = signer.hold_next_pairing_answer();
+    let before_published = count_published_1059();
+    route_pairing_request(&app, &account_id_hex, &request);
+    tokio::time::timeout(Duration::from_secs(5), hold.entered.notified())
+        .await
+        .expect("detached PairingAnswer must enter held external signer");
+
+    // Advance 100 s (> 30 s relay timeout, < 180 s signing timeout): signer
+    // approval is still active and has not been aborted or retried.
+    clock.advance_ms(100_000);
+    tokio::time::advance(Duration::from_secs(100)).await;
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+    assert_eq!(count_published_1059(), before_published);
+
+    // User approves in the external signer at 100 s -> publishes immediately.
+    hold.release.notify_waiters();
+    wait_for_relay_kind_count(
+        &relay,
+        transport_nostr_peeler::KIND_NIP59_GIFT_WRAP,
+        before_published + 1,
+        false,
+        "100 s manual signer approval must publish on the single in-flight attempt",
     )
     .await;
 
@@ -7812,9 +7955,9 @@ async fn purged_in_flight_confirm_cancels_before_adopt_when_signer_releases() {
     assert!(
         matches!(
             outcome,
-            crate::client::device_pairing::PairingOutboxPublishOutcome::Failed(_)
+            crate::client::device_pairing::PairingOutboxPublishOutcome::Cancelled
         ),
-        "cancelled detached Confirm task must return an error without publishing"
+        "cancelled detached Confirm task must return Cancelled without publishing"
     );
     assert_eq!(
         count_attempted_1059(),
@@ -8314,23 +8457,30 @@ async fn sign_out_and_wipe_dropped_before_publisher_polls_still_cancels_pending_
         "dropping sign_out_and_wipe must clear the active signing_out mark"
     );
 
-    // Release the held signer and let the publisher and account worker resume:
-    // the original attempt must remain cancelled and never reach the relay.
+    // Release the held signer and advance both clocks past the 5 s retry
+    // deadline: the wipe-cancelled entry must be removed on settlement (dropping
+    // the shutdown hold too) and never retried or published after the dropped wipe.
     cancel_hold.release.notify_waiters();
     tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_millis(50)).await;
+    clock.advance_ms(10_000);
+    tokio::time::advance(Duration::from_secs(10)).await;
     boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
         .await
         .unwrap();
     assert_eq!(
+        app.inner.welcome_waves_in_flight.count(),
+        0,
+        "wipe-cancelled PairingCancel must release welcome_waves_in_flight on settlement"
+    );
+    assert_eq!(
         count_attempted_1059(),
         before_cancel_attempted,
-        "original detached pairing attempt must stay cancelled after wipe guard drops before publisher polls"
+        "wipe-cancelled pairing entry must be removed instead of retrying after 5 s backoff"
     );
     assert_eq!(
         count_published_1059(),
         before_cancel_published,
-        "original detached pairing attempt must never publish after wipe guard drops before publisher polls"
+        "wipe-cancelled pairing entry must never publish after wipe guard drops"
     );
 
     boxed(|| runtime.shutdown()).await;

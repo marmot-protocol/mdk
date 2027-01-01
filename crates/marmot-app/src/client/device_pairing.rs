@@ -23,9 +23,9 @@
 use super::AppClient;
 
 mod live;
-#[cfg(all(test, feature = "test-policy-overrides"))]
-pub(crate) use live::PAIRING_OUTBOX_PUBLISH_TIMEOUT;
 pub(crate) use live::{DevicePairing, PairingInbox, PairingOutboxPublishOutcome};
+#[cfg(all(test, feature = "test-policy-overrides"))]
+pub(crate) use live::{PAIRING_OUTBOX_PUBLISH_TIMEOUT, PAIRING_OUTBOX_SIGN_TIMEOUT};
 
 /// One emoji of the code.
 #[derive(Clone, Debug, PartialEq, Eq)]

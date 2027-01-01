@@ -72,11 +72,18 @@ const KEY_PACKAGE_RETRY_SECS: u64 = 5;
 /// How often to publish again a link's Welcome the relays have not taken.
 const WELCOME_REDELIVER_SECS: u64 = 5;
 
-/// Overall deadline for one `kind:1059` pairing outbox publish (gift-wrap
-/// signing plus anonymous relay publish). Exceeds `ACCOUNT_PUBLISH_WAIT` (25 s)
-/// so normal relay publish timeouts settle first, while preventing a hung
-/// external signer or relay from wedging single-flight pairing traffic
-/// indefinitely.
+/// Deadline for wrapping/signing one `kind:1059` pairing message via the
+/// account's signer. Matches `media/blossom.rs` (`180 s`, covering Amber's
+/// `120 s` and NIP-46's `90 s` manual approval windows) while remaining
+/// capped by the entry's remaining TTL and immediately abortable via
+/// cancellation, unlink, or wipe.
+pub(crate) const PAIRING_OUTBOX_SIGN_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Deadline for anonymous relay publication of one already-wrapped `kind:1059`
+/// pairing message. Starts only after signing succeeds and exceeds
+/// `ACCOUNT_PUBLISH_WAIT` (`25 s`) so normal relay publish timeouts settle
+/// first, while preventing a hung relay from wedging single-flight pairing
+/// traffic indefinitely.
 pub(crate) const PAIRING_OUTBOX_PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// MLS group ids this device picks for a first link, in bytes: OpenMLS's own
@@ -196,6 +203,11 @@ struct OutboxEntry {
     /// Wall-clock second before which a failed publish attempt must not be
     /// re-prepared on unrelated worker wakes (mdk#5228).
     retry_after: Option<u64>,
+    /// Wipe generation token active when this entry was queued on a detached
+    /// worker; if `sign_out_and_wipe` raises and drops its fence before the
+    /// worker polls, the cancelled token retires queued and backed-off entries
+    /// as well as the in-flight attempt.
+    wipe_token: Option<CancellationToken>,
 }
 
 /// Outcome of a single detached or inline `kind:1059` pairing outbox publish
@@ -206,8 +218,12 @@ pub(crate) enum PairingOutboxPublishOutcome {
     /// The entry reached its wall-clock `SESSION_TTL_SECS` expiry before or
     /// during the publish attempt and should be retired immediately.
     Expired,
-    /// Preparation, signing, cancellation, attempt timeout, or relay publish
-    /// failed before the entry expired.
+    /// The publish attempt was explicitly cancelled (session cancelled/purged,
+    /// client dropped, or sign-out/wipe fence raised) and must be retired
+    /// without scheduling a retry.
+    Cancelled,
+    /// Preparation, signing, attempt timeout, or relay publish failed before
+    /// the entry expired.
     Failed(AppError),
 }
 
@@ -226,10 +242,6 @@ pub(crate) struct PreparedPairingOutboxPublish {
     expires_at: u64,
     #[cfg(any(test, feature = "test-support"))]
     test_session_clock: Option<crate::test_support::ManualSessionClock>,
-}
-
-fn pairing_outbox_cancelled_err() -> AppError {
-    AppError::Publish("pairing outbox publish cancelled".into())
 }
 
 fn pairing_outbox_wall_now_ms(
@@ -285,10 +297,7 @@ impl PreparedPairingOutboxPublish {
             test_session_clock,
         } = self;
         if cancel.is_cancelled() {
-            return (
-                seq,
-                PairingOutboxPublishOutcome::Failed(pairing_outbox_cancelled_err()),
-            );
+            return (seq, PairingOutboxPublishOutcome::Cancelled);
         }
         let Some(initial_remaining) = pairing_outbox_remaining_until_expiry(
             expires_at,
@@ -297,47 +306,49 @@ impl PreparedPairingOutboxPublish {
         ) else {
             return (seq, PairingOutboxPublishOutcome::Expired);
         };
-        let attempt_deadline = Instant::now() + PAIRING_OUTBOX_PUBLISH_TIMEOUT;
-        let wrap_budget = PAIRING_OUTBOX_PUBLISH_TIMEOUT.min(initial_remaining);
-        let wrap_hit_expiry = initial_remaining <= PAIRING_OUTBOX_PUBLISH_TIMEOUT;
+        let wrap_budget = PAIRING_OUTBOX_SIGN_TIMEOUT.min(initial_remaining);
+        let wrap_hit_expiry = initial_remaining <= PAIRING_OUTBOX_SIGN_TIMEOUT;
 
         let event = match tokio::time::timeout(wrap_budget, async {
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => Err(pairing_outbox_cancelled_err()),
+                () = cancel.cancelled() => Ok(None),
                 wrapped = wrap_pairing_message(
                     transport_signer,
                     &message,
                     created_at,
                 ) => {
-                    wrapped.map_err(|_| AppError::Publish("could not wrap a pairing message".into()))
+                    wrapped
+                        .map(Some)
+                        .map_err(|_| AppError::Publish("could not wrap a pairing message".into()))
                 }
             }
         })
         .await
         {
-            Ok(Ok(event)) => event,
+            Ok(Ok(Some(event))) => event,
+            Ok(Ok(None)) => return (seq, PairingOutboxPublishOutcome::Cancelled),
+            Ok(Err(_)) if cancel.is_cancelled() => {
+                return (seq, PairingOutboxPublishOutcome::Cancelled);
+            }
             Ok(Err(err)) => return (seq, PairingOutboxPublishOutcome::Failed(err)),
             Err(_) if wrap_hit_expiry => return (seq, PairingOutboxPublishOutcome::Expired),
             Err(_) => {
                 return (
                     seq,
                     PairingOutboxPublishOutcome::Failed(AppError::Publish(
-                        "pairing outbox publish timed out".into(),
+                        "pairing outbox signing timed out".into(),
                     )),
                 );
             }
         };
 
         if cancel.is_cancelled() {
-            return (
-                seq,
-                PairingOutboxPublishOutcome::Failed(pairing_outbox_cancelled_err()),
-            );
+            return (seq, PairingOutboxPublishOutcome::Cancelled);
         }
         // Re-check wall-clock expiry right at relay handoff so an entry whose
-        // wrapping crossed its TTL is never handed to a relay, and bound the
-        // relay publish by min(remaining attempt timeout, remaining TTL).
+        // wrapping crossed its TTL is never handed to a relay, and give the
+        // relay publish its own bounded timeout capped by remaining TTL.
         let Some(handoff_remaining) = pairing_outbox_remaining_until_expiry(
             expires_at,
             #[cfg(any(test, feature = "test-support"))]
@@ -345,32 +356,27 @@ impl PreparedPairingOutboxPublish {
         ) else {
             return (seq, PairingOutboxPublishOutcome::Expired);
         };
-        let attempt_remaining = attempt_deadline.saturating_duration_since(Instant::now());
-        if attempt_remaining.is_zero() {
-            return (
-                seq,
-                PairingOutboxPublishOutcome::Failed(AppError::Publish(
-                    "pairing outbox publish timed out".into(),
-                )),
-            );
-        }
-        let publish_budget = attempt_remaining.min(handoff_remaining);
-        let publish_hit_expiry = handoff_remaining <= attempt_remaining;
+        let publish_budget = PAIRING_OUTBOX_PUBLISH_TIMEOUT.min(handoff_remaining);
+        let publish_hit_expiry = handoff_remaining <= PAIRING_OUTBOX_PUBLISH_TIMEOUT;
 
         let outcome = match tokio::time::timeout(publish_budget, async {
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => Err(pairing_outbox_cancelled_err()),
+                () = cancel.cancelled() => Ok(None),
                 outcome = crate::client::push::publish_anonymous_gift_wrap_on_adapter(
                     &adapter,
                     &endpoints,
                     &event,
-                ) => outcome,
+                ) => outcome.map(Some),
             }
         })
         .await
         {
-            Ok(Ok(outcome)) => outcome,
+            Ok(Ok(Some(outcome))) => outcome,
+            Ok(Ok(None)) => return (seq, PairingOutboxPublishOutcome::Cancelled),
+            Ok(Err(_)) if cancel.is_cancelled() => {
+                return (seq, PairingOutboxPublishOutcome::Cancelled);
+            }
             Ok(Err(err)) => return (seq, PairingOutboxPublishOutcome::Failed(err)),
             Err(_) if publish_hit_expiry => return (seq, PairingOutboxPublishOutcome::Expired),
             Err(_) => {
@@ -497,14 +503,21 @@ pub(crate) struct DevicePairing {
 /// grace window (`L3`) and hold `welcome_waves_in_flight` while queued or in
 /// flight:
 /// - `PairingCancel` prevents peers from sitting stuck until the 10-minute TTL;
-/// - `PairingConfirm` is emitted once the user confirms a link (after the new
-///   device has already persisted its Welcome wait on disk in `Joining` or the
-///   existing device moved to `Linking`), and the in-memory session cannot
-///   re-emit it after a restart or client replacement (mdk#5229).
+/// - New-device `PairingConfirm` (`ConfirmSender::NewDevice`) is emitted once
+///   the new device has already persisted its Welcome wait on disk (`Joining`),
+///   and the in-memory session cannot re-emit it after a restart or client
+///   replacement (mdk#5229). Existing-device `PairingConfirm` is intentionally
+///   excluded: its approval session exists only in memory, so draining it on
+///   teardown would leave the new device waiting for a Welcome that the torn-
+///   down existing device can never commit.
 fn is_shutdown_drained_pairing_message(message: &PairingMessage) -> bool {
     matches!(
         message,
-        PairingMessage::Cancel(_) | PairingMessage::Confirm(_)
+        PairingMessage::Cancel(_)
+            | PairingMessage::Confirm(marmot_pairing::PairingConfirm {
+                sender: marmot_pairing::ConfirmSender::NewDevice,
+                ..
+            })
     )
 }
 
@@ -640,6 +653,7 @@ impl DevicePairing {
             created_at: now,
             handed_to_publish: false,
             retry_after: None,
+            wipe_token: None,
         });
         if needs_shutdown_hold
             && self.cancel_shutdown_hold.is_none()
@@ -728,6 +742,7 @@ impl DevicePairing {
         message: PairingMessage,
         now: u64,
     ) {
+        debug_assert!(is_shutdown_drained_pairing_message(&message));
         let preserved_hold = self.cancel_shutdown_hold.take();
         self.purge_session_outbox(session_id, now);
         self.cancel_shutdown_hold = preserved_hold;
@@ -1166,13 +1181,48 @@ impl AppClient {
         self.reconcile_pairing_cancel_shutdown_hold();
     }
 
+    /// Drop any detached outbox entries whose wipe generation token was
+    /// cancelled by a `sign_out_and_wipe` fence (even if that future dropped
+    /// before the worker polled), and stamp freshly queued entries with the
+    /// current account wipe generation token.
+    fn prune_and_stamp_outbox_wipe_tokens(&mut self, now: u64) {
+        if !self.device_pairing.detached_outbox || self.device_pairing.outbox.is_empty() {
+            return;
+        }
+        let before = self.device_pairing.outbox.len();
+        self.device_pairing.outbox.retain(|entry| {
+            entry
+                .wipe_token
+                .as_ref()
+                .is_none_or(|token| !token.is_cancelled())
+        });
+        if self.device_pairing.outbox.len() < before {
+            self.device_pairing.reconcile_outbox_after_purge(now);
+        }
+        if self
+            .device_pairing
+            .outbox
+            .iter()
+            .any(|entry| entry.wipe_token.is_none())
+        {
+            let account_id_hex = hex::encode(self.adapter.account_id().as_slice());
+            let token = self.app.signing_out_cancel_token(&account_id_hex);
+            for entry in &mut self.device_pairing.outbox {
+                if entry.wipe_token.is_none() {
+                    entry.wipe_token = Some(token.clone());
+                }
+            }
+        }
+    }
+
     /// Synchronize `DevicePairing::cancel_shutdown_hold` with whether detached
-    /// pairing currently holds any unexpired `PairingCancel` at `now`.
+    /// pairing currently holds any unexpired shutdown-drained message at `now`.
     fn reconcile_pairing_cancel_shutdown_hold_at(&mut self, now: u64) {
         if self.signing_out() || self.device_unlinked {
             self.clear_pending_pairing_outbox_publish();
             return;
         }
+        self.prune_and_stamp_outbox_wipe_tokens(now);
         let should_hold = self.device_pairing.detached_outbox
             && self.app.device_groups_enabled()
             && self
@@ -1229,6 +1279,7 @@ impl AppClient {
             self.clear_pending_pairing_outbox_publish();
             return;
         }
+        self.prune_and_stamp_outbox_wipe_tokens(now);
         if let Some(in_flight) = self.device_pairing.in_flight_outbox_seq {
             let still_live_shutdown_entry = self.device_pairing.outbox.iter().any(|entry| {
                 entry.seq == in_flight
@@ -1293,7 +1344,9 @@ impl AppClient {
         }
         let now = self.wall_now_seconds();
         match outcome {
-            PairingOutboxPublishOutcome::Sent | PairingOutboxPublishOutcome::Expired => {
+            PairingOutboxPublishOutcome::Sent
+            | PairingOutboxPublishOutcome::Expired
+            | PairingOutboxPublishOutcome::Cancelled => {
                 if self
                     .device_pairing
                     .outbox
@@ -2572,11 +2625,9 @@ impl AppClient {
         if let Some(prompt) = self.device_pairing.prompt_mut(&session_id) {
             prompt.set_stage(Stage::Linking(choices), now);
         }
-        self.device_pairing.send_shutdown_drained_and_purge_session(
-            &session_id,
-            PairingMessage::Confirm(confirm),
-            now,
-        );
+        self.device_pairing.purge_session_outbox(&session_id, now);
+        self.device_pairing
+            .send(PairingMessage::Confirm(confirm), now);
         Ok(())
     }
 
@@ -3708,7 +3759,9 @@ impl AppClient {
             let publish_outcome = self.publish_pairing_message(prepared).await;
             now = self.now_after_await(now, wall_before);
             match publish_outcome {
-                PairingOutboxPublishOutcome::Sent | PairingOutboxPublishOutcome::Expired => {
+                PairingOutboxPublishOutcome::Sent
+                | PairingOutboxPublishOutcome::Expired
+                | PairingOutboxPublishOutcome::Cancelled => {
                     self.device_pairing.outbox.pop_front();
                 }
                 PairingOutboxPublishOutcome::Failed(error) => {
@@ -3732,6 +3785,7 @@ impl AppClient {
             self.clear_pending_pairing_outbox_publish();
             return;
         }
+        self.prune_and_stamp_outbox_wipe_tokens(now);
         if let Some(in_flight) = self.device_pairing.in_flight_outbox_seq {
             let expired_or_missing = self
                 .device_pairing
