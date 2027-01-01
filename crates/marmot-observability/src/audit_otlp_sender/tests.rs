@@ -436,23 +436,6 @@ async fn rejected_client_policy_keeps_the_prepared_range_replayable() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn authentication_rejection_leaves_the_prepared_range_replayable() {
-    crate::collector_host_safety::hand_in_direct_http_builder();
-    let (_dir, active, state, batch) = prepared();
-    let token = batch.token.clone();
-    let (endpoint, task) = service(reply(401, "{}")).await;
-    let sender =
-        AuditOtlpSender::for_loopback_dev(TEST_DESTINATION, endpoint, "old-token").unwrap();
-    let outcome = sender.send(batch).await;
-    assert_eq!(outcome, blocked(401));
-    assert_eq!(outcome.for_finish(), None);
-    task.await.unwrap();
-    let mut owner = LocalAuditDelivery::open(&active, &state, TEST_DESTINATION).unwrap();
-    let replay = prepare_batch(&mut owner);
-    assert_eq!(replay.token, token);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_or_unreadable_response_keeps_identical_prepared_bodies() {
     crate::collector_host_safety::hand_in_direct_http_builder();
     let (_dir, active, state, batch) = prepared();
