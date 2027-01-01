@@ -2891,34 +2891,12 @@ impl<S: StorageProvider> Engine<S> {
 
         let retired_deferred_rows = self.storage.with_transaction(
             |storage| -> Result<Vec<DeferredMessageMetadata>, EngineError> {
-                let recovery_signers = crate::private_key_packages::collect_group_recovery_signers(
+                crate::private_key_packages::delete_mls_group_and_recovery_state(
                     storage,
-                    std::slice::from_ref(group_id),
-                );
-                if let Some(grant_store) = storage.sibling_recovery_grant_storage() {
-                    grant_store.delete_active_sibling_recovery_grant(group_id)?;
-                }
-                if let Some(private) = storage.private_key_package_storage() {
-                    for kp in private.list_issued_private_key_packages()? {
-                        let matches_group = matches!(
-                            &kp.kind,
-                            cgka_traits::storage::PrivateKeyPackageKind::SiblingRecovery {
-                                group_id: target,
-                                ..
-                            }
-                            | cgka_traits::storage::PrivateKeyPackageKind::AccountInboxRecovery {
-                                group_id: target,
-                            } if target == group_id
-                        );
-                        if matches_group {
-                            crate::private_key_packages::delete_issued(storage, &kp)?;
-                        }
-                    }
-                }
-                mls_group.delete(storage.mls_storage()).map_err(|e| {
-                    EngineError::Backend(format!("delete reinitialized group: {e:?}"))
-                })?;
-                crate::private_key_packages::reclaim_unused_signers(storage, &recovery_signers)?;
+                    &mut mls_group,
+                    group_id,
+                    "delete reinitialized group",
+                )?;
                 for snapshot in storage.list_group_snapshots(group_id)? {
                     storage.release_group_snapshot(group_id, &snapshot)?;
                 }

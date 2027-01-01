@@ -719,6 +719,18 @@ pub struct RecoverySignerCandidate {
     signature_scheme: openmls_traits::types::SignatureScheme,
 }
 
+fn recovery_package_target_group(
+    kind: &cgka_traits::storage::PrivateKeyPackageKind,
+) -> Option<&cgka_traits::GroupId> {
+    match kind {
+        cgka_traits::storage::PrivateKeyPackageKind::SiblingRecovery { group_id, .. }
+        | cgka_traits::storage::PrivateKeyPackageKind::AccountInboxRecovery { group_id } => {
+            Some(group_id)
+        }
+        _ => None,
+    }
+}
+
 /// Collect candidate signing keypairs owned by `group_ids` (each group's own
 /// leaf plus any issued `SiblingRecovery` / `AccountInboxRecovery` private
 /// KeyPackages targeting those groups) BEFORE the group rows and private
@@ -765,16 +777,9 @@ pub fn collect_group_recovery_signers<S: StorageProvider>(
         && let Ok(records) = private.list_issued_private_key_packages()
     {
         for record in records {
-            let matches_group = match &record.kind {
-                cgka_traits::storage::PrivateKeyPackageKind::SiblingRecovery {
-                    group_id, ..
-                }
-                | cgka_traits::storage::PrivateKeyPackageKind::AccountInboxRecovery { group_id } => {
-                    group_ids.contains(group_id)
-                }
-                _ => false,
-            };
-            if !matches_group {
+            if recovery_package_target_group(&record.kind)
+                .is_none_or(|group_id| !group_ids.contains(group_id))
+            {
                 continue;
             }
             if let Ok(msg) = MlsMessageIn::tls_deserialize_exact(&record.key_package)
@@ -792,6 +797,37 @@ pub fn collect_group_recovery_signers<S: StorageProvider>(
         }
     }
     candidates
+}
+
+/// Delete a terminal MLS group along with any active sibling-recovery grant
+/// and per-group recovery KeyPackages, then reclaim any signing keypairs that
+/// are no longer referenced by surviving groups or packages.
+///
+/// Must run inside the caller's storage transaction so candidate signer
+/// collection, grant/package deletion, MLS group deletion, and signer
+/// reclamation stay atomic and strictly ordered.
+pub(crate) fn delete_mls_group_and_recovery_state<S: StorageProvider>(
+    storage: &S,
+    mls_group: &mut openmls::prelude::MlsGroup,
+    group_id: &cgka_traits::GroupId,
+    delete_context: &str,
+) -> Result<(), EngineError> {
+    let recovery_signers = collect_group_recovery_signers(storage, std::slice::from_ref(group_id));
+    if let Some(grant_store) = storage.sibling_recovery_grant_storage() {
+        grant_store.delete_active_sibling_recovery_grant(group_id)?;
+    }
+    if let Some(private) = storage.private_key_package_storage() {
+        for kp in private.list_issued_private_key_packages()? {
+            if recovery_package_target_group(&kp.kind) == Some(group_id) {
+                delete_issued(storage, &kp)?;
+            }
+        }
+    }
+    mls_group
+        .delete(storage.mls_storage())
+        .map_err(|error| EngineError::Backend(format!("{delete_context}: {error:?}")))?;
+    reclaim_unused_signers(storage, &recovery_signers)?;
+    Ok(())
 }
 
 /// Reclaim any candidate recovery signing keypairs that are no longer

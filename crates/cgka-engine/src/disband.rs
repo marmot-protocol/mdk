@@ -534,36 +534,12 @@ impl<S: StorageProvider> Engine<S> {
                         }
                     }
                 }
-                let recovery_signers = crate::private_key_packages::collect_group_recovery_signers(
+                crate::private_key_packages::delete_mls_group_and_recovery_state(
                     storage,
-                    std::slice::from_ref(group_id),
-                );
-                if let Some(grant_store) = storage.sibling_recovery_grant_storage() {
-                    grant_store.delete_active_sibling_recovery_grant(group_id)?;
-                }
-                if let Some(private) = storage.private_key_package_storage() {
-                    for kp in private.list_issued_private_key_packages()? {
-                        let matches_group = matches!(
-                            &kp.kind,
-                            cgka_traits::storage::PrivateKeyPackageKind::SiblingRecovery {
-                                group_id: target,
-                                ..
-                            }
-                            | cgka_traits::storage::PrivateKeyPackageKind::AccountInboxRecovery {
-                                group_id: target,
-                            } if target == group_id
-                        );
-                        if matches_group {
-                            crate::private_key_packages::delete_issued(storage, &kp)?;
-                        }
-                    }
-                }
-                let tx_provider =
-                    EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-                mls_group.delete(tx_provider.storage()).map_err(|error| {
-                    EngineError::Backend(format!("delete MLS group: {error:?}"))
-                })?;
-                crate::private_key_packages::reclaim_unused_signers(storage, &recovery_signers)?;
+                    &mut mls_group,
+                    group_id,
+                    "delete MLS group",
+                )?;
                 Ok(retired_deferred_rows)
             },
         )?;
