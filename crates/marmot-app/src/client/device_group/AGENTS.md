@@ -382,25 +382,34 @@ gates, and verification see [`../../../AGENTS.md`](../../../AGENTS.md) and [`../
   wait first. A chat refusing sibling Adds only for `AccountLeaves` still retires, since the Remove frees the place;
   the Add after it runs its own refusal check. Keep the wait memory-only; a restart or a changed expiry starts it
   again.
-- Coordinate trusted device-group sibling chat healing (`kind 479`, `mdk#5252`) in `client/sibling_recovery.rs`. Manual
-  resync (`request_sibling_chat_resync`), the `Unrecoverable` fast-path, and Phase 2 automatic pull-on-`NeedsDeepRepair`
-  (armed only after `account_recovery_epoch_gaps` parks as `NeedsDeepRepair` plus a durable randomized 30–180 s jitter
-  surfaced via `worker_due.rs`, bounded to `MAX_AUTOMATIC_EPISODES = 2` per `(group_id, stalled_epoch, local_state_token)`
-  with zero restart rearm and disabled under `CursorPersistence::Frozen` / `MaintenancePasses::Frozen`) broadcast a
-  read-only `Probe`, settle responses (4 s after the first corroborated reply, up to 20 s max, ranking
+- Coordinate trusted device-group sibling chat healing (`kind 479`, `mdk#5252`, `marmot#574` v1) in
+  `client/sibling_recovery.rs`. Manual resync (`request_sibling_chat_resync`), pre-grant confirm/cancel
+  (`confirm_sibling_chat_resync` / `cancel_sibling_chat_resync`), the `Unrecoverable` fast-path, and Phase 2 automatic
+  pull-on-`NeedsDeepRepair` (armed only after `account_recovery_epoch_gaps` parks as `NeedsDeepRepair` plus a durable
+  randomized 30–180 s jitter surfaced via `worker_due.rs`, bounded to `MAX_AUTOMATIC_EPISODES = 2` per
+  `(group_id, stalled_epoch, local_state_token)` with zero restart rearm and disabled under `CursorPersistence::Frozen`
+  / `MaintenancePasses::Frozen`) broadcast a read-only `Probe` binding a durable probe-time baseline (never reset on
+  grant signing or restart; invalidated on any intervening same-epoch local chat send or local group mutation), settle
+  responses (4 s after the first corroborated reply, up to 20 s max, ranking
   `(corroborated > uncorroborated, highest epoch, lowest DeviceSlotId)`, with `already_converged` winning unless a
-  corroborated sibling is strictly ahead of the probed epoch and stopping Phase 2 automatic probing cleanly), durably
-  persist one self-signed `Grant` before sending (preventing duplicate grants on restart), enforce BOTH a durable 600 s
-  per-`(group, target)` coordinator Commit cooldown AND a durable rolling-window per-group Commit rate cap
-  (`sibling_recovery_group_commits`) plus local epoch-gap checks, deliver `kind 479` `RecoveryWelcome` (`marmot#574` v1)
-  with Policy A Blossom ratchet-tree upload/fetch, retire expired stored offers on startup and maintenance, queue scoped
-  delta `KIND_HISTORY_DELIVERY` starting just before the stuck device's probed epoch (or from epoch 0 when an
-  `Unrecoverable` probe sends `epoch: null`) once `RecoverMembers` confirms (when
-  `group_id.len() <= 256`, `bring_history`, and `history_key` hold), require user confirmation with
-  `delivery_unverified = true` when a usable local copy has own sent messages on the probed epoch (removing wire-level
-  64-ID diffing while preserving pre-existing stored `SIBLING_RECOVERY_FORK_UNDELIVERED_REASON` markers on disk), and
-  fall back to `#2672` NIP-59 (`kind 1159`) for `Unrecoverable` copies when no healthy sibling heals the group. Hybrid install consent is identical in Phase 1 and Phase 2; ordinary `kind 461`
-  sibling Welcomes stay 100% D72-locked.
+  corroborated sibling is strictly ahead of the probed epoch and stopping Phase 2 automatic probing cleanly), enforce
+  **pre-grant consent** (`AwaitingGrantConfirmation`) before signing or sending `grant` on usable copies whenever
+  uncorroborated, `offer.epoch <= probe.epoch`, baseline changed, probe-time/post-probe local sends or authored group
+  mutations exist, or superseding an expired retained-signer grant, durably persist one self-signed `Grant` before
+  sending (crash-resumable across engine/app write boundary; `cancel_sibling_chat_resync` records cancellation while
+  retaining private KeyPackages/signers until `Lifetime.not_after`), enforce BOTH a durable 600 s per-`(group, target)`
+  coordinator Commit cooldown (waived on `TerminallyInvalidated` branch loss independently of `delta_history_queued`)
+  AND a durable rolling-window per-group Commit rate cap (`sibling_recovery_group_commits`) plus durable coordinator
+  `(probe, offer)` context and silent durable refusal across restart/replay, deliver `kind 479` `RecoveryWelcome` with
+  Policy A Blossom ratchet-tree upload/fetch and heartbeat-driven resends (`>= 600 s`), verify durable device-group
+  carrier state on reopen/confirmation (retiring withdrawn carriers delivery-only while keeping keys for valid resends),
+  reconcile `matching_welcome_observed` on terminal external-tree failure when zero viable deliveries survive, queue
+  scoped delta `KIND_HISTORY_DELIVERY` starting just before the stuck device's probed epoch (or from epoch 0 when an
+  `Unrecoverable` probe sends `epoch: null`) once `RecoverMembers` confirms (when `group_id.len() <= 256`,
+  `bring_history`, and `history_key` hold), preserve pre-existing `SIBLING_RECOVERY_FORK_UNDELIVERED_REASON` markers on
+  disk with zero automatic per-message missing verdicts, and fall back to `#2672` NIP-59 (`kind 1159`) for
+  `Unrecoverable` copies when no healthy sibling heals the group. Ordinary `kind 461` sibling Welcomes stay 100%
+  D72-locked.
 
 ## Heartbeats and inactivity
 

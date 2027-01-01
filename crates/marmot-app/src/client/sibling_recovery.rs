@@ -2179,7 +2179,17 @@ impl AppClient {
                     && episode.pending_offer_welcome_id_hex.as_deref()
                         == Some(offer_welcome_id_hex.as_str())
                 {
-                    episode.phase = SiblingRecoveryEpisodePhase::Granted;
+                    let is_cancelled = self
+                        .runtime
+                        .active_sibling_recovery_grant(&gid)?
+                        .is_some_and(|grant| {
+                            grant.request_id == episode.request_id && grant.cancelled
+                        });
+                    episode.phase = if is_cancelled {
+                        SiblingRecoveryEpisodePhase::Cancelled
+                    } else {
+                        SiblingRecoveryEpisodePhase::Granted
+                    };
                     episode.pending_offer_welcome_id_hex = None;
                     episode.updated_at = now;
                     storage.put_sibling_recovery_episode(&episode)?;
@@ -2310,6 +2320,29 @@ impl AppClient {
                 .runtime
                 .sibling_recovery_request_installed(&group_id, &episode.request_id)?
             {
+                let live_matching_grant = self
+                    .runtime
+                    .active_sibling_recovery_grant(&group_id)?
+                    .filter(|grant| grant.request_id == episode.request_id);
+                if episode.phase == SiblingRecoveryEpisodePhase::Granted
+                    && live_matching_grant
+                        .as_ref()
+                        .is_some_and(|grant| grant.cancelled)
+                {
+                    // Reconcile a crash between `runtime.cancel_sibling_recovery_grant`
+                    // and `marmot-app`'s `Cancelled` episode write so an unsent
+                    // cancelled grant is never transmitted on restart.
+                    episode.phase = SiblingRecoveryEpisodePhase::Cancelled;
+                    episode.grant_allow_auto_install = false;
+                    episode.grant_sent = true;
+                    episode.grant_payload_json = None;
+                    episode.pending_grant_candidate_json = None;
+                    episode.updated_at = now;
+                    storage.put_sibling_recovery_episode(&episode)?;
+                    self.mark_recovery_status_changed(&group_id);
+                    any_reconciled = true;
+                    continue;
+                }
                 if episode.phase == SiblingRecoveryEpisodePhase::AwaitingConfirmation {
                     let expected_id = episode
                         .pending_offer_welcome_id_hex
@@ -2323,21 +2356,23 @@ impl AppClient {
                         None => false,
                     };
                     if !still_offered {
-                        let active_grant_live = self
-                            .runtime
-                            .active_sibling_recovery_grant(&group_id)?
-                            .is_some_and(|grant| {
-                                grant.request_id == episode.request_id && now < grant.kp_not_after
-                            });
-                        if active_grant_live {
+                        if let Some(grant) = live_matching_grant
+                            .as_ref()
+                            .filter(|grant| now < grant.kp_not_after)
+                        {
                             // Carrier withdrawn before app cleanup ran (e.g. across
                             // restart): retire only the withdrawn offer wrapper and
-                            // revert back to `Granted` while keeping `active_grant`
-                            // and its private KeyPackage intact for a valid resend.
+                            // revert back to `Granted` (or `Cancelled` if the grant
+                            // was cancelled) while keeping `active_grant` and its
+                            // private KeyPackage intact for a valid resend.
                             if let Some(expected) = expected_id.as_ref() {
                                 let _ = self.runtime.reject_rejoin_offer_delivery_only(expected);
                             }
-                            episode.phase = SiblingRecoveryEpisodePhase::Granted;
+                            episode.phase = if grant.cancelled {
+                                SiblingRecoveryEpisodePhase::Cancelled
+                            } else {
+                                SiblingRecoveryEpisodePhase::Granted
+                            };
                             episode.pending_offer_welcome_id_hex = None;
                             episode.updated_at = now;
                             storage.put_sibling_recovery_episode(&episode)?;
@@ -2510,17 +2545,22 @@ impl AppClient {
             if let Some(mut episode) = storage.sibling_recovery_episode(&group_id_hex)?
                 && episode.phase == SiblingRecoveryEpisodePhase::AwaitingConfirmation
             {
-                let active_grant_live = self
+                let live_grant = self
                     .runtime
                     .active_sibling_recovery_grant(&group_id)?
-                    .is_some_and(|grant| {
+                    .filter(|grant| {
                         grant.request_id == episode.request_id && now < grant.kp_not_after
                     });
-                if active_grant_live {
+                if let Some(grant) = live_grant {
                     // Withdrawn carrier retired by engine while active grant is
-                    // still live: revert to `Granted` so a valid resend heals
-                    // without losing keys.
-                    episode.phase = SiblingRecoveryEpisodePhase::Granted;
+                    // still live: revert to `Granted` (or `Cancelled` if the
+                    // grant was cancelled) so a valid resend heals without
+                    // losing keys.
+                    episode.phase = if grant.cancelled {
+                        SiblingRecoveryEpisodePhase::Cancelled
+                    } else {
+                        SiblingRecoveryEpisodePhase::Granted
+                    };
                     episode.pending_offer_welcome_id_hex = None;
                     episode.updated_at = now;
                     storage.put_sibling_recovery_episode(&episode)?;
@@ -3206,6 +3246,23 @@ impl AppClient {
         episode: &mut SiblingRecoveryEpisodeRecord,
         now: u64,
     ) -> Result<bool, AppError> {
+        if let Some(active_grant) = self.runtime.active_sibling_recovery_grant(group_id)?
+            && active_grant.request_id == episode.request_id
+            && active_grant.cancelled
+        {
+            // Durable engine grant was already cancelled before crash: settle
+            // the episode as `Cancelled` without transmitting the grant.
+            episode.phase = SiblingRecoveryEpisodePhase::Cancelled;
+            episode.pending_grant_candidate_json = None;
+            episode.settle_deadline_ms = None;
+            episode.grant_allow_auto_install = false;
+            episode.grant_sent = true;
+            episode.grant_payload_json = None;
+            episode.updated_at = now;
+            storage.put_sibling_recovery_episode(episode)?;
+            self.mark_recovery_status_changed(group_id);
+            return Ok(true);
+        }
         let Some((grant_msg, active_grant)) = self
             .runtime
             .resume_sibling_recovery_grant(group_id, &episode.request_id)?
@@ -3407,8 +3464,9 @@ impl AppClient {
                 SiblingRecoveryEpisodePhase::Probing => {
                     // Crash-recovery resumption: if a crash occurred between
                     // engine active-grant persistence and app episode write,
-                    // resume the exact grant for this `request_id`.
-                    if self
+                    // resume the exact grant for this `request_id` (isolating
+                    // per-episode errors so other episodes and deadlines run).
+                    match self
                         .try_resume_existing_grant_for_episode(
                             exchange,
                             &storage,
@@ -3416,9 +3474,18 @@ impl AppClient {
                             &mut episode,
                             now,
                         )
-                        .await?
+                        .await
                     {
-                        continue;
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(
+                                target: TRACE_TARGET,
+                                method = "drive_requester_sibling_recovery",
+                                error_kind = error.privacy_safe_kind(),
+                                "failed resuming crashed grant for probing episode"
+                            );
+                        }
                     }
 
                     let settle = EpisodeSettleState::decode(&episode.candidates_json);
@@ -3610,7 +3677,7 @@ impl AppClient {
                         .await;
                 }
                 SiblingRecoveryEpisodePhase::AwaitingGrantConfirmation => {
-                    if self
+                    match self
                         .try_resume_existing_grant_for_episode(
                             exchange,
                             &storage,
@@ -3618,9 +3685,18 @@ impl AppClient {
                             &mut episode,
                             now,
                         )
-                        .await?
+                        .await
                     {
-                        continue;
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(
+                                target: TRACE_TARGET,
+                                method = "drive_requester_sibling_recovery",
+                                error_kind = error.privacy_safe_kind(),
+                                "failed resuming crashed grant for awaiting_grant_confirmation episode"
+                            );
+                        }
                     }
                     let offer_deadline = episode
                         .pending_grant_candidate_json
@@ -3659,6 +3735,19 @@ impl AppClient {
                     // so any valid late `recovery_welcome` still installs cleanly.
                     let staging_deadline = episode.grant_expires_at.unwrap_or(episode.expires_at);
                     let active_grant = self.runtime.active_sibling_recovery_grant(&group_id)?;
+                    if active_grant.as_ref().is_some_and(|grant| {
+                        grant.request_id == episode.request_id && grant.cancelled
+                    }) {
+                        episode.phase = SiblingRecoveryEpisodePhase::Cancelled;
+                        episode.grant_allow_auto_install = false;
+                        episode.grant_sent = true;
+                        episode.grant_payload_json = None;
+                        episode.pending_grant_candidate_json = None;
+                        episode.updated_at = now;
+                        storage.put_sibling_recovery_episode(&episode)?;
+                        self.mark_recovery_status_changed(&group_id);
+                        continue;
+                    }
                     let kp_deadline = active_grant
                         .as_ref()
                         .map(|grant| grant.kp_not_after)

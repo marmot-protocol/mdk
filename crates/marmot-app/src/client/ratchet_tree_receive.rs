@@ -1454,6 +1454,11 @@ impl AppClient {
                         } else {
                             storage
                                 .delete_stashed_sibling_recovery_welcome(&record.message_id_hex)?;
+                            self.reconcile_sibling_recovery_welcome_observed_after_terminal_drop(
+                                &storage,
+                                &expected_grant.group_id,
+                                &expected_grant.request_id,
+                            )?;
                             Ok(SiblingV4Disposition::Failed)
                         }
                     }

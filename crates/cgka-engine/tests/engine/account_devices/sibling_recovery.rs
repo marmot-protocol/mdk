@@ -98,6 +98,32 @@ fn past_expiry() -> u64 {
     now_secs().saturating_sub(60)
 }
 
+/// Persist a `Processed` device-group carrier message record in `device`'s
+/// storage so stored `kind 479` rejoin offers can verify their carrier was not
+/// withdrawn by device-group branch selection.
+fn record_dg_carrier(device: &Device, carrier_id: &MessageId) {
+    use cgka_traits::MessageState;
+    use cgka_traits::storage::{GroupStorage as _, MessageStorage as _};
+    let group_id = device
+        .storage
+        .list_groups()
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("device has at least one group");
+    device
+        .storage
+        .put_message(&cgka_traits::MessageRecord {
+            id: carrier_id.clone(),
+            group_id,
+            epoch: EpochId(1),
+            state: MessageState::Processed,
+            payload: vec![],
+            deferred_peel: None,
+        })
+        .unwrap();
+}
+
 fn take_owed_recovery_welcome(
     coord: &Device,
     gid: &GroupId,
@@ -1154,6 +1180,8 @@ fn hybrid_consent_awaits_confirmation_when_uncorroborated_or_fork_local_messages
         };
 
         // Must land as AwaitingConfirmation without consuming active copy or KP!
+        let confirm_carrier = sha256_id(b"confirm-carrier");
+        record_dg_carrier(&bob2, &confirm_carrier);
         let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
             group_id,
             welcome_id,
@@ -1161,7 +1189,7 @@ fn hybrid_consent_awaits_confirmation_when_uncorroborated_or_fork_local_messages
         } = bob2
             .engine
             .join_sibling_recovery_welcome(
-                &sha256_id(b"confirm-carrier"),
+                &confirm_carrier,
                 coord_slot,
                 &rw_msg,
                 &expected_grant,
@@ -1842,6 +1870,8 @@ fn taller_losing_fork_awaits_confirmation_and_retires_superseded_commits_on_conf
         corroborated_by_other_account,
         allow_auto_install: true,
     };
+    let taller_carrier = sha256_id(b"taller-fork-carrier");
+    record_dg_carrier(&bob2, &taller_carrier);
     let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
         welcome_id,
         local_state_token,
@@ -1849,7 +1879,7 @@ fn taller_losing_fork_awaits_confirmation_and_retires_superseded_commits_on_conf
     } = bob2
         .engine
         .join_sibling_recovery_welcome(
-            &sha256_id(b"taller-fork-carrier"),
+            &taller_carrier,
             coord_slot,
             &rw_msg,
             &expected_grant,
@@ -2678,6 +2708,8 @@ fn stored_recovery_offer_enforces_token_expiry_and_retry_after_removal_and_v4_fe
         };
         let tree_bytes =
             decrypt_and_verify_ratchet_tree_blob(&blob.ciphertext, &rt_ref, &tree_key).unwrap();
+        let offer_v4_carrier = sha256_id(b"offer-v4-carrier");
+        record_dg_carrier(&bob2, &offer_v4_carrier);
         let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
             welcome_id,
             local_state_token,
@@ -2685,7 +2717,7 @@ fn stored_recovery_offer_enforces_token_expiry_and_retry_after_removal_and_v4_fe
         } = bob2
             .engine
             .join_sibling_recovery_welcome(
-                &sha256_id(b"offer-v4-carrier"),
+                &offer_v4_carrier,
                 coord_slot,
                 &rw_msg,
                 &expected_grant,
@@ -3255,6 +3287,8 @@ fn prefork_shared_commits_survive_full_branch_replacement_without_reissue_or_con
         // the engine MUST fail closed to AwaitingConfirmation so fork-local
         // own mutations can never be dropped silently. Confirming via
         // confirm_group_rejoin then preserves all pre-fork shared commits!
+        let prefork_carrier = sha256_id(b"prefork-preserve");
+        record_dg_carrier(&bob2, &prefork_carrier);
         let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
             welcome_id,
             local_state_token,
@@ -3262,7 +3296,7 @@ fn prefork_shared_commits_survive_full_branch_replacement_without_reissue_or_con
         } = bob2
             .engine
             .join_sibling_recovery_welcome(
-                &sha256_id(b"prefork-preserve"),
+                &prefork_carrier,
                 coord_slot,
                 &rw_msg,
                 &expected_grant,
@@ -4611,6 +4645,7 @@ fn delivery_only_rejection_and_wrapper_error_preserve_recovery_key_for_retry_car
     let (rw1, expected1, tree1) =
         stage_v4_recovery(&mut bob1, &mut bob2, &mut alice, [0x73; 32], exp1);
     let carrier1 = sha256_id(b"bad-delivery-carrier-1");
+    record_dg_carrier(&bob2, &carrier1);
     let SiblingRecoveryJoinOutcome::AwaitingConfirmation { welcome_id: w1, .. } = bob2
         .engine
         .join_sibling_recovery_welcome(&carrier1, coord_slot, &rw1, &expected1, Some(&tree1), None)
@@ -4646,6 +4681,7 @@ fn delivery_only_rejection_and_wrapper_error_preserve_recovery_key_for_retry_car
     // Part B: Wrapper-only error (`PeelerError::DecryptFailed`) passing through
     // `PreparedRejoin::apply` / `finish_failed_rejoin` also preserves the KP!
     let carrier2 = sha256_id(b"wrapper-error-carrier-2");
+    record_dg_carrier(&bob2, &carrier2);
     let SiblingRecoveryJoinOutcome::AwaitingConfirmation { welcome_id: w2, .. } = bob2
         .engine
         .join_sibling_recovery_welcome(&carrier2, coord_slot, &rw1, &expected1, Some(&tree1), None)
@@ -4690,6 +4726,7 @@ fn delivery_only_rejection_and_wrapper_error_preserve_recovery_key_for_retry_car
     // Now deliver the exact same MLS Welcome under carrier 3 before grant expiry
     // and confirm -> succeeds using the preserved reserved KP!
     let carrier3 = sha256_id(b"valid-retry-carrier-3");
+    record_dg_carrier(&bob2, &carrier3);
     let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
         welcome_id: w3,
         local_state_token: tok3,
@@ -4832,9 +4869,11 @@ fn authored_group_mutation_flag_fails_closed_and_resets_only_on_explicit_rejoin(
         bob1.engine.confirm_published(pending).unwrap();
         assert_accepted(alice, &recover_commit, gid);
         let (_, rw) = take_owed_recovery_welcome(bob1, gid);
+        let req_carrier = sha256_id(&req_id);
+        record_dg_carrier(bob2, &req_carrier);
         bob2.engine
             .join_sibling_recovery_welcome(
-                &sha256_id(&req_id),
+                &req_carrier,
                 coord_slot,
                 &rw,
                 &ExpectedSiblingRecoveryGrant {
@@ -8640,10 +8679,12 @@ fn corroboration_loss_refuses_staging_and_welcome_downgrade_forces_confirmation_
             corroborated_by_other_account: true,
             allow_auto_install: true,
         };
+        let dg_carrier = sha256_id(format!("downgrade-{path_kind}").as_bytes());
+        record_dg_carrier(&bob2, &dg_carrier);
         let outcome = bob2
             .engine
             .join_sibling_recovery_welcome(
-                &sha256_id(format!("downgrade-{path_kind}").as_bytes()),
+                &dg_carrier,
                 coord_slot,
                 &downgraded_msg,
                 &expected,
@@ -9308,20 +9349,15 @@ fn cancellation_retains_private_keys_across_restart_and_requires_fresh_confirmat
         corroborated_by_other_account: true,
         allow_auto_install: true,
     };
+    let cancel_carrier = sha256_id(b"cancelled-welcome");
+    record_dg_carrier(&bob2, &cancel_carrier);
     let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
         welcome_id,
         local_state_token,
         ..
     } = bob2
         .engine
-        .join_sibling_recovery_welcome(
-            &sha256_id(b"cancelled-welcome"),
-            coord_slot,
-            &rw_msg,
-            &expected,
-            None,
-            None,
-        )
+        .join_sibling_recovery_welcome(&cancel_carrier, coord_slot, &rw_msg, &expected, None, None)
         .unwrap()
     else {
         panic!("cancelled grant MUST refuse auto-install and return AwaitingConfirmation");
@@ -9728,6 +9764,8 @@ fn timeout_supersession_and_chained_retained_public_pairs_conformance_case_8() {
             corroborated_by_other_account: true,
             allow_auto_install: true,
         };
+        let active_b_carrier = sha256_id(b"active-welcome-b");
+        record_dg_carrier(&bob_req, &active_b_carrier);
         let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
             welcome_id,
             local_state_token,
@@ -9735,7 +9773,7 @@ fn timeout_supersession_and_chained_retained_public_pairs_conformance_case_8() {
         } = bob_req
             .engine
             .join_sibling_recovery_welcome(
-                &sha256_id(b"active-welcome-b"),
+                &active_b_carrier,
                 coord_b_slot,
                 &rw_b,
                 &expected_b,
@@ -10702,20 +10740,15 @@ fn post_grant_disbanding_leaving_and_reinitializing_three_outcomes_conformance_c
         // explicit confirmation installs cleanly, preserves Disbanding, emits
         // NO PostJoin self-update, and regenerates disband Commit!
         let (_owed, rw_msg) = take_owed_recovery_welcome_at(&bob1, &gid, Timestamp(t0 + 600));
+        let o2a_carrier = sha256_id(b"outcome-2a-welcome");
+        record_dg_carrier(&bob2, &o2a_carrier);
         let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
             welcome_id,
             local_state_token,
             ..
         } = bob2
             .engine
-            .join_sibling_recovery_welcome(
-                &sha256_id(b"outcome-2a-welcome"),
-                coord_slot,
-                &rw_msg,
-                &expected,
-                None,
-                None,
-            )
+            .join_sibling_recovery_welcome(&o2a_carrier, coord_slot, &rw_msg, &expected, None, None)
             .unwrap()
         else {
             panic!(
@@ -10826,20 +10859,15 @@ fn post_grant_disbanding_leaving_and_reinitializing_three_outcomes_conformance_c
         assert_accepted(&mut bob2, &demote, &gid);
         ingest_and_converge(&mut bob2, &rec_commit, &gid);
         let (_owed, rw_msg) = take_owed_recovery_welcome_at(&bob1, &gid, Timestamp(t0));
+        let o2b_carrier = sha256_id(b"outcome-2b-welcome");
+        record_dg_carrier(&bob2, &o2b_carrier);
         let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
             welcome_id,
             local_state_token,
             ..
         } = bob2
             .engine
-            .join_sibling_recovery_welcome(
-                &sha256_id(b"outcome-2b-welcome"),
-                coord_slot,
-                &rw_msg,
-                &expected,
-                None,
-                None,
-            )
+            .join_sibling_recovery_welcome(&o2b_carrier, coord_slot, &rw_msg, &expected, None, None)
             .unwrap()
         else {
             panic!("expected AwaitingConfirmation on post-grant Disbanding gate");
@@ -10960,20 +10988,15 @@ fn post_grant_disbanding_leaving_and_reinitializing_three_outcomes_conformance_c
         );
 
         let (_owed, rw_msg) = take_owed_recovery_welcome_at(&bob1, &gid, Timestamp(t0 + 600));
+        let o2c_carrier = sha256_id(b"outcome-2c-welcome");
+        record_dg_carrier(&bob2, &o2c_carrier);
         let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
             welcome_id,
             local_state_token,
             ..
         } = bob2
             .engine
-            .join_sibling_recovery_welcome(
-                &sha256_id(b"outcome-2c-welcome"),
-                coord_slot,
-                &rw_msg,
-                &expected,
-                None,
-                None,
-            )
+            .join_sibling_recovery_welcome(&o2c_carrier, coord_slot, &rw_msg, &expected, None, None)
             .unwrap()
         else {
             panic!("expected AwaitingConfirmation on post-grant Leaving gate");
@@ -11183,6 +11206,8 @@ fn post_grant_disbanding_leaving_and_reinitializing_three_outcomes_conformance_c
         bob1.engine.confirm_published(pending).unwrap();
         assert_accepted(&mut alice, &rec_commit, &gid);
         let (_owed, rw_msg) = take_owed_recovery_welcome_at(&bob1, &gid, Timestamp(t0));
+        let reinit_carrier = sha256_id(b"clear-reinit-gate");
+        record_dg_carrier(&bob2, &reinit_carrier);
         let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
             welcome_id,
             local_state_token,
@@ -11190,7 +11215,7 @@ fn post_grant_disbanding_leaving_and_reinitializing_three_outcomes_conformance_c
         } = bob2
             .engine
             .join_sibling_recovery_welcome(
-                &sha256_id(b"clear-reinit-gate"),
+                &reinit_carrier,
                 coord_slot,
                 &rw_msg,
                 &expected,
@@ -11466,6 +11491,8 @@ fn installation_gate_holds_unsettled_and_refuses_terminal_even_with_confirmation
         // Settle bob2's pending commit (roll back), store offer via AwaitingConfirmation,
         // then stage another PendingPublish -> `confirm_group_rejoin` MUST ALSO hold!
         bob2.engine.publish_failed(bob2_pending).unwrap();
+        let hold_confirm_carrier = sha256_id(b"hold-confirm-test");
+        record_dg_carrier(&bob2, &hold_confirm_carrier);
         let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
             welcome_id,
             local_state_token,
@@ -11473,7 +11500,7 @@ fn installation_gate_holds_unsettled_and_refuses_terminal_even_with_confirmation
         } = bob2
             .engine
             .join_sibling_recovery_welcome(
-                &sha256_id(b"hold-confirm-test"),
+                &hold_confirm_carrier,
                 coord_slot,
                 &rw_msg,
                 &expected,
@@ -11992,10 +12019,12 @@ fn rejoin_offers_and_retirement_preserve_offer_and_keys_on_storage_read_failure(
         corroborated_by_other_account: true,
         allow_auto_install: false,
     };
+    let read_err_carrier = sha256_id(b"read-err-offer");
+    record_dg_carrier(&bob2, &read_err_carrier);
     let SiblingRecoveryJoinOutcome::AwaitingConfirmation { welcome_id, .. } = bob2
         .engine
         .join_sibling_recovery_welcome(
-            &sha256_id(b"read-err-offer"),
+            &read_err_carrier,
             coord_slot,
             &rw_msg,
             &expected,
@@ -13314,5 +13343,500 @@ fn withdrawn_offer_carrier_rejected_on_reopen_and_confirm_while_preserving_grant
         reopened.engine.epoch(&gid).unwrap(),
         bob1.engine.epoch(&gid).unwrap(),
         "fresh valid resend carrier MUST heal after withdrawn offer was rejected"
+    );
+}
+
+/// Regression (Review Round 1 — codex #1 + claude #2 + codex #3):
+/// 1. Cancel a live grant while a stored `AwaitingConfirmation` offer exists,
+///    withdraw its device-group carrier, reopen, and run
+///    `retire_expired_sibling_recovery_offers` directly (skipping app
+///    reconciliation): engine sweep MUST distinguish carrier withdrawal from
+///    expiry, retire ONLY the delivery wrapper, keep `active_grant` and its
+///    private KeyPackage intact, and allow a valid resend carrier to install
+///    on fresh confirmation!
+/// 2. Legacy v3 stored offers without `carrier_message_id` MUST fail closed in
+///    `rejoin_offers` and retire delivery-only in
+///    `retire_expired_sibling_recovery_offers` without deleting the private KP.
+#[test]
+fn cancelled_offer_withdrawn_or_legacy_v3_retires_delivery_only_and_preserves_keys_for_resend() {
+    use cgka_traits::MessageState;
+    use cgka_traits::storage::{
+        MessageStorage as _, PrivateKeyPackageStorage as _, WelcomeStorage as _,
+    };
+
+    for legacy_v3_without_carrier in [false, true] {
+        let t0 = now_secs();
+        let clock = Arc::new(AtomicU64::new(t0));
+        let tmp = tempfile::tempdir().unwrap();
+        let bob2_path = tmp.path().join("bob2.sqlite");
+        let bob2_key = SqlCipherKey::raw([0x79; 32]);
+        let bob2_storage = SqliteAccountStorage::open_encrypted(&bob2_path, &bob2_key).unwrap();
+        let bob1_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+
+        let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+            v4_device_with_storage_and_clock(b"bob", bob1_storage, clock.clone()),
+            v4_device_with_storage_and_clock(b"bob", bob2_storage, clock.clone()),
+        ]);
+        let mut bob2 = rest.pop().unwrap();
+        let mut alice = v4_device_with_storage_and_clock(
+            b"alice",
+            SqliteAccountStorage::in_memory_for_test().unwrap(),
+            clock.clone(),
+        );
+        let kps = vec![
+            bob1.engine.fresh_key_package().unwrap(),
+            bob2.engine.fresh_key_package().unwrap(),
+        ];
+        let gid = found_routed_group_with_admins(
+            &mut alice,
+            kps,
+            true,
+            vec![bob1.engine.self_id()],
+            &mut [&mut bob1, &mut bob2],
+        );
+        let roster = current_roster(&bob1, &device_gid);
+        let coord_slot = slot(1);
+        let req_slot = slot(2);
+
+        let c1 = send_commit(&mut alice, self_update(&gid), &gid);
+        assert_accepted(&mut bob1, &c1, &gid);
+
+        let req_id = [0x92; 32];
+        let exp = t0 + 600;
+        let (SiblingRecoveryMessage::Probe(probe), tok, old_kh) = bob2
+            .engine
+            .build_sibling_recovery_probe(&gid, req_id, exp)
+            .unwrap()
+        else {
+            panic!("expected probe");
+        };
+        let SiblingRecoveryProbeEvaluation::Eligible {
+            coordinator_key_hash,
+            corroborated_by_other_account,
+            ..
+        } = bob1
+            .engine
+            .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &probe)
+            .unwrap()
+        else {
+            panic!("expected eligible");
+        };
+        let (kp, kp_ref) = bob2
+            .engine
+            .issue_sibling_recovery_key_package(&gid, &coord_slot, true)
+            .unwrap();
+        let SiblingRecoveryMessage::Grant(grant) = bob2
+            .engine
+            .sign_sibling_recovery_grant(
+                &gid,
+                coord_slot,
+                coordinator_key_hash,
+                req_id,
+                exp,
+                &tok,
+                &kp,
+                SiblingRecoveryGrantOptions {
+                    offer_corroborated: corroborated_by_other_account,
+                    user_confirmed: false,
+                    confirm_supersede_retained_signer: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected grant");
+        };
+        let SiblingRecoveryStageOutcome::Staged(staged) = bob1
+            .engine
+            .stage_sibling_recovery_grant(
+                &gid,
+                &roster,
+                req_slot,
+                probe.tip,
+                corroborated_by_other_account,
+                &grant,
+                OutboundRatchetTreeMode::Inline,
+            )
+            .unwrap()
+        else {
+            panic!("expected staged");
+        };
+        let SendResult::GroupEvolution { pending, .. } = *staged else {
+            panic!("expected evolution");
+        };
+        bob1.engine.confirm_published(pending).unwrap();
+        let (_owed, rw_msg) = take_owed_recovery_welcome_at(&bob1, &gid, Timestamp(t0));
+
+        let carrier_1 = sha256_id(b"dg-carrier-cancelled-withdraw");
+        record_dg_carrier(&bob2, &carrier_1);
+        let expected_prompt = ExpectedSiblingRecoveryGrant {
+            group_id: gid.clone(),
+            request_id: req_id,
+            requester_slot: req_slot,
+            local_state_token: tok,
+            old_device_key_hash: old_kh,
+            coordinator_slot: coord_slot,
+            coordinator_key_hash,
+            key_package_ref: kp_ref.clone(),
+            expires_at: exp,
+            corroborated_by_other_account,
+            allow_auto_install: false,
+        };
+        let SiblingRecoveryJoinOutcome::AwaitingConfirmation { welcome_id, .. } = bob2
+            .engine
+            .join_sibling_recovery_welcome(
+                &carrier_1,
+                coord_slot,
+                &rw_msg,
+                &expected_prompt,
+                None,
+                Some(Timestamp(t0)),
+            )
+            .unwrap()
+        else {
+            panic!("expected AwaitingConfirmation");
+        };
+
+        // Cancel grant while stored offer exists!
+        assert!(bob2.engine.cancel_sibling_recovery_grant(&gid).unwrap());
+
+        if legacy_v3_without_carrier {
+            // Strip `carrier_message_id` from the stored JSON offer to simulate
+            // a legacy v3 offer persisted prior to Wave 2B.
+            let mut stored_pw = bob2
+                .storage
+                .list_welcomes()
+                .unwrap()
+                .into_iter()
+                .find(|w| w.message_id == welcome_id)
+                .unwrap();
+            let mut tm: TransportMessage =
+                serde_json::from_slice(&stored_pw.welcome_bytes).unwrap();
+            let mut json: serde_json::Value = serde_json::from_slice(&tm.payload).unwrap();
+            json.as_object_mut().unwrap().remove("carrier_message_id");
+            tm.payload = serde_json::to_vec(&json).unwrap();
+            stored_pw.welcome_bytes = serde_json::to_vec(&tm).unwrap();
+            bob2.storage.put_welcome(&stored_pw).unwrap();
+        } else {
+            // Withdraw the device-group carrier without running app cleanup.
+            let mut rec = bob2.storage.get_message(&carrier_1).unwrap();
+            rec.state = MessageState::EpochInvalidated;
+            bob2.storage.put_message(&rec).unwrap();
+        }
+        drop(bob2);
+
+        // Reopen and call `retire_expired_sibling_recovery_offers` directly!
+        let reopened_storage = SqliteAccountStorage::open_encrypted(&bob2_path, &bob2_key).unwrap();
+        let mut reopened =
+            v4_device_with_storage_and_clock(b"bob", reopened_storage, clock.clone());
+        reopened.engine.hydrate_all_stored_groups().unwrap();
+        reopened
+            .engine
+            .set_device_tag_group(Some(device_gid.clone()))
+            .unwrap();
+
+        let retired = reopened
+            .engine
+            .retire_expired_sibling_recovery_offers()
+            .unwrap();
+        assert_eq!(retired, vec![gid.clone()]);
+        assert!(
+            reopened
+                .storage
+                .list_welcomes()
+                .unwrap()
+                .iter()
+                .all(|w| w.message_id != welcome_id),
+            "withdrawn/legacy wrapper must be retired from cgka_welcomes"
+        );
+        assert!(
+            reopened
+                .engine
+                .active_sibling_recovery_grant(&gid)
+                .unwrap()
+                .is_some_and(|g| g.cancelled && g.request_id == req_id),
+            "active cancelled grant MUST survive engine retirement sweep"
+        );
+        assert!(
+            reopened
+                .storage
+                .issued_private_key_package(&kp_ref)
+                .unwrap()
+                .is_some(),
+            "engine retirement sweep MUST NOT delete private KeyPackage on withdrawn/legacy carrier (legacy={legacy_v3_without_carrier})"
+        );
+
+        // Valid resend on a fresh `Processed` carrier lands in
+        // `AwaitingConfirmation` (because grant is cancelled) and installs cleanly
+        // after fresh user confirmation!
+        let carrier_2 = sha256_id(b"dg-carrier-cancelled-resend");
+        record_dg_carrier(&reopened, &carrier_2);
+        let SiblingRecoveryJoinOutcome::AwaitingConfirmation {
+            welcome_id: w2,
+            local_state_token: tok2,
+            ..
+        } = reopened
+            .engine
+            .join_sibling_recovery_welcome(
+                &carrier_2,
+                coord_slot,
+                &rw_msg,
+                &ExpectedSiblingRecoveryGrant {
+                    allow_auto_install: true,
+                    ..expected_prompt
+                },
+                None,
+                Some(Timestamp(t0 + 60)),
+            )
+            .unwrap()
+        else {
+            panic!("cancelled grant resend must land in AwaitingConfirmation");
+        };
+        let stored_w2 = reopened.engine.stored_welcome(&w2, &tok2).unwrap();
+        let peeled_w2 = reopened
+            .engine
+            .peel_stored_sibling_recovery_welcome(&stored_w2)
+            .unwrap()
+            .expect("peel resent offer");
+        reopened
+            .engine
+            .confirm_group_rejoin(&w2, &tok2, peeled_w2)
+            .unwrap();
+        assert_eq!(
+            reopened.engine.epoch(&gid).unwrap(),
+            bob1.engine.epoch(&gid).unwrap()
+        );
+    }
+}
+
+/// Regression (Review Round 1 — claude #5):
+/// Isolate engine-level probe baseline invalidation hooks:
+/// 1. Same-epoch `Engine::send(SendIntent::Message { .. })` MUST set
+///    `active_grant.baseline_intact = false` and force `AwaitingConfirmation`
+///    on a corroborated clean offer even though epoch number did not advance.
+/// 2. Own non-`SelfUpdate` commit in `publish.rs` MUST set
+///    `active_grant.baseline_intact = false` (whereas `SelfUpdate` keeps it intact).
+#[test]
+fn engine_same_epoch_app_send_and_non_self_update_commit_invalidate_probe_baseline() {
+    let t0 = now_secs();
+    let clock = Arc::new(AtomicU64::new(t0));
+    let (mut bob1, mut rest, device_gid) = super::tagged_siblings::tag_devices(vec![
+        v4_device_with_storage_and_clock(
+            b"bob",
+            SqliteAccountStorage::in_memory_for_test().unwrap(),
+            clock.clone(),
+        ),
+        v4_device_with_storage_and_clock(
+            b"bob",
+            SqliteAccountStorage::in_memory_for_test().unwrap(),
+            clock.clone(),
+        ),
+    ]);
+    let mut bob2 = rest.pop().unwrap();
+    let mut alice = v4_device_with_storage_and_clock(
+        b"alice",
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+        clock.clone(),
+    );
+    let kps = vec![
+        bob1.engine.fresh_key_package().unwrap(),
+        bob2.engine.fresh_key_package().unwrap(),
+    ];
+    let gid = found_routed_group_with_admins(
+        &mut alice,
+        kps,
+        true,
+        vec![bob1.engine.self_id()],
+        &mut [&mut bob1, &mut bob2],
+    );
+    let roster = current_roster(&bob1, &device_gid);
+    let coord_slot = slot(1);
+    let req_slot = slot(2);
+
+    let c1 = send_commit(&mut alice, self_update(&gid), &gid);
+    assert_accepted(&mut bob1, &c1, &gid);
+
+    let req_id = [0x93; 32];
+    let exp = t0 + 600;
+    let (SiblingRecoveryMessage::Probe(probe), tok, old_kh) = bob2
+        .engine
+        .build_sibling_recovery_probe(&gid, req_id, exp)
+        .unwrap()
+    else {
+        panic!("expected probe");
+    };
+    let SiblingRecoveryProbeEvaluation::Eligible {
+        coordinator_key_hash,
+        corroborated_by_other_account,
+        ..
+    } = bob1
+        .engine
+        .evaluate_sibling_recovery_probe(&gid, &roster, req_slot, &probe)
+        .unwrap()
+    else {
+        panic!("expected eligible");
+    };
+    assert!(corroborated_by_other_account);
+    let (kp, kp_ref) = bob2
+        .engine
+        .issue_sibling_recovery_key_package(&gid, &coord_slot, true)
+        .unwrap();
+    let SiblingRecoveryMessage::Grant(grant) = bob2
+        .engine
+        .sign_sibling_recovery_grant(
+            &gid,
+            coord_slot,
+            coordinator_key_hash,
+            req_id,
+            exp,
+            &tok,
+            &kp,
+            SiblingRecoveryGrantOptions {
+                offer_corroborated: true,
+                user_confirmed: false,
+                confirm_supersede_retained_signer: false,
+                probe_baseline_broken: false,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected grant");
+    };
+    assert!(
+        bob2.engine
+            .active_sibling_recovery_grant(&gid)
+            .unwrap()
+            .unwrap()
+            .baseline_intact
+    );
+
+    // 1. Same-epoch application message send MUST flip `baseline_intact = false`
+    //    without changing the epoch!
+    let epoch_before = bob2.engine.epoch(&gid).unwrap();
+    let _app_msg = send_app_msg(&mut bob2, &gid, "same-epoch-engine-hook");
+    assert_eq!(bob2.engine.epoch(&gid).unwrap(), epoch_before);
+    assert!(
+        !bob2
+            .engine
+            .active_sibling_recovery_grant(&gid)
+            .unwrap()
+            .unwrap()
+            .baseline_intact,
+        "Engine::send(Message) at same epoch MUST invalidate active_grant.baseline_intact"
+    );
+
+    // Corroborated recovery_welcome with allow_auto_install = true MUST now
+    // require explicit confirmation (`AwaitingConfirmation`)!
+    let SiblingRecoveryStageOutcome::Staged(staged) = bob1
+        .engine
+        .stage_sibling_recovery_grant(
+            &gid,
+            &roster,
+            req_slot,
+            probe.tip,
+            true,
+            &grant,
+            OutboundRatchetTreeMode::Inline,
+        )
+        .unwrap()
+    else {
+        panic!("expected staged");
+    };
+    let SendResult::GroupEvolution { pending, .. } = *staged else {
+        panic!("expected evolution");
+    };
+    bob1.engine.confirm_published(pending).unwrap();
+    let (_owed, rw_msg) = take_owed_recovery_welcome_at(&bob1, &gid, Timestamp(t0));
+    let carrier = sha256_id(b"dg-carrier-same-epoch-send");
+    record_dg_carrier(&bob2, &carrier);
+    let outcome = bob2
+        .engine
+        .join_sibling_recovery_welcome(
+            &carrier,
+            coord_slot,
+            &rw_msg,
+            &ExpectedSiblingRecoveryGrant {
+                group_id: gid.clone(),
+                request_id: req_id,
+                requester_slot: req_slot,
+                local_state_token: tok,
+                old_device_key_hash: old_kh,
+                coordinator_slot: coord_slot,
+                coordinator_key_hash,
+                key_package_ref: kp_ref,
+                expires_at: exp,
+                corroborated_by_other_account: true,
+                allow_auto_install: true,
+            },
+            None,
+            Some(Timestamp(t0)),
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            SiblingRecoveryJoinOutcome::AwaitingConfirmation { .. }
+        ),
+        "same-epoch Engine::send(Message) MUST block auto-install and require confirmation, got {outcome:?}"
+    );
+
+    // 2. Verify publish.rs hook directly: sign a fresh grant (discarding the
+    //    old one), stage an own non-SelfUpdate commit (`UpdateGroupData`) ->
+    //    `active_grant.baseline_intact` MUST flip to `false` immediately!
+    bob2.engine.discard_sibling_recovery_grant(&gid).unwrap();
+    let (SiblingRecoveryMessage::Probe(_), tok2, _) = bob2
+        .engine
+        .build_sibling_recovery_probe(&gid, [0x94; 32], exp)
+        .unwrap()
+    else {
+        panic!("expected probe 2");
+    };
+    let (kp2, _) = bob2
+        .engine
+        .issue_sibling_recovery_key_package(&gid, &coord_slot, true)
+        .unwrap();
+    let _ = bob2
+        .engine
+        .sign_sibling_recovery_grant(
+            &gid,
+            coord_slot,
+            coordinator_key_hash,
+            [0x94; 32],
+            exp,
+            &tok2,
+            &kp2,
+            SiblingRecoveryGrantOptions {
+                offer_corroborated: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        bob2.engine
+            .active_sibling_recovery_grant(&gid)
+            .unwrap()
+            .unwrap()
+            .baseline_intact
+    );
+    let SendResult::GroupEvolution { pending, .. } = bob2
+        .engine
+        .send(SendIntent::UpdateGroupData {
+            group_id: gid.clone(),
+            name: Some("publish-hook-mutation".into()),
+            description: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected group evolution");
+    };
+    bob2.engine.confirm_published(pending).unwrap();
+    assert!(
+        !bob2
+            .engine
+            .active_sibling_recovery_grant(&gid)
+            .unwrap()
+            .unwrap()
+            .baseline_intact,
+        "non-SelfUpdate own commit in publish.rs MUST invalidate active_grant.baseline_intact"
     );
 }

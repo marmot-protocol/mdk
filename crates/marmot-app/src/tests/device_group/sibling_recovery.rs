@@ -10667,3 +10667,645 @@ async fn terminal_external_blob_failure_clears_matching_welcome_observed_only_wh
         "valid resend after cleared matching_welcome_observed MUST still heal cleanly"
     );
 }
+
+/// Regression (Wave 2B review codex #2):
+/// If a crash happens after `Engine::cancel_sibling_recovery_grant` commits
+/// `cancelled = true` in the engine and BEFORE `marmot-app` updates the episode
+/// row (either while still `Granted` with `grant_sent = false` or while still
+/// `Probing`), reopening `AppClient` and running maintenance MUST reconcile the
+/// episode to `Cancelled` without transmitting the unsent grant!
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_between_cancel_grant_and_episode_write_never_transmits_unsent_grant_on_restart() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _dg, mut bob, chat, mut phone_cursor, mut laptop_cursor) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+    let chat_h = chat_h_hex(&devices.phone, &chat);
+    let chat_hex = hex::encode(chat.as_slice());
+
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("cancel-crash-r2"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+    // Phone probes and Laptop sends corroborated Offer; settle into Granted.
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    drive_recovery_round_partitioned(
+        &mut devices.phone,
+        &mut phone_cursor,
+        &mut devices.laptop,
+        &mut laptop_cursor,
+        &devices.relay,
+        &chat_h,
+    )
+    .await;
+    clock.advance_secs(5);
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    assert_eq!(
+        devices
+            .phone
+            .group_recovery_status(&chat)
+            .unwrap()
+            .sibling_recovery
+            .as_ref()
+            .unwrap()
+            .state,
+        SiblingChatRecoveryState::Granted
+    );
+
+    // Part A: Simulate crash after `Engine::cancel_sibling_recovery_grant` with
+    // an UNSENT `Granted` episode (`grant_sent = false`, staged payload present).
+    devices
+        .phone
+        .runtime
+        .cancel_sibling_recovery_grant(&chat)
+        .unwrap();
+    let phone_app_storage = devices
+        .phone_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage();
+    let mut ep = phone_app_storage
+        .sibling_recovery_episode(&chat_hex)
+        .unwrap()
+        .expect("episode exists");
+    ep.phase = storage_sqlite::SiblingRecoveryEpisodePhase::Granted;
+    ep.grant_sent = false;
+    ep.grant_payload_json = Some("{\"v\":1,\"type\":\"grant\",\"dummy\":true}".to_owned());
+    phone_app_storage.put_sibling_recovery_episode(&ep).unwrap();
+    drop(devices.phone);
+
+    let mark_a = published_count(&devices.relay);
+    devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    assert_eq!(
+        published_count(&devices.relay),
+        mark_a,
+        "reopen with cancelled engine grant + unsent Granted episode MUST NOT transmit grant"
+    );
+    assert_eq!(
+        devices
+            .phone
+            .group_recovery_status(&chat)
+            .unwrap()
+            .sibling_recovery
+            .as_ref()
+            .unwrap()
+            .state,
+        SiblingChatRecoveryState::Cancelled,
+        "reopen MUST reconcile unsent Granted episode to Cancelled"
+    );
+
+    // Part B: Same crash when the episode was still in `Probing` before app write:
+    // `try_resume_existing_grant_for_episode` MUST reconcile to `Cancelled` and
+    // publish zero device-group events!
+    let mut ep_b = phone_app_storage
+        .sibling_recovery_episode(&chat_hex)
+        .unwrap()
+        .expect("episode exists");
+    ep_b.phase = storage_sqlite::SiblingRecoveryEpisodePhase::Probing;
+    ep_b.grant_sent = false;
+    ep_b.grant_payload_json = None;
+    phone_app_storage
+        .put_sibling_recovery_episode(&ep_b)
+        .unwrap();
+    drop(devices.phone);
+
+    let mark_b = published_count(&devices.relay);
+    devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    assert_eq!(
+        published_count(&devices.relay),
+        mark_b,
+        "Probing episode with cancelled engine grant MUST NOT transmit grant on resume"
+    );
+    assert_eq!(
+        devices
+            .phone
+            .group_recovery_status(&chat)
+            .unwrap()
+            .sibling_recovery
+            .as_ref()
+            .unwrap()
+            .state,
+        SiblingChatRecoveryState::Cancelled,
+        "Probing episode with cancelled engine grant MUST settle to Cancelled"
+    );
+}
+
+/// Regression (Wave 2B review codex #4):
+/// When an external-tree `recovery_welcome` decrypts cleanly from the local
+/// ratchet-tree blob cache (`CachedBlobLookup::Decrypted`) with zero HTTP
+/// reads and then fails `join_sibling_recovery_welcome` with a non-retryable
+/// error (here tentative Welcome validation because `old_device_key_hash` is
+/// still in the tree), `handle_stashed_sibling_recovery_welcome_v4` MUST delete
+/// the stashed welcome AND clear `matching_welcome_observed` back to `false`
+/// when no other viable delivery survives, while preserving `active_grant` and
+/// its private KeyPackage!
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_external_tree_terminal_join_rejection_clears_matching_welcome_observed() {
+    let clock = ManualSessionClock::from_system_now();
+    let blossom = local_ratchet_tree_blossom();
+    let deployment = MarmotDeployment {
+        new_group_media_endpoints: vec![blossom.url.clone()],
+        ..MarmotDeployment::neutral()
+    };
+    let config = device_group_config(deployment.clone());
+    let link_suite = crate::client::device_group::device_group_founding_ciphersuite(
+        &config.supported_ciphersuites,
+    );
+    let mut devices = phone_and_laptop_with_clock(config, link_suite, Some(clock.clone())).await;
+    devices.laptop_app = devices
+        .laptop_app
+        .with_ratchet_tree_inline_threshold_for_test(1);
+    drop(devices.laptop);
+    devices.laptop = boxed(|| devices.laptop_app.client("alice")).await.unwrap();
+
+    let dg = found_device_group(
+        &mut devices.phone,
+        &mut devices.laptop,
+        devices.link.clone(),
+    )
+    .await;
+    let mut cursor = 0;
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut cursor)).await;
+    boxed(|| devices.laptop.sync()).await.unwrap();
+    let (mut devices, _dg) = tag_linked_devices(devices, dg).await;
+
+    let bob_dir = tempfile::tempdir().unwrap();
+    let bob_acc = AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+    let bob_app = device_group_app_on(&bob_dir, devices.relay.clone(), deployment)
+        .with_session_clock_for_test(clock.clone());
+    let alice_hex = account_id_hex(&devices.phone_app);
+    remember_test_member_inbox(&bob_app, &bob_acc.account_id_hex, "wss://relay.example");
+    remember_test_member_inbox(&bob_app, &alice_hex, "wss://relay.example");
+    remember_test_member_inbox(
+        &devices.phone_app,
+        &bob_acc.account_id_hex,
+        "wss://relay.example",
+    );
+    remember_test_member_inbox(
+        &devices.laptop_app,
+        &bob_acc.account_id_hex,
+        "wss://relay.example",
+    );
+    let mut bob_client = boxed(|| bob_app.client("bob")).await.unwrap();
+    let _ = boxed(|| published_key_package(&mut bob_client, &devices.relay)).await;
+    let mut bob = PeerAccount {
+        _dir: bob_dir,
+        app: bob_app,
+        client: bob_client,
+        account_id_hex: bob_acc.account_id_hex,
+        cursor: published_count(&devices.relay),
+    };
+    let mut phone_cursor = published_count(&devices.relay);
+    let mut laptop_cursor = published_count(&devices.relay);
+    exchange_two_device_private_stock(&mut devices, &mut phone_cursor, &mut laptop_cursor).await;
+
+    let chat = create_chat_with_admin_bob(
+        &mut devices.laptop,
+        "cached-ext-terminal-fail",
+        &bob.account_id_hex,
+    )
+    .await;
+    boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
+    while let Some(fetch) = bob.client.prepare_ratchet_tree_fetch().unwrap() {
+        let out = fetch.run().await;
+        let _ = bob.client.finish_ratchet_tree_fetch(out).await;
+    }
+    converge_two_device_chat_with_bob(
+        &mut devices,
+        &mut bob.client,
+        &chat,
+        &mut phone_cursor,
+        &mut laptop_cursor,
+        &mut bob.cursor,
+        true,
+    )
+    .await;
+    let chat_h = chat_h_hex(&devices.phone, &chat);
+
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("cached-ext-v2"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    drive_recovery_round_partitioned(
+        &mut devices.phone,
+        &mut phone_cursor,
+        &mut devices.laptop,
+        &mut laptop_cursor,
+        &devices.relay,
+        &chat_h,
+    )
+    .await;
+    for _ in 0..3 {
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+    }
+
+    // Pre-cache the valid encrypted ratchet-tree blob on Phone so Phone takes
+    // the immediate `CachedBlobLookup::Decrypted(tree_bytes)` path with zero
+    // HTTP reads from Blossom.
+    let phone_storage = devices.phone_app.account_storage("alice").unwrap();
+    let phone_app_storage = phone_storage.app_storage();
+    {
+        let blobs = blossom.blobs.lock().unwrap();
+        assert!(!blobs.is_empty(), "expected uploaded external ratchet tree");
+        for (sha_hex, bytes) in blobs.iter() {
+            phone_app_storage
+                .put_ratchet_tree_blob(sha_hex, bytes, clock.wall_secs(), 64 * 1024 * 1024)
+                .unwrap();
+        }
+    }
+    blossom.reads.lock().unwrap().clear();
+
+    // Point `active_grant.old_device_key_hash` at Laptop's key hash (which IS
+    // present in the decrypted ratchet tree), so `inspect` returns `Ready` and
+    // marks `matching_welcome_observed = true`, `lookup_cached_decrypted_tree`
+    // returns `Decrypted(tree_bytes)`, and `join_sibling_recovery_welcome`
+    // fails terminally with `InvalidWelcome` (old leaf still in tree)!
+    let mut grant =
+        cgka_traits::storage::SiblingRecoveryGrantStorage::active_sibling_recovery_grant(
+            &phone_storage,
+            &chat,
+        )
+        .unwrap()
+        .expect("active grant exists");
+    grant.old_device_key_hash = grant.coordinator_key_hash;
+    cgka_traits::storage::SiblingRecoveryGrantStorage::put_active_sibling_recovery_grant(
+        &phone_storage,
+        &grant,
+    )
+    .unwrap();
+    drop(devices.phone);
+    devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
+
+    boxed(|| {
+        deliver_excluding_group(
+            &mut devices.phone,
+            &devices.relay,
+            &mut phone_cursor,
+            &chat_h,
+        )
+    })
+    .await;
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+
+    assert!(
+        blossom.reads.lock().unwrap().is_empty(),
+        "cached external tree path must make ZERO Blossom HTTP reads"
+    );
+    assert!(
+        phone_app_storage
+            .list_stashed_sibling_recovery_welcomes()
+            .unwrap()
+            .is_empty(),
+        "terminally rejected cached external-tree welcome must be deleted from stash"
+    );
+    let grant_after = devices
+        .phone
+        .runtime
+        .active_sibling_recovery_grant(&chat)
+        .unwrap()
+        .expect("active grant MUST remain intact after terminal join rejection");
+    assert!(
+        !grant_after.matching_welcome_observed,
+        "terminal join rejection on cached external tree MUST clear matching_welcome_observed"
+    );
+    assert!(
+        cgka_traits::storage::PrivateKeyPackageStorage::issued_private_key_package(
+            &phone_storage,
+            &grant.key_package_ref,
+        )
+        .unwrap()
+        .is_some(),
+        "private KeyPackage MUST stay intact"
+    );
+}
+
+/// Regression (Wave 2B review claude #3 + #7):
+/// - Part A (claude #7): Withdrawing a late `AwaitingConfirmation` offer on a
+///   cancelled grant MUST restore the episode to `Cancelled`, NEVER `Granted`.
+/// - Part B (claude #3): A `try_resume_existing_grant_for_episode` error on one
+///   group MUST NOT abort `drive_requester_sibling_recovery` for other groups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_late_offer_withdrawal_restores_cancelled_and_resume_error_isolates_later_episodes()
+ {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, dg, mut bob, chat_a, mut phone_cursor, mut laptop_cursor) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+    let chat_a_h = chat_h_hex(&devices.phone, &chat_a);
+
+    // Part A: Phone probes -> AwaitingGrantConfirmation -> confirms -> cancels
+    // -> Laptop's late recovery_welcome arrives -> lands in AwaitingConfirmation
+    // -> withdraw carrier -> reopen -> episode MUST restore to Cancelled!
+    boxed(|| {
+        devices
+            .laptop
+            .update_group_profile(&chat_a, Some("cancel-withdraw-a"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat_a))
+        .await
+        .unwrap();
+    drive_recovery_round_partitioned(
+        &mut devices.phone,
+        &mut phone_cursor,
+        &mut devices.laptop,
+        &mut laptop_cursor,
+        &devices.relay,
+        &chat_a_h,
+    )
+    .await;
+    assert_eq!(
+        devices
+            .phone
+            .group_recovery_status(&chat_a)
+            .unwrap()
+            .sibling_recovery
+            .as_ref()
+            .unwrap()
+            .state,
+        SiblingChatRecoveryState::AwaitingGrantConfirmation
+    );
+    boxed(|| devices.phone.confirm_sibling_chat_resync(&chat_a))
+        .await
+        .unwrap();
+    // Deliver Grant to Laptop before Phone cancels so Laptop sends a late Welcome.
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.phone.cancel_sibling_chat_resync(&chat_a))
+        .await
+        .unwrap();
+    assert_eq!(
+        devices
+            .phone
+            .group_recovery_status(&chat_a)
+            .unwrap()
+            .sibling_recovery
+            .as_ref()
+            .unwrap()
+            .state,
+        SiblingChatRecoveryState::Cancelled
+    );
+    // Laptop finishes and sends the late recovery_welcome; deliver to Phone.
+    for _ in 0..3 {
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+    }
+    boxed(|| {
+        deliver_excluding_group(
+            &mut devices.phone,
+            &devices.relay,
+            &mut phone_cursor,
+            &chat_a_h,
+        )
+    })
+    .await;
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    let st_late = devices.phone.group_recovery_status(&chat_a).unwrap();
+    assert_eq!(
+        st_late.sibling_recovery.as_ref().unwrap().state,
+        SiblingChatRecoveryState::AwaitingConfirmation
+    );
+    let late_offer_id =
+        MessageId::new(hex::decode(&st_late.rejoin_invitations[0].welcome_id_hex).unwrap());
+
+    // Mark the carrier EpochInvalidated and reopen Phone -> MUST restore Cancelled!
+    let phone_account = devices.phone_app.account_storage("alice").unwrap();
+    let carrier_id = cgka_traits::MessageStorage::list_messages_in_states(
+        &phone_account,
+        &dg,
+        &[cgka_traits::MessageState::Processed],
+        cgka_traits::EpochId(0),
+    )
+    .unwrap()
+    .into_iter()
+    .map(|rec| rec.id)
+    .find(|id| marmot_session::sibling_recovery_welcome_id(id) == late_offer_id)
+    .expect("carrier message id");
+    let mut rec = cgka_traits::MessageStorage::get_message(&phone_account, &carrier_id).unwrap();
+    rec.state = cgka_traits::MessageState::EpochInvalidated;
+    cgka_traits::MessageStorage::put_message(&phone_account, &rec).unwrap();
+    drop(devices.phone);
+
+    devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
+    let st_after_withdraw = devices.phone.group_recovery_status(&chat_a).unwrap();
+    assert!(st_after_withdraw.rejoin_invitations.is_empty());
+    assert_eq!(
+        st_after_withdraw.sibling_recovery.as_ref().unwrap().state,
+        SiblingChatRecoveryState::Cancelled,
+        "withdrawing late offer on cancelled grant MUST restore Cancelled, not Granted"
+    );
+
+    // Part B: Create two fresh chats (`chat_bad` and `chat_ok`) where `chat_bad`
+    // has a Probing episode + uncancelled active grant on a `Leaving` group (so
+    // `try_resume_existing_grant_for_episode` errors), while `chat_ok` has a
+    // valid Probing episode ready to settle into `Granted`. Running maintenance
+    // MUST isolate `chat_bad`'s error and still advance `chat_ok` to `Granted`!
+    let chat_bad =
+        create_chat_with_admin_bob(&mut devices.laptop, "resume-err-bad", &bob.account_id_hex)
+            .await;
+    let chat_ok =
+        create_chat_with_admin_bob(&mut devices.laptop, "resume-err-ok", &bob.account_id_hex).await;
+    boxed(|| deliver_new(&mut bob.client, &devices.relay, &mut bob.cursor)).await;
+    converge_two_device_chat_with_bob(
+        &mut devices,
+        &mut bob.client,
+        &chat_bad,
+        &mut phone_cursor,
+        &mut laptop_cursor,
+        &mut bob.cursor,
+        false,
+    )
+    .await;
+    converge_two_device_chat_with_bob(
+        &mut devices,
+        &mut bob.client,
+        &chat_ok,
+        &mut phone_cursor,
+        &mut laptop_cursor,
+        &mut bob.cursor,
+        false,
+    )
+    .await;
+    let chat_bad_h = chat_h_hex(&devices.phone, &chat_bad);
+    let chat_ok_h = chat_h_hex(&devices.phone, &chat_ok);
+    let chat_bad_hex = hex::encode(chat_bad.as_slice());
+
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat_bad, Some("bad-v2"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+    // Drive `chat_bad` to Granted, then rewind its episode to Probing AND mark
+    // `chat_bad` removed in storage so `resume_sibling_recovery_grant` errors.
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat_bad))
+        .await
+        .unwrap();
+    drive_recovery_round_partitioned(
+        &mut devices.phone,
+        &mut phone_cursor,
+        &mut devices.laptop,
+        &mut laptop_cursor,
+        &devices.relay,
+        &chat_bad_h,
+    )
+    .await;
+    clock.advance_secs(5);
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    assert_eq!(
+        devices
+            .phone
+            .group_recovery_status(&chat_bad)
+            .unwrap()
+            .sibling_recovery
+            .as_ref()
+            .unwrap()
+            .state,
+        SiblingChatRecoveryState::Granted
+    );
+    let phone_app_storage = phone_account.app_storage();
+    let mut bad_ep = phone_app_storage
+        .sibling_recovery_episode(&chat_bad_hex)
+        .unwrap()
+        .expect("bad episode");
+    bad_ep.phase = storage_sqlite::SiblingRecoveryEpisodePhase::Probing;
+    bad_ep.grant_sent = false;
+    bad_ep.grant_payload_json = None;
+    phone_app_storage
+        .put_sibling_recovery_episode(&bad_ep)
+        .unwrap();
+    // Mark `chat_bad` removed so `requester_eligible_group` fails inside
+    // `resume_sibling_recovery_grant`.
+    let mut bad_rec = phone_account.get_group(&chat_bad).unwrap();
+    bad_rec.removed = true;
+    phone_account.put_group(&bad_rec).unwrap();
+    drop(devices.phone);
+    devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
+
+    // Advance `chat_ok` on Bob + Laptop (while Phone stays partitioned from
+    // `chat_ok`), then probe `chat_ok`, collect Laptop's corroborated offer,
+    // and advance past settle window: `run_due_maintenance` MUST isolate
+    // `chat_bad`'s resume error and still advance `chat_ok` to `Granted`!
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat_ok, Some("ok-v2"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat_ok))
+        .await
+        .unwrap();
+    drive_recovery_round_partitioned(
+        &mut devices.phone,
+        &mut phone_cursor,
+        &mut devices.laptop,
+        &mut laptop_cursor,
+        &devices.relay,
+        &chat_ok_h,
+    )
+    .await;
+    clock.advance_secs(5);
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    assert_eq!(
+        devices
+            .phone
+            .group_recovery_status(&chat_ok)
+            .unwrap()
+            .sibling_recovery
+            .as_ref()
+            .unwrap()
+            .state,
+        SiblingChatRecoveryState::Granted,
+        "resume error on chat_bad MUST NOT starve chat_ok from advancing to Granted"
+    );
+}
+
+/// Regression (Wave 2B review claude #6):
+/// Exercise `MarmotAppRuntime::confirm_sibling_chat_resync` and
+/// `MarmotAppRuntime::cancel_sibling_chat_resync` end-to-end through the
+/// `MarmotAppRuntime` worker dispatch path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_confirm_and_cancel_sibling_chat_resync_dispatch_through_worker() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _dg, _bob, chat, mut phone_cursor, mut laptop_cursor) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+    let chat_h = chat_h_hex(&devices.phone, &chat);
+
+    boxed(|| {
+        devices
+            .laptop
+            .update_group_profile(&chat, Some("runtime-dispatch-r2"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    drive_recovery_round_partitioned(
+        &mut devices.phone,
+        &mut phone_cursor,
+        &mut devices.laptop,
+        &mut laptop_cursor,
+        &devices.relay,
+        &chat_h,
+    )
+    .await;
+    assert_eq!(
+        devices
+            .phone
+            .group_recovery_status(&chat)
+            .unwrap()
+            .sibling_recovery
+            .as_ref()
+            .unwrap()
+            .state,
+        SiblingChatRecoveryState::AwaitingGrantConfirmation
+    );
+    drop(devices.phone);
+
+    let runtime = MarmotAppRuntime::new(devices.phone_app.clone());
+    let confirmed = runtime
+        .confirm_sibling_chat_resync("alice", &chat)
+        .await
+        .unwrap();
+    assert_eq!(
+        confirmed.sibling_recovery.as_ref().unwrap().state,
+        SiblingChatRecoveryState::Granted,
+        "MarmotAppRuntime::confirm_sibling_chat_resync must dispatch through worker to Granted"
+    );
+
+    let cancelled = runtime
+        .cancel_sibling_chat_resync("alice", &chat)
+        .await
+        .unwrap();
+    assert_eq!(
+        cancelled.sibling_recovery.as_ref().unwrap().state,
+        SiblingChatRecoveryState::Cancelled,
+        "MarmotAppRuntime::cancel_sibling_chat_resync must dispatch through worker to Cancelled"
+    );
+
+    runtime.shutdown_and_close().await.unwrap();
+}

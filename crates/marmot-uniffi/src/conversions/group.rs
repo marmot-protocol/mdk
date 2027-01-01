@@ -2099,12 +2099,20 @@ mod group_state_tests {
                 SiblingChatRecoveryStateFfi::Probing,
             ),
             (
+                marmot_app::SiblingChatRecoveryState::AwaitingGrantConfirmation,
+                SiblingChatRecoveryStateFfi::AwaitingConfirmation,
+            ),
+            (
                 marmot_app::SiblingChatRecoveryState::Granted,
                 SiblingChatRecoveryStateFfi::Granted,
             ),
             (
                 marmot_app::SiblingChatRecoveryState::AwaitingConfirmation,
                 SiblingChatRecoveryStateFfi::AwaitingConfirmation,
+            ),
+            (
+                marmot_app::SiblingChatRecoveryState::Cancelled,
+                SiblingChatRecoveryStateFfi::Failed,
             ),
             (
                 marmot_app::SiblingChatRecoveryState::Healed,

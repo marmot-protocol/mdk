@@ -2737,12 +2737,17 @@ impl<S: StorageProvider> Engine<S> {
     /// Whether the durable device-group carrier recorded on a stored
     /// `SIBLING_RECOVERY_WELCOME_SOURCE` rejoin offer is still `Processed`
     /// (not withdrawn by device-group branch selection).
+    ///
+    /// Legacy stored offers without a recorded `carrier_message_id` cannot
+    /// prove their carrier was not withdrawn and fail closed (`Ok(false)`) so
+    /// their delivery wrapper is retired delivery-only while keeping the
+    /// active grant and private KeyPackage intact for a valid resend.
     pub(crate) fn stored_sibling_recovery_offer_carrier_active(
         &self,
         offer: &StoredSiblingRecoveryOffer,
     ) -> Result<bool, EngineError> {
         let Some(carrier_id) = offer.carrier_message_id.as_ref() else {
-            return Ok(true);
+            return Ok(false);
         };
         match self.storage.get_message(carrier_id) {
             Ok(rec) => Ok(rec.state == MessageState::Processed),
@@ -3459,17 +3464,42 @@ impl<S: StorageProvider> Engine<S> {
             let welcome_id = candidate.message_id.clone();
             let checked = self.rejoin_offers(vec![candidate]);
             if checked.every_offer_read && checked.offers.is_empty() {
-                self.retire_expired_rejoin_offer(&welcome_id)?;
-                // If an offer expired on `ratchet_tree.available_until` while
-                // covered, discard the active grant so Outcome (3) resolves.
-                if let Ok(offer) = StoredSiblingRecoveryOffer::decode(&welcome.payload)
-                    && (now >= offer.kp_not_after
+                let decoded_offer = StoredSiblingRecoveryOffer::decode(&welcome.payload).ok();
+                let offer_expired = decoded_offer.as_ref().is_some_and(|offer| {
+                    now >= offer.kp_not_after
                         || offer
                             .ratchet_tree
                             .as_ref()
-                            .is_some_and(|rt| now >= rt.available_until))
-                {
-                    let _ = self.discard_sibling_recovery_grant(&group_id)?;
+                            .is_some_and(|rt| now >= rt.available_until)
+                });
+                let active_grant_live = decoded_offer.as_ref().is_some_and(|offer| {
+                    self.active_sibling_recovery_grant(&group_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|grant| {
+                            grant.request_id == offer.request_id && now < grant.kp_not_after
+                        })
+                });
+                let carrier_inactive = match decoded_offer.as_ref() {
+                    Some(offer) => match self.stored_sibling_recovery_offer_carrier_active(offer) {
+                        Ok(active) => !active,
+                        Err(_) => continue,
+                    },
+                    None => false,
+                };
+                if !offer_expired && active_grant_live && carrier_inactive {
+                    // Withdrawn carrier (or unverifiable legacy v3 wrapper)
+                    // while the active grant is still live: retire ONLY the
+                    // delivery wrapper so the private KeyPackage stays intact
+                    // for a valid resend (`marmot#574`).
+                    self.reject_rejoin_offer_delivery_only(&welcome_id)?;
+                } else {
+                    self.retire_expired_rejoin_offer(&welcome_id)?;
+                    // If an offer expired on `ratchet_tree.available_until` while
+                    // covered, discard the active grant so Outcome (3) resolves.
+                    if offer_expired {
+                        let _ = self.discard_sibling_recovery_grant(&group_id)?;
+                    }
                 }
                 if !retired_groups.contains(&group_id) {
                     retired_groups.push(group_id);
@@ -3605,11 +3635,13 @@ impl<S: StorageProvider> Engine<S> {
         grant: &ActiveSiblingRecoveryGrant,
         live_token: [u8; 32],
     ) -> Result<Vec<u8>, EngineError> {
-        let recorded_carrier = self
-            .storage
-            .get_message(carrier_message_id)
-            .ok()
-            .map(|_| carrier_message_id.clone());
+        // Verify the device-group carrier lookup does not silently swallow a
+        // storage read error, and always bind the offer to its carrier id so
+        // restart/confirmation checks verify the carrier was not withdrawn.
+        let recorded_carrier = match self.storage.get_message(carrier_message_id) {
+            Ok(_) | Err(StorageError::NotFound) => Some(carrier_message_id.clone()),
+            Err(error) => return Err(error.into()),
+        };
         StoredSiblingRecoveryOffer {
             version: StoredSiblingRecoveryOffer::VERSION,
             group_id: grant.group_id.clone(),

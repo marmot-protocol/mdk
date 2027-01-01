@@ -2956,11 +2956,16 @@ mod tests {
 
         for (state, expected) in [
             (SiblingChatRecoveryState::Probing, "probing"),
+            (
+                SiblingChatRecoveryState::AwaitingGrantConfirmation,
+                "awaiting_grant_confirmation",
+            ),
             (SiblingChatRecoveryState::Granted, "granted"),
             (
                 SiblingChatRecoveryState::AwaitingConfirmation,
                 "awaiting_confirmation",
             ),
+            (SiblingChatRecoveryState::Cancelled, "cancelled"),
             (SiblingChatRecoveryState::Healed, "healed"),
             (
                 SiblingChatRecoveryState::AlreadyConverged,
