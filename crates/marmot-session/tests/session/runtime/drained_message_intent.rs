@@ -58,23 +58,29 @@ fn queued(runtime: &FloorRuntime, fixture: &FloorFixture) -> bool {
         .unwrap()
 }
 
-/// A first attempt no relay received leaves the intent queued and named by
-/// the stored fanout. The retry resolves it: accepted, or refused for good.
-/// Either way the intent retires with that pass, and the next drain prepares
-/// nothing.
+/// A first attempt no relay answered leaves the intent queued and named by
+/// the stored fanout. The retry resolves it: accepted, or refused for good,
+/// also when the relay may have received the first attempt or an earlier send
+/// of the same call. Either way the intent retires with that pass, and the
+/// next drain prepares nothing.
 #[tokio::test]
 async fn a_drained_message_retried_to_an_answer_is_prepared_once() {
-    for (name, refused) in [
-        ("drained-retry-accepted", false),
-        ("drained-retry-refused", true),
+    type Answer = fn(&TransportEndpoint) -> TransportEndpointFailure;
+    let refused_after_timeout: Answer = |relay| TransportEndpointFailure {
+        kind: TransportEndpointFailureKind::PossiblyExposed,
+        ..blocked(relay)
+    };
+    for (name, first_answer, refusal) in [
+        ("drained-retry-accepted", unreachable as Answer, None),
+        ("drained-retry-refused", unreachable, Some(blocked as Answer)),
+        ("drained-timeout-refused", timed_out, Some(blocked)),
+        ("drained-refused-in-call", timed_out, Some(refused_after_timeout)),
     ] {
         let relay = TransportEndpoint(format!("wss://{name}.example"));
         let (fixture, alice) = FloorFixture::new(name, &[&relay]).await;
         let adapter = RecordingAdapter::default();
-        let mut answers = vec![unreachable(&relay)];
-        if refused {
-            answers.push(blocked(&relay));
-        }
+        let mut answers = vec![first_answer(&relay)];
+        answers.extend(refusal.map(|refusal| refusal(&relay)));
         adapter.script_failures(relay.clone(), answers);
         let mut runtime = fixture.runtime(alice, &adapter);
         let app_id = queue_message(&mut runtime, &fixture, b"queued").await;
@@ -91,7 +97,7 @@ async fn a_drained_message_retried_to_an_answer_is_prepared_once() {
         fixture.wall.set(fixture.wall.now().0 + HOUR);
         let answer = runtime.advance_convergence(&fixture.group_id).await.unwrap();
         assert_replayed_once(&adapter, &first);
-        if refused {
+        if refusal.is_some() {
             assert!(answer.published_app_messages.is_empty());
             assert_eq!(answer.failed_app_messages, [marmot_session::FailedApplicationMessage {
                 group_id: fixture.group_id.clone(),

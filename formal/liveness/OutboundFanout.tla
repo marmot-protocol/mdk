@@ -93,7 +93,8 @@ RelayFailAmbiguous(r) ==
 (* Foreground relay r definitively refuses the event (non-size TerminalRejected).
    Matches OutboundFanout::record_target_failure: once exposed[r] is set, only a
    confirmed commit's size refusal ends an exposed target Failed; other refusals
-   keep PossiblyExposed. *)
+   keep PossiblyExposed. The model covers commits only: an application message
+   has no MLS state to roll back, so there any definitive refusal ends it. *)
 RelayFailTerminal(r) ==
     /\ Live
     /\ inFlight[r] = "Foreground"
