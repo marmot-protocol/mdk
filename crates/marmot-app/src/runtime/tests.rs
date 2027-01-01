@@ -11631,10 +11631,9 @@ async fn paused_reconnect_defers_fresh_key_package_preparation_but_retries_prepa
         .unwrap();
     drop(alice_client);
 
-    let alice_runtime = MarmotAppRuntime::new(alice_app.clone());
-    alice_runtime.reconcile_accounts().await.unwrap();
-    alice_runtime.pause_maintenance("alice").await.unwrap();
-
+    // Downgrade `generation_revision` before starting the account worker so no
+    // background read-state publish can race this raw storage write against
+    // the read-state oracle (`mdk#5372`).
     let alice_storage = alice_app.account_storage("alice").unwrap();
     let mut lifecycle = alice_storage
         .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
@@ -11645,6 +11644,51 @@ async fn paused_reconnect_defers_fresh_key_package_preparation_but_retries_prepa
     alice_storage
         .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
         .unwrap();
+
+    // Hold startup sync until `PauseMaintenance` is deferred into the worker's
+    // startup command FIFO, so the biased worker loop pauses maintenance before
+    // initial startup catch-up calls `finish_client_open_network_maintenance`.
+    let alice_runtime = MarmotAppRuntime::new(alice_app.clone());
+    let startup_barrier = Arc::new(tokio::sync::Barrier::new(2));
+    alice_runtime
+        .shared_services()
+        .set_next_startup_sync_barrier(startup_barrier.clone());
+    alice_runtime.reconcile_accounts().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), startup_barrier.wait())
+        .await
+        .expect("worker reaches startup sync");
+    let commands = alice_runtime
+        .accounts()
+        .worker_commands("alice")
+        .await
+        .unwrap();
+    let (pause_tx, pause_rx) = oneshot::channel();
+    commands
+        .send(MaintenanceCommand::PauseMaintenance { respond: pause_tx }.into())
+        .await
+        .unwrap();
+    crate::worker_fences::startup_sync_took_queued_commands(&alice_runtime, "alice")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), startup_barrier.wait())
+        .await
+        .expect("worker releases startup sync");
+    tokio::time::timeout(Duration::from_secs(5), pause_rx)
+        .await
+        .expect("pause_maintenance answered after releasing startup sync")
+        .expect("pause_maintenance channel stays open")
+        .unwrap();
+    crate::worker_fences::worker_startup_finished(&alice_runtime, "alice")
+        .await
+        .unwrap();
+    let after_paused_startup = alice_storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .expect("alice lifecycle after paused startup");
+    assert_eq!(
+        after_paused_startup.generation_revision, 0,
+        "paused startup must not run a fresh generator upgrade before reconnect"
+    );
 
     trigger_worker_reconnect(&alice_runtime, &alice.account_id_hex).await;
     let during_pause = alice_storage
