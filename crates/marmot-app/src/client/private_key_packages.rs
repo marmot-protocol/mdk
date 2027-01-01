@@ -1285,13 +1285,34 @@ impl AppClient {
         if batch.is_empty() {
             self.sibling_welcome_retirement_cursor = None;
         }
+        let account_storage = self.account_storage()?;
         let mut retained = Vec::new();
         for (id, carrier) in batch {
             self.sibling_welcome_retirement_cursor = Some(id.clone());
-            if self.runtime.sibling_welcome_resend_has_ended(
-                &MessageId::new(id.clone()),
-                Timestamp(self.wall_now_seconds()),
-            )? {
+            let original_id = MessageId::new(id.clone());
+            let is_recovery = matches!(
+                cgka_traits::storage::MessageStorage::get_message(&account_storage, &original_id)
+                    .ok()
+                    .and_then(|record| cgka_traits::message::StoredMessagePayload::decode(
+                        &record.payload
+                    )
+                    .ok()),
+                Some(
+                    cgka_traits::message::StoredMessagePayload::OutboundSiblingRecoveryWelcome { .. }
+                )
+            );
+            let ended = if is_recovery {
+                self.runtime.sibling_recovery_welcome_resend_has_ended(
+                    &original_id,
+                    Timestamp(self.wall_now_seconds()),
+                )?
+            } else {
+                self.runtime.sibling_welcome_resend_has_ended(
+                    &original_id,
+                    Timestamp(self.wall_now_seconds()),
+                )?
+            };
+            if ended {
                 storage.delete_sibling_welcome_resend(&id)?;
             } else {
                 retained.push((id, carrier));
@@ -1340,18 +1361,36 @@ impl AppClient {
             use cgka_traits::message::{MessageState, StoredMessagePayload};
             use cgka_traits::storage::{MessageStorage as _, StorageError};
             let original_id = MessageId::new(id.clone());
-            let target = match account_storage.get_message(&original_id) {
+            let (is_recovery, target) = match account_storage.get_message(&original_id) {
                 Ok(record) if record.state != MessageState::Failed => {
                     match StoredMessagePayload::decode(&record.payload) {
-                        Ok(StoredMessagePayload::OutboundSiblingWelcome { welcome, .. }) => {
+                        Ok(StoredMessagePayload::OutboundSiblingWelcome { welcome, .. }) => (
+                            false,
                             SiblingWelcome::decode(&welcome)
                                 .ok()
-                                .map(|welcome| welcome.to)
-                        }
-                        _ => None, // The engine retains its existing terminal/decode handling.
+                                .map(|welcome| welcome.to),
+                        ),
+                        Ok(StoredMessagePayload::OutboundSiblingRecoveryWelcome {
+                            recovery_welcome,
+                            ..
+                        }) => (
+                            true,
+                            std::str::from_utf8(&recovery_welcome)
+                                .ok()
+                                .and_then(|s| {
+                                    marmot_session::SiblingRecoveryMessage::decode(s).ok()
+                                })
+                                .and_then(|msg| match msg {
+                                    marmot_session::SiblingRecoveryMessage::RecoveryWelcome(rw) => {
+                                        Some(rw.to)
+                                    }
+                                    _ => None,
+                                }),
+                        ),
+                        _ => (false, None), // The engine retains its existing terminal/decode handling.
                     }
                 }
-                Ok(_) | Err(StorageError::NotFound) => None,
+                Ok(_) | Err(StorageError::NotFound) => (false, None),
                 Err(error) => return Err(error.into()),
             };
             if let Some(entry) = target.and_then(|slot| exchange.roster.devices.get(&slot))
@@ -1363,10 +1402,16 @@ impl AppClient {
                 && !exchange.roster.devices.contains_key(&target)
             {
                 // Expiry/origin retirement still precedes a temporary hold.
-                if self
-                    .runtime
-                    .sibling_welcome_resend_has_ended(&original_id, Timestamp(now_ms / 1_000))?
-                {
+                let ended = if is_recovery {
+                    self.runtime.sibling_recovery_welcome_resend_has_ended(
+                        &original_id,
+                        Timestamp(now_ms / 1_000),
+                    )?
+                } else {
+                    self.runtime
+                        .sibling_welcome_resend_has_ended(&original_id, Timestamp(now_ms / 1_000))?
+                };
+                if ended {
                     storage.delete_sibling_welcome_resend(id)?;
                     continue;
                 }
@@ -1377,17 +1422,31 @@ impl AppClient {
                     continue;
                 }
             }
-            match self.runtime.rearm_sibling_welcome(
-                &original_id,
-                carrier,
-                Timestamp(now_ms / 1_000),
-                &exchange.roster,
-            )? {
+            let outcome = if is_recovery {
+                self.runtime.rearm_sibling_recovery_welcome(
+                    &original_id,
+                    carrier,
+                    Timestamp(now_ms / 1_000),
+                    &exchange.roster,
+                )?
+            } else {
+                self.runtime.rearm_sibling_welcome(
+                    &original_id,
+                    carrier,
+                    Timestamp(now_ms / 1_000),
+                    &exchange.roster,
+                )?
+            };
+            match outcome {
                 marmot_session::SiblingWelcomeResendOutcome::Complete => {
                     storage.delete_sibling_welcome_resend(id)?;
                 }
-                marmot_session::SiblingWelcomeResendOutcome::Held
-                | marmot_session::SiblingWelcomeResendOutcome::Rearmed => {}
+                marmot_session::SiblingWelcomeResendOutcome::Rearmed => {
+                    if is_recovery {
+                        self.device_group_work_changed = true;
+                    }
+                }
+                marmot_session::SiblingWelcomeResendOutcome::Held => {}
             }
         }
         let excluded = self.excluded_sibling_slots(&exchange)?;

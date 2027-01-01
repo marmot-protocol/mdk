@@ -146,6 +146,7 @@ where
     async fn stage_external_sibling_recovery_grant(
         &mut self,
         target: SiblingRecoveryStageTarget<'_>,
+        device_group_id: Option<&GroupId>,
         endpoints: &[String],
         allow_inline_fallback: bool,
     ) -> AccountResult<StagedExternalOutcome> {
@@ -201,6 +202,29 @@ where
                     self.note_ratchet_tree_custody_changed();
                     return Err(error.into());
                 }
+                // `marmot#574` pre-publish deliverability: validate the final
+                // external `recovery_welcome` envelope (including its attached
+                // `ratchet_tree` locators) against device-group relay limits
+                // and the 256 KiB body cap BEFORE publishing the Commit. If it
+                // still cannot fit, roll back (condemning the uploaded blob) so
+                // the requester's old leaf remains intact.
+                if let Some(json_bytes) = self.session.staged_sibling_recovery_welcome_bytes(
+                    target.group_id,
+                    &ext_commit_id,
+                    self.wall_clock.now(),
+                )? {
+                    let raw_equiv = json_bytes.saturating_mul(3) / 4;
+                    let (_, relay_oversized, _) = self
+                        .evaluate_sibling_welcome_delivery_details(device_group_id, raw_equiv)
+                        .await;
+                    if relay_oversized || json_bytes > MAX_SIBLING_RECOVERY_BODY_BYTES {
+                        self.forget_sealing_commit(ext_pending);
+                        let rb = self.session.publish_failed(ext_pending).await?;
+                        let _ = self.publish_session_effects(rb).await;
+                        self.note_ratchet_tree_custody_changed();
+                        return Ok(StagedExternalOutcome::Undeliverable);
+                    }
+                }
                 self.forget_sealing_commit(ext_pending);
                 self.note_ratchet_tree_custody_changed();
                 Ok(StagedExternalOutcome::Ready {
@@ -230,11 +254,13 @@ where
                         Ok(StagedExternalOutcome::Ineligible(reason))
                     }
                     SessionSiblingRecoveryStageOutcome::Staged(inline_effects) => {
-                        let commit_id = inline_effects
+                        let (commit_id, inline_pending) = inline_effects
                             .publish
                             .iter()
                             .find_map(|work| match work {
-                                PublishWork::GroupEvolution { msg, .. } => Some(msg.id.clone()),
+                                PublishWork::GroupEvolution { msg, pending, .. } => {
+                                    Some((msg.id.clone(), *pending))
+                                }
                                 _ => None,
                             })
                             .ok_or_else(|| {
@@ -242,6 +268,26 @@ where
                                     "inline fallback sibling recovery missing evolution".into(),
                                 )
                             })?;
+                        if let Some(json_bytes) =
+                            self.session.staged_sibling_recovery_welcome_bytes(
+                                target.group_id,
+                                &commit_id,
+                                self.wall_clock.now(),
+                            )?
+                        {
+                            let raw_equiv = json_bytes.saturating_mul(3) / 4;
+                            let (_, relay_oversized, _) = self
+                                .evaluate_sibling_welcome_delivery_details(
+                                    device_group_id,
+                                    raw_equiv,
+                                )
+                                .await;
+                            if relay_oversized || json_bytes > MAX_SIBLING_RECOVERY_BODY_BYTES {
+                                let rb = self.session.publish_failed(inline_pending).await?;
+                                let _ = self.publish_session_effects(rb).await;
+                                return Ok(StagedExternalOutcome::Undeliverable);
+                            }
+                        }
                         Ok(StagedExternalOutcome::Ready {
                             commit_id,
                             effects: *inline_effects,
@@ -318,6 +364,7 @@ where
             if needs_external_tree || exceeds_envelope_cap {
                 self.stage_external_sibling_recovery_grant(
                     target,
+                    device_group_id,
                     endpoints,
                     inline_explicitly_admitted && !exceeds_envelope_cap,
                 )
@@ -432,7 +479,12 @@ where
                 ) {
                     if let Some(endpoints) = external_endpoints {
                         return self
-                            .stage_external_sibling_recovery_grant(target, endpoints, false)
+                            .stage_external_sibling_recovery_grant(
+                                target,
+                                device_group_id,
+                                endpoints,
+                                false,
+                            )
                             .await;
                     }
                     // Oversized inline `recovery_welcome` and external tree
@@ -463,10 +515,11 @@ where
             )
             .into());
         };
-        if let Some(json_bytes) = self
-            .session
-            .staged_sibling_recovery_welcome_bytes(target.group_id, &commit_id)?
-        {
+        if let Some(json_bytes) = self.session.staged_sibling_recovery_welcome_bytes(
+            target.group_id,
+            &commit_id,
+            self.wall_clock.now(),
+        )? {
             let raw_equiv = json_bytes.saturating_mul(3) / 4;
             let (needs_external_tree, relay_oversized, inline_explicitly_admitted) = self
                 .evaluate_sibling_welcome_delivery_details(device_group_id, raw_equiv)
@@ -479,6 +532,7 @@ where
                     return self
                         .stage_external_sibling_recovery_grant(
                             target,
+                            device_group_id,
                             endpoints,
                             inline_explicitly_admitted && !relay_oversized && !exceeds_body_cap,
                         )

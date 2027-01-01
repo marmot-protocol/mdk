@@ -2941,6 +2941,7 @@ impl AccountDeviceSession {
         &self,
         group_id: &GroupId,
         commit_id: &MessageId,
+        now: Timestamp,
     ) -> SessionResult<Option<usize>> {
         let rows = self.storage.list_messages_in_states(
             group_id,
@@ -2955,6 +2956,29 @@ impl AccountDeviceSession {
             }) = cgka_traits::message::StoredMessagePayload::decode(&row.payload)
                 && &origin_commit_id == commit_id
             {
+                if let Some(blob) =
+                    cgka_traits::RatchetTreeCustodyStorage::find_outbound_ratchet_tree_blob_by_commit(
+                        &self.storage,
+                        group_id,
+                        commit_id,
+                    )?
+                    && !blob.locators.is_empty()
+                    && let Ok(recovery_json) = std::str::from_utf8(&recovery_welcome)
+                    && let Ok(mut decoded) =
+                        cgka_engine::SiblingRecoveryMessage::decode(recovery_json)
+                    && let cgka_engine::SiblingRecoveryMessage::RecoveryWelcome(ref mut rw) =
+                        decoded
+                {
+                    let until = now.0.saturating_add(
+                        cgka_traits::ratchet_tree_reference::RatchetTreeCustodyPolicy::default()
+                            .retention_secs,
+                    );
+                    rw.ratchet_tree = Some(blob.to_reference(until).map_err(|error| {
+                        SessionError::Engine(cgka_traits::error::EngineError::Backend(error.into()))
+                    })?);
+                    let encoded = decoded.encode().map_err(SessionError::Engine)?;
+                    return Ok(Some(encoded.len()));
+                }
                 return Ok(Some(recovery_welcome.len()));
             }
         }

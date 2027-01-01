@@ -874,4 +874,146 @@ mod sibling_recovery_runtime_tests {
             "uploaded ratchet-tree blob MUST be condemned when abandoned before publish"
         );
     }
+
+    struct StaticOkUploader;
+
+    #[async_trait]
+    impl RatchetTreeBlobUploader for StaticOkUploader {
+        fn deployment_upload_endpoints(&self) -> Vec<String> {
+            vec![SR_BLOSSOM.to_owned()]
+        }
+
+        fn upload_endpoint_allowed(&self, _endpoint: &str) -> bool {
+            true
+        }
+
+        async fn upload_blob(
+            &self,
+            server: &str,
+            _payload: &[u8],
+            blob_sha256: &[u8; 32],
+            _upload_secret_key: &[u8; 32],
+        ) -> Result<RatchetTreeLocator, RatchetTreeBlobUploadError> {
+            RatchetTreeLocator::canonical_blossom_v1(server, blob_sha256)
+                .map_err(RatchetTreeBlobUploadError::new)
+        }
+
+        fn note_custody_changed(&self) {}
+    }
+
+    #[tokio::test]
+    async fn sibling_recovery_external_upload_exceeding_device_group_limit_rolls_back_and_condemns_blob()
+    {
+        let dir = relaxed_storage_dir().unwrap();
+        let start_secs = sr_now_secs();
+        let wall = Arc::new(TestWallClock::new(start_secs));
+        let conv = Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+            0,
+            start_secs * 1000,
+        ));
+        let (_alice, mut phone, mut laptop, _carol, chat_gid, dg) =
+            setup_tagged_pair_and_chat(&dir, wall.clone(), conv.clone(), true, false).await;
+
+        let coord_slot = sr_slot(&phone);
+        let req_slot = sr_slot(&laptop);
+        let roster = sr_roster(&phone, &dg);
+        let req_id = [0x44; 32];
+        let exp = start_secs + 600;
+        let (SiblingRecoveryMessage::Probe(probe), tok, _old_kh) = laptop
+            .runtime
+            .build_sibling_recovery_probe(&chat_gid, req_id, exp)
+            .unwrap()
+        else {
+            panic!("expected probe");
+        };
+        let SiblingRecoveryProbeEvaluation::Eligible {
+            coordinator_key_hash,
+            corroborated_by_other_account,
+            ..
+        } = phone
+            .runtime
+            .evaluate_sibling_recovery_probe(&chat_gid, &roster, req_slot, &probe)
+            .unwrap()
+        else {
+            panic!("expected eligible");
+        };
+        let (kp, _kp_ref) = laptop
+            .runtime
+            .issue_sibling_recovery_key_package(&chat_gid, &coord_slot, true)
+            .unwrap();
+        let SiblingRecoveryMessage::Grant(grant) = laptop
+            .runtime
+            .sign_sibling_recovery_grant(
+                &chat_gid,
+                coord_slot,
+                coordinator_key_hash,
+                req_id,
+                exp,
+                &tok,
+                &kp,
+                SiblingRecoveryGrantOptions {
+                    offer_corroborated: corroborated_by_other_account,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected grant");
+        };
+
+        // Configure a valid external Blossom uploader AND a restrictive
+        // device-group relay limit smaller than even the external
+        // `recovery_welcome` envelope (with attached `ratchet_tree` locators).
+        phone.runtime.set_ratchet_tree_inline_threshold_bytes(1);
+        phone
+            .runtime
+            .set_ratchet_tree_uploader(Some(Arc::new(StaticOkUploader)));
+        phone
+            .adapter
+            .refuse_welcomes_as_too_large(vec![TransportEndpoint(SR_RELAY.into())]);
+        phone.adapter.limit_welcomes_to(1_024);
+
+        let epoch_before = phone.runtime.group_record(&chat_gid).unwrap().epoch;
+        let publishes_before = sr_group_messages(&phone).len();
+        let outcome = phone
+            .runtime
+            .stage_and_publish_sibling_recovery_grant(
+                &chat_gid,
+                &roster,
+                req_slot,
+                probe.tip,
+                corroborated_by_other_account,
+                &grant,
+                Some(&dg),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, SiblingRecoveryPublishOutcome::Undeliverable),
+            "oversized external recovery_welcome with locators MUST return Undeliverable, got {outcome:?}"
+        );
+        assert_eq!(
+            sr_group_messages(&phone).len(),
+            publishes_before,
+            "undeliverable external Commit MUST be rolled back before publishing"
+        );
+        assert_eq!(
+            phone.runtime.group_record(&chat_gid).unwrap().epoch,
+            epoch_before,
+            "requester's old leaf and coordinator epoch MUST remain intact after rollback"
+        );
+        let condemned = phone
+            .runtime
+            .ratchet_tree_custody()
+            .list_outbound_blobs(
+                Some(&chat_gid),
+                Some(OutboundRatchetTreeBlobState::Condemned),
+            )
+            .unwrap();
+        assert_eq!(
+            condemned.len(),
+            1,
+            "uploaded ratchet-tree blob MUST be condemned when final external envelope exceeds device-group relay limit"
+        );
+    }
 }

@@ -7580,3 +7580,446 @@ async fn fresh_signer_sibling_recovery_then_nip59_inbox_recovery_and_expiry_swee
         "expired AccountInboxRecovery 0x8014 welcome wrap key must be removed after sweep"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_recovery_welcome_after_grant_expires_at_installs_live_and_stashed() {
+    // Part A: Coordinator commits before `GRANT_TTL_SECS`, requester sleeps
+    // past `GRANT_TTL_SECS`, runs maintenance, and receives live `recovery_welcome`
+    // after `grant.expires_at` (still `< Lifetime.not_after`) -> MUST install cleanly!
+    {
+        let clock = ManualSessionClock::from_system_now();
+        let (mut devices, _dg, mut bob, chat, mut phone_cursor, mut laptop_cursor) =
+            setup_linked_chat_with_bob(clock.clone()).await;
+        let chat_h = chat_h_hex(&devices.laptop, &chat);
+
+        boxed(|| {
+            bob.client
+                .update_group_profile(&chat, Some("delayed-live-heal"), None)
+        })
+        .await
+        .unwrap();
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+        boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+            .await
+            .unwrap();
+        // Round 1: Probe -> Offer -> Grant sent by Phone; Laptop commits & sends
+        // RecoveryWelcome BEFORE `grant.expires_at`, while Phone does NOT yet
+        // receive the RecoveryWelcome!
+        drive_recovery_round_partitioned(
+            &mut devices.phone,
+            &mut phone_cursor,
+            &mut devices.laptop,
+            &mut laptop_cursor,
+            &devices.relay,
+            &chat_h,
+        )
+        .await;
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+
+        // Phone sleeps past `GRANT_TTL_SECS`, runs maintenance BEFORE seeing
+        // the Welcome: durable grant and private KP MUST NOT be discarded!
+        clock.advance_secs(GRANT_TTL_SECS + 120);
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        assert!(
+            devices
+                .phone
+                .runtime
+                .active_sibling_recovery_grant(&chat)
+                .unwrap()
+                .is_some(),
+            "app maintenance MUST NOT delete durable grant at grant.expires_at while Lifetime.not_after has not passed"
+        );
+
+        // Now deliver the late live RecoveryWelcome to Phone -> MUST install!
+        boxed(|| {
+            deliver_excluding_group(
+                &mut devices.phone,
+                &devices.relay,
+                &mut phone_cursor,
+                &chat_h,
+            )
+        })
+        .await;
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        assert_eq!(
+            devices
+                .phone
+                .group_recovery_status(&chat)
+                .unwrap()
+                .sibling_recovery
+                .as_ref()
+                .unwrap()
+                .state,
+            SiblingChatRecoveryState::Healed,
+            "live late RecoveryWelcome arriving after grant.expires_at MUST install cleanly"
+        );
+    }
+
+    // Part B: RecoveryWelcome arrives and is stashed while Phone is unsettled
+    // (`PendingPublish`), clock advances past `GRANT_TTL_SECS`, Phone settles
+    // and runs maintenance -> stashed RecoveryWelcome MUST install cleanly!
+    {
+        let clock = ManualSessionClock::from_system_now();
+        let (mut devices, _dg, mut bob, chat, mut phone_cursor, mut laptop_cursor) =
+            setup_linked_chat_with_bob(clock.clone()).await;
+        let chat_h = chat_h_hex(&devices.laptop, &chat);
+
+        boxed(|| {
+            bob.client
+                .update_group_profile(&chat, Some("delayed-stashed-heal"), None)
+        })
+        .await
+        .unwrap();
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+        boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+            .await
+            .unwrap();
+        drive_recovery_round_partitioned(
+            &mut devices.phone,
+            &mut phone_cursor,
+            &mut devices.laptop,
+            &mut laptop_cursor,
+            &devices.relay,
+            &chat_h,
+        )
+        .await;
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+
+        // Put Phone into `PendingPublish`, deliver & stash RecoveryWelcome.
+        devices.relay.fail_publishes_as_unavailable();
+        let _ = boxed(|| {
+            devices
+                .phone
+                .update_group_profile(&chat, Some("phone-unsettled"), None)
+        })
+        .await;
+        devices
+            .relay
+            .fail_publish_unavailable
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        boxed(|| {
+            deliver_excluding_group(
+                &mut devices.phone,
+                &devices.relay,
+                &mut phone_cursor,
+                &chat_h,
+            )
+        })
+        .await;
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        assert_eq!(
+            devices
+                .phone_app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .list_stashed_sibling_recovery_welcomes()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Advance past `GRANT_TTL_SECS`, then roll back Phone's unexposed
+        // pending publish and run maintenance -> stashed Welcome MUST install!
+        clock.advance_secs(GRANT_TTL_SECS + 120);
+        devices.relay.refuse_publishes_of_kind_at(
+            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
+            "wss://relay.example",
+            cgka_traits::TransportEndpointRejectionCategory::Invalid,
+        );
+        let resumed = boxed(|| devices.phone.runtime.resume_outbound_fanouts()).await;
+        devices.relay.stop_refusing_publishes();
+        if let Ok(resumed) = resumed {
+            let _ = devices.phone.observe_drained_session_events(&resumed).await;
+        }
+        boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+        assert_eq!(
+            devices
+                .phone
+                .group_recovery_status(&chat)
+                .unwrap()
+                .sibling_recovery
+                .as_ref()
+                .unwrap()
+                .state,
+            SiblingChatRecoveryState::Healed,
+            "stashed RecoveryWelcome MUST survive grant.expires_at and install once settled"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn awaiting_confirmation_offer_survives_grant_expires_at_resync_request_and_settles_on_confirm()
+ {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _dg, _bob, chat, mut phone_cursor, mut laptop_cursor) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+    let chat_h = chat_h_hex(&devices.laptop, &chat);
+
+    // Own-only update on Laptop -> uncorroborated offer -> lands in AwaitingConfirmation.
+    boxed(|| {
+        devices
+            .laptop
+            .update_group_profile(&chat, Some("uncorroborated-wait"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        drive_recovery_round_partitioned(
+            &mut devices.phone,
+            &mut phone_cursor,
+            &mut devices.laptop,
+            &mut laptop_cursor,
+            &devices.relay,
+            &chat_h,
+        )
+        .await;
+    }
+    let st = devices.phone.group_recovery_status(&chat).unwrap();
+    assert_eq!(
+        st.sibling_recovery.as_ref().unwrap().state,
+        SiblingChatRecoveryState::AwaitingConfirmation
+    );
+    assert_eq!(st.rejoin_invitations.len(), 1);
+    let offer = st.rejoin_invitations[0].clone();
+
+    // Advance past `GRANT_TTL_SECS`: a second `request_sibling_chat_resync`
+    // MUST remain idempotent (not overwrite `AwaitingConfirmation` or emit a
+    // new probe), and confirming the held offer MUST settle the episode to
+    // `Healed`!
+    clock.advance_secs(GRANT_TTL_SECS + 120);
+    let events_before = published_count(&devices.relay);
+    let st_repeat = boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    assert_eq!(
+        st_repeat.sibling_recovery.as_ref().unwrap().state,
+        SiblingChatRecoveryState::AwaitingConfirmation,
+        "repeat resync request after GRANT_TTL_SECS MUST NOT overwrite held AwaitingConfirmation offer"
+    );
+    assert_eq!(
+        published_count(&devices.relay),
+        events_before,
+        "repeat resync request while held offer is live MUST NOT emit a duplicate probe"
+    );
+
+    let w_id = MessageId::new(hex::decode(&offer.welcome_id_hex).unwrap());
+    let tok = hex::decode(&offer.local_state_token).unwrap();
+    boxed(|| devices.phone.confirm_group_rejoin(&w_id, &tok))
+        .await
+        .unwrap();
+    assert_eq!(
+        devices
+            .phone
+            .group_recovery_status(&chat)
+            .unwrap()
+            .sibling_recovery
+            .as_ref()
+            .unwrap()
+            .state,
+        SiblingChatRecoveryState::Healed,
+        "confirming held offer after GRANT_TTL_SECS MUST settle episode to Healed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_driven_resend_rearms_and_delivers_kind_479_recovery_welcome() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _dg, mut bob, chat, mut phone_cursor, mut laptop_cursor) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+    let chat_h = chat_h_hex(&devices.laptop, &chat);
+
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("heartbeat-resend-test"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    drive_recovery_round_partitioned(
+        &mut devices.phone,
+        &mut phone_cursor,
+        &mut devices.laptop,
+        &mut laptop_cursor,
+        &devices.relay,
+        &chat_h,
+    )
+    .await;
+    // Laptop stages, confirms Commit, and publishes the initial `kind 479`
+    // `recovery_welcome` (with durable carrier reservation + publication
+    // observation).
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    // Advance Laptop's cursor so its own `recovery_welcome` carrier publish is
+    // settled and recorded in `sibling_welcome_resends`.
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+
+    // Simulate the relay dropping that initial `recovery_welcome` from Phone:
+    // skip Phone's cursor past it!
+    phone_cursor = published_count(&devices.relay);
+    assert_eq!(
+        devices
+            .phone
+            .group_recovery_status(&chat)
+            .unwrap()
+            .sibling_recovery
+            .as_ref()
+            .unwrap()
+            .state,
+        SiblingChatRecoveryState::Granted
+    );
+
+    // Advance past the device heartbeat cadence (`HEARTBEAT_INTERVAL_SECS` +
+    // max jitter = 4_500s, which is also >= 600s post-publication resend wait)
+    // and let Phone emit a real device-group heartbeat!
+    clock.advance_secs(5_000);
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+
+    // Deliver Phone's heartbeat to Laptop -> Laptop's heartbeat/resend worker
+    // MUST rearm the `kind 479` `recovery_welcome` and resend it on the device
+    // group! (Run 2 maintenance passes so `sibling_welcome_retirement_cursor`
+    // wraps cleanly around single-row tables, matching kind 461 tests.)
+    let laptop_publishes_before = published_count(&devices.relay);
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    for _ in 0..2 {
+        boxed(|| devices.laptop.run_due_maintenance())
+            .await
+            .unwrap();
+    }
+    assert!(
+        published_count(&devices.relay) > laptop_publishes_before,
+        "coordinator MUST resend finalized kind 479 recovery_welcome after requester heartbeat >= 600s"
+    );
+
+    // Deliver the resent `recovery_welcome` to Phone -> Phone heals!
+    boxed(|| {
+        deliver_excluding_group(
+            &mut devices.phone,
+            &devices.relay,
+            &mut phone_cursor,
+            &chat_h,
+        )
+    })
+    .await;
+    boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+    assert_eq!(
+        devices
+            .phone
+            .group_recovery_status(&chat)
+            .unwrap()
+            .sibling_recovery
+            .as_ref()
+            .unwrap()
+            .state,
+        SiblingChatRecoveryState::Healed,
+        "resent kind 479 recovery_welcome after heartbeat MUST heal requester"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminally_invalidated_coordinator_commit_waives_cooldown_for_immediate_retry() {
+    let clock = ManualSessionClock::from_system_now();
+    let (mut devices, _dg, mut bob, chat, mut phone_cursor, mut laptop_cursor) =
+        setup_linked_chat_with_bob(clock.clone()).await;
+    let chat_h = chat_h_hex(&devices.laptop, &chat);
+    let chat_hex = hex::encode(chat.as_slice());
+    let phone_slot_hex = own_slot(&devices.phone);
+
+    boxed(|| {
+        bob.client
+            .update_group_profile(&chat, Some("term-inval-wave2a"), None)
+    })
+    .await
+    .unwrap();
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+
+    boxed(|| devices.phone.request_sibling_chat_resync(&chat))
+        .await
+        .unwrap();
+    drive_recovery_round_partitioned(
+        &mut devices.phone,
+        &mut phone_cursor,
+        &mut devices.laptop,
+        &mut laptop_cursor,
+        &devices.relay,
+        &chat_h,
+    )
+    .await;
+    // Laptop stages and publishes its replacement Commit, setting `commit_id`
+    // and `commit_started_at`.
+    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+    devices.relay.fail_publishes_as_possibly_exposed();
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+    devices
+        .relay
+        .fail_publish_possibly_exposed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let laptop_storage = devices
+        .laptop_app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage();
+    let coord_pending = laptop_storage
+        .sibling_recovery_coordinator_state(&chat_hex, &phone_slot_hex)
+        .unwrap()
+        .unwrap();
+    let commit_id = MessageId::new(coord_pending.commit_id.clone().expect("pending commit_id"));
+    assert!(coord_pending.commit_started_at.is_some());
+
+    // Simulate terminal invalidation of that Commit (`EpochInvalidated`), then
+    // run Laptop maintenance -> MUST clear BOTH `commit_id` and `commit_started_at`
+    // (waiving coordinator cooldown).
+    let laptop_store = devices.laptop_app.account_storage("alice").unwrap();
+    let mut rec =
+        cgka_traits::storage::MessageStorage::get_message(&laptop_store, &commit_id).unwrap();
+    rec.state = cgka_traits::MessageState::EpochInvalidated;
+    cgka_traits::storage::MessageStorage::put_message(&laptop_store, &rec).unwrap();
+    boxed(|| devices.laptop.run_due_maintenance())
+        .await
+        .unwrap();
+
+    let coord_after = laptop_storage
+        .sibling_recovery_coordinator_state(&chat_hex, &phone_slot_hex)
+        .unwrap()
+        .unwrap();
+    assert!(coord_after.commit_id.is_none());
+    assert!(
+        coord_after.commit_started_at.is_none(),
+        "TerminallyInvalidated commit MUST waive coordinator cooldown (clear commit_started_at)"
+    );
+}

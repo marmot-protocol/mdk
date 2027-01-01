@@ -2139,12 +2139,42 @@ impl<S: StorageProvider> Engine<S> {
                     continue;
                 };
                 let now = self.wall_clock.now().0;
-                let active_grant = self
-                    .active_sibling_recovery_grant(&candidate.group_id)
-                    .ok()
-                    .flatten();
-                let Some(grant) = active_grant else {
-                    continue;
+                let grant = match self.active_sibling_recovery_grant(&candidate.group_id) {
+                    Ok(Some(grant)) => grant,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        every_offer_read = false;
+                        tracing::debug!(
+                            target: "cgka_engine::group_lifecycle",
+                            method = "rejoin_offers",
+                            "skipping sibling recovery offer after active-grant storage read failure"
+                        );
+                        continue;
+                    }
+                };
+                let disband_tombstone = match self.storage.disband_tombstone(&candidate.group_id) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        every_offer_read = false;
+                        tracing::debug!(
+                            target: "cgka_engine::group_lifecycle",
+                            method = "rejoin_offers",
+                            "skipping sibling recovery offer after disband-tombstone read failure"
+                        );
+                        continue;
+                    }
+                };
+                let has_reinit_tombstone = match self.has_reinit_tombstone(&candidate.group_id) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        every_offer_read = false;
+                        tracing::debug!(
+                            target: "cgka_engine::group_lifecycle",
+                            method = "rejoin_offers",
+                            "skipping sibling recovery offer after reinit-tombstone read failure"
+                        );
+                        continue;
+                    }
                 };
                 if offer.group_id != candidate.group_id
                     || offer.request_id != grant.request_id
@@ -2155,22 +2185,25 @@ impl<S: StorageProvider> Engine<S> {
                         .ratchet_tree
                         .as_ref()
                         .is_some_and(|rt| now >= rt.available_until)
-                    || self
-                        .storage
-                        .disband_tombstone(&candidate.group_id)
-                        .ok()
-                        .flatten()
-                        .is_some()
+                    || disband_tombstone.is_some()
                     || self.epoch_manager.is_disbanded(&candidate.group_id)
-                    || self
-                        .has_reinit_tombstone(&candidate.group_id)
-                        .unwrap_or(false)
+                    || has_reinit_tombstone
                     || self.epoch_manager.is_reinitialized(&candidate.group_id)
                 {
                     continue;
                 }
-                let Ok(Some(record)) = self.stored_group_record(&candidate.group_id) else {
-                    continue;
+                let record = match self.stored_group_record(&candidate.group_id) {
+                    Ok(Some(record)) => record,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        every_offer_read = false;
+                        tracing::debug!(
+                            target: "cgka_engine::group_lifecycle",
+                            method = "rejoin_offers",
+                            "skipping sibling recovery offer after stored-group read failure"
+                        );
+                        continue;
+                    }
                 };
                 if record.disbanded.is_some()
                     || record.reinitialized.is_some()

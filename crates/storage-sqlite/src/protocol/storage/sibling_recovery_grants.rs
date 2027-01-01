@@ -83,6 +83,7 @@ mod tests {
             cancelled: false,
             covered_by_active_commit: false,
             covered_by_retained_pair: false,
+            matching_welcome_observed: false,
             baseline_intact: true,
             retained_superseded_pairs: vec![RetainedSiblingRecoveryPair {
                 coordinator_key_hash: [0x88; 32],

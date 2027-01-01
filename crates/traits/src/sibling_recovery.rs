@@ -291,6 +291,12 @@ pub struct ActiveSiblingRecoveryGrant {
     /// True once Commit-first delivery applied a selected atomic replacement
     /// Commit matching one of `retained_superseded_pairs`.
     pub covered_by_retained_pair: bool,
+    /// True once a matching `recovery_welcome` for this active grant was
+    /// observed and held (`PendingSettlement`) while the local copy was
+    /// unsettled, so timeout supersession remains refused across settlement
+    /// and restart (`marmot#574`).
+    #[serde(default)]
+    pub matching_welcome_observed: bool,
     /// True while no intervening change broke the probe baseline outside the
     /// Commit-first active-grant exception.
     pub baseline_intact: bool,

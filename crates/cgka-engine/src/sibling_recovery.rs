@@ -2949,6 +2949,7 @@ impl<S: StorageProvider> Engine<S> {
                 if now < old.grant_expires_at
                     || old.covered_by_active_commit
                     || old.covered_by_retained_pair
+                    || old.matching_welcome_observed
                     || welcome_observed
                     || self.sibling_recovery_request_installed(group_id, &old.request_id)?
                 {
@@ -3009,6 +3010,7 @@ impl<S: StorageProvider> Engine<S> {
                 cancelled: false,
                 covered_by_active_commit: false,
                 covered_by_retained_pair: false,
+                matching_welcome_observed: false,
                 baseline_intact: true,
                 retained_superseded_pairs,
             };
@@ -3559,7 +3561,10 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         // Hold check: `PendingPublish`, `Merging`, or `Recovering` (or a live
-        // pending commit) holds without mutating state or discarding keys.
+        // pending commit) holds without mutating state or discarding keys,
+        // while durably recording that a matching `recovery_welcome` was
+        // observed so timeout supersession remains refused across settlement
+        // and restart (`marmot#574`).
         if self.epoch_manager.state(group_id).is_some_and(|state| {
             matches!(
                 state,
@@ -3569,6 +3574,12 @@ impl<S: StorageProvider> Engine<S> {
             )
         }) || mls_group.pending_commit().is_some()
         {
+            if !active_grant.matching_welcome_observed {
+                let mut observed = active_grant;
+                observed.matching_welcome_observed = true;
+                grant_storage(self.storage.as_ref())?
+                    .put_active_sibling_recovery_grant(&observed)?;
+            }
             return Ok(GateDecision::Hold);
         }
 
