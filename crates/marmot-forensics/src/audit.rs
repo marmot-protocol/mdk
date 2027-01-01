@@ -1455,8 +1455,9 @@ pub enum AuditEventKind {
     /// `owed_until_secs` bound the `ranges` the begin turn planned, which owe
     /// `owed_secs` seconds after the live tail. `raced` counts the route's
     /// begins abandoned as raced since its previous runner row
-    /// ([`Self::RecoveryRunnerRaced`]). `late_findings` counts events a
-    /// re-check found inside history already covered. v5 only.
+    /// ([`Self::RecoveryRunnerRaced`]). `late_findings` counts events
+    /// found inside history already covered: by a re-check, or by a comparison
+    /// of several chats that spans covered time between their gaps. v5 only.
     RecoveryRunnerFetched {
         route_kind: RecoveryRunnerRoute,
         obligation_id: String,

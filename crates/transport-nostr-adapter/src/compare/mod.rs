@@ -1,14 +1,16 @@
-//! NIP-77 comparison of one route's range on one relay, oldest first (#2660
-//! phase 4).
+//! NIP-77 comparison of a range on one relay, oldest first (#2660 phase 4).
 //!
-//! One call compares one route's inclusive `created_at` range on one relay
-//! with the caller's local set, a window at a time from the oldest end, and
-//! fetches each window's difference by id:
+//! One call compares an inclusive `created_at` range of one route, or of
+//! several groups at once ([`CompareScope`]), on one relay with the caller's
+//! local set, a window at a time from the oldest end, and fetches each window's
+//! difference by id:
 //!
 //! - A window's comparison names the ids the relay holds there that the local
 //!   set lacks. A relay set that reaches the truncation limit
 //!   ([`COMPARE_SET_LIMIT`]) may hide more, so it proves nothing and the
-//!   window halves. A window starts with at most half that many local items.
+//!   window halves. So does one of exactly the relay's `max_limit`: relays that
+//!   apply that limit to a comparison too do not say that they cut it. A window
+//!   starts with at most half [`COMPARE_SET_LIMIT`] local items.
 //! - A difference larger than what the call may still fetch narrows once
 //!   proportionally to fit the budget; if differences are clustered and still
 //!   exceed the budget, a small bounded timestamp probe fetches a sample of
@@ -39,13 +41,13 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use nostr::prelude::{Event, EventId};
+use nostr::prelude::{Event, EventId, Filter, Kind, SingleLetterTag, Timestamp};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::sweep::{
-    ClosedReason, Cut, Interrupt, RelayCaps, RequestPacer, SweepPolicy, SweepRange, SweepRoute,
-    SweepSinkError, UnreachableKind, narrowed,
+    ClosedReason, Cut, GIFT_WRAP_KIND, GROUP_MESSAGE_KIND, Interrupt, RelayCaps, RequestPacer,
+    SweepPolicy, SweepRange, SweepRoute, SweepSinkError, UnreachableKind, narrowed,
 };
 
 #[cfg(test)]
@@ -71,6 +73,64 @@ const PROBE_MAX_IDS: usize = 64;
 
 /// Maximum timestamp-guidance probes per call.
 const MAX_PROBES_PER_CALL: u32 = 2;
+
+/// Whose events one comparison covers: a group's or several groups' kind-445
+/// events, by their 32-byte Nostr routing ids (`#h`), or an inbox's gift wraps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareScope<'a> {
+    Groups(&'a [[u8; 32]]),
+    /// By the recipient's 32-byte public key (`#p`).
+    Inbox {
+        pubkey: [u8; 32],
+    },
+}
+
+impl<'a> From<&'a SweepRoute> for CompareScope<'a> {
+    fn from(route: &'a SweepRoute) -> Self {
+        match route {
+            SweepRoute::Group { nostr_group_id } => {
+                Self::Groups(std::slice::from_ref(nostr_group_id))
+            }
+            SweepRoute::Inbox { pubkey } => Self::Inbox { pubkey: *pubkey },
+        }
+    }
+}
+
+impl CompareScope<'_> {
+    fn parts(&self) -> (u16, char, &[[u8; 32]]) {
+        match self {
+            Self::Groups(ids) => (GROUP_MESSAGE_KIND, 'h', ids),
+            Self::Inbox { pubkey } => (GIFT_WRAP_KIND, 'p', std::slice::from_ref(pubkey)),
+        }
+    }
+
+    /// The filter for its events from `since` through `until`.
+    pub fn filter(&self, since: u64, until: u64) -> Filter {
+        let (kind, tag, values) = self.parts();
+        Filter::new()
+            .kind(Kind::from(kind))
+            .custom_tags(
+                SingleLetterTag::from_char(tag).expect("a valid single-letter tag"),
+                values.iter().map(hex::encode),
+            )
+            .since(Timestamp::from_secs(since))
+            .until(Timestamp::from_secs(until))
+    }
+
+    /// Whether an event a relay returned belongs to it.
+    pub fn matches(&self, event: &Event) -> bool {
+        let (kind, tag, values) = self.parts();
+        event.kind == Kind::from(kind)
+            && event.tags.iter().any(|candidate| {
+                let parts = candidate.as_slice();
+                let mut value = [0; 32];
+                parts.len() >= 2
+                    && parts[0].chars().eq([tag])
+                    && hex::decode_to_slice(&parts[1], &mut value).is_ok()
+                    && values.contains(&value)
+            })
+    }
+}
 
 /// One event the caller already holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -126,19 +186,24 @@ pub trait CompareRelay: Send + Sync {
     /// default has nothing to wait for.
     async fn while_connecting(&self) {}
 
-    /// A dry-run NIP-77 comparison of `route`'s events in `window` with
+    /// A dry-run NIP-77 comparison of `scope`'s events in `window` with
     /// `local`, its filter limited to `limit`.
     async fn compare(
         &self,
-        route: SweepRoute,
+        scope: CompareScope<'_>,
         window: SweepRange,
         local: &[LocalItem],
         limit: usize,
     ) -> CompareReply;
 
-    /// One fetch of `ids` among `route`'s events in `window`, closed at its
+    /// One fetch of `ids` among `scope`'s events in `window`, closed at its
     /// EOSE.
-    async fn fetch_ids(&self, route: SweepRoute, window: SweepRange, ids: &[EventId]) -> IdsReply;
+    async fn fetch_ids(
+        &self,
+        scope: CompareScope<'_>,
+        window: SweepRange,
+        ids: &[EventId],
+    ) -> IdsReply;
 
     /// Event JSON bytes the relay sent since the last call, as
     /// [`SweepRelay::take_fetched_bytes`](crate::sweep::SweepRelay) counts
@@ -164,8 +229,12 @@ pub trait CompareSink: Send {
     /// `certified`: every event the relay holds in `window` is held locally or
     /// among `events`. Otherwise the window stays unproven and `events` are
     /// only what it fetched there before the call stopped. `fetched_bytes`
-    /// are the event bytes the relay sent since the last batch, whether a
-    /// reply kept them or not.
+    /// are the event wire bytes attributed to the admitted `events` in this
+    /// batch; wire bytes from discarded, dropped, unsolicited, invalid,
+    /// oversized, or interrupted frames are excluded from `CompareSink::admit`
+    /// totals and reported through [`CompareReport::unadmitted_bytes`], so
+    /// consumers sum sink `fetched_bytes` plus
+    /// [`CompareReport::unadmitted_bytes`] for total wire bytes.
     async fn admit(
         &mut self,
         window: SweepRange,
@@ -211,9 +280,9 @@ impl ComparePolicy {
 /// One call's work.
 #[derive(Clone, Copy, Debug)]
 pub struct CompareRequest<'a> {
-    pub route: SweepRoute,
+    pub scope: CompareScope<'a>,
     pub range: SweepRange,
-    /// What the caller holds of `route`, sorted by `created_at`. Items outside
+    /// What the caller holds of `scope`, sorted by `created_at`. Items outside
     /// `range` are ignored.
     pub local: &'a [LocalItem],
     /// The call's time budget. Reaching it is a pause, not a failure.
@@ -313,12 +382,21 @@ pub struct CompareReport {
     pub end: CompareEnd,
     /// The relay's last reply was a `rate-limited:` refusal.
     pub rate_limited: bool,
-    /// Event bytes the relay sent that no batch handed to the sink carried.
+    /// When the call ended with an unfinished `rate-limited:` backoff wait,
+    /// the instant that backoff expires.
+    pub rate_limit_wait_until: Option<Instant>,
+    /// Event wire bytes the relay sent that no batch handed to the sink
+    /// carried (including discarded, dropped, unsolicited, invalid, oversized,
+    /// or interrupted frames, plus any pending bytes never flushed to a sink
+    /// batch). Consumers sum sink `fetched_bytes` passed to
+    /// [`CompareSink::admit`] plus `unadmitted_bytes` for total wire bytes.
     pub unadmitted_bytes: u64,
     /// The seconds the next call's first comparison should span
     /// ([`ComparePolicy::first_width`]): after a fetch cut by time, half of what
     /// the connection carried; otherwise as wide as this call had got to.
     pub next_width: u64,
+    /// The width in seconds of the last window fetched by id, if any.
+    pub last_fetch_width: Option<u64>,
     pub stats: CompareStats,
 }
 
@@ -333,6 +411,13 @@ impl From<Interrupt> for CompareEnd {
     }
 }
 
+/// An event fetched by a timestamp-guidance probe together with its attributed
+/// share of that probe's wire bytes.
+struct PrefetchedEvent {
+    event: Event,
+    bytes: u64,
+}
+
 struct Comparison<'a, R: ?Sized, K: ?Sized> {
     request: CompareRequest<'a>,
     relay: &'a R,
@@ -345,13 +430,23 @@ struct Comparison<'a, R: ?Sized, K: ?Sized> {
     bytes_left: u64,
     /// The seconds the next comparison may span.
     width: u64,
-    /// Event bytes read since the last batch reached the sink.
+    /// The width in seconds of the last window fetched by id, if any.
+    last_fetch_width: Option<u64>,
+    /// Event bytes of kept events read since the last batch reached the sink,
+    /// excluding wire bytes already attributed to [`Self::prefetched`] or
+    /// dropped/unattributed wire frames.
     pending_bytes: u64,
-    /// Valid, route-matching events fetched by timestamp-guidance probes and
-    /// not yet admitted to the sink. Included in `local` for subsequent
-    /// comparisons, merged into certified batches whose windows contain them,
-    /// and flushed uncertified on exit if any remain.
-    prefetched: Vec<Event>,
+    /// Wire bytes from dropped, unsolicited, invalid, oversized, or interrupted
+    /// frames that belong to no admitted event. Counted against `bytes_left`
+    /// and returned in [`CompareReport::unadmitted_bytes`] so account-wide wire
+    /// accounting stays exact without inflating surviving admitted chats.
+    unattributed_bytes: u64,
+    /// Valid, scope-matching events fetched by timestamp-guidance probes and
+    /// not yet admitted to the sink, each carrying its share of the probe's
+    /// wire bytes. Included in `local` for subsequent comparisons, merged into
+    /// certified batches whose windows contain them, and flushed uncertified
+    /// on exit if any remain.
+    prefetched: Vec<PrefetchedEvent>,
     prefetched_ids: HashSet<EventId>,
     prefetched_window: Option<SweepRange>,
     /// Events admitted inside certified windows during this call.
@@ -388,7 +483,9 @@ where
                 .saturating_sub(request.range.since)
                 .saturating_add(1),
         ),
+        last_fetch_width: None,
         pending_bytes: 0,
+        unattributed_bytes: 0,
         prefetched: Vec::new(),
         prefetched_ids: HashSet::new(),
         prefetched_window: None,
@@ -400,13 +497,23 @@ where
     }
     // A fetch the deadline or a cancellation cut left what it read on the
     // relay's meter.
-    call.read_bytes(0);
+    call.read_unattributed_bytes();
+    let prefetched_bytes: u64 = call
+        .prefetched
+        .iter()
+        .map(|item| item.bytes)
+        .fold(0u64, u64::saturating_add);
     let report = CompareReport {
         certified: call.certified,
         end,
         rate_limited: call.pacer.rate_limited(),
-        unadmitted_bytes: call.pending_bytes,
+        rate_limit_wait_until: call.pacer.rate_limit_wait_until(),
+        unadmitted_bytes: call
+            .pending_bytes
+            .saturating_add(prefetched_bytes)
+            .saturating_add(call.unattributed_bytes),
         next_width: call.width,
+        last_fetch_width: call.last_fetch_width,
         stats: call.stats,
     };
     tracing::debug!(
@@ -440,6 +547,9 @@ where
     K: CompareSink + ?Sized,
 {
     async fn run(&mut self) -> CompareEnd {
+        if matches!(self.request.scope, CompareScope::Groups([])) {
+            return CompareEnd::Finished;
+        }
         let range = self.request.range;
         let set_limit = self.request.policy.set_limit.max(1);
         let mut since = range.since;
@@ -467,7 +577,7 @@ where
             let reply = match self
                 .ask(
                     self.relay
-                        .compare(self.request.route, window, &local, set_limit + 1),
+                        .compare(self.request.scope, window, &local, set_limit + 1),
                     |_| Vec::new(),
                 )
                 .await
@@ -488,7 +598,12 @@ where
             };
             self.pacer.answered(&mut self.stats.answers);
             let span = window.until - window.since + 1;
-            if relay_set > set_limit {
+            // A relay that applies its REQ limit here names exactly that many.
+            let capped = self
+                .caps
+                .max_limit
+                .is_some_and(|cap| cap > 0 && relay_set == cap as usize);
+            if relay_set > set_limit || capped {
                 // The set may hide items: it proves nothing.
                 if span == 1 {
                     return CompareEnd::SaturatedWindow {
@@ -643,11 +758,11 @@ where
         let mut extra = self
             .prefetched
             .iter()
-            .filter_map(|event| {
-                let at = event.created_at.as_secs();
+            .filter_map(|item| {
+                let at = item.event.created_at.as_secs();
                 (window.since <= at && at <= window.until).then_some(LocalItem {
                     created_at: at,
-                    id: event.id,
+                    id: item.event.id,
                 })
             })
             .peekable();
@@ -666,8 +781,8 @@ where
         let mut times = self
             .prefetched
             .iter()
-            .filter_map(|event| {
-                let at = event.created_at.as_secs();
+            .filter_map(|item| {
+                let at = item.event.created_at.as_secs();
                 (window.since <= at && at <= window.until).then_some(at)
             })
             .collect::<Vec<_>>();
@@ -675,26 +790,39 @@ where
         times
     }
 
-    fn extract_prefetched_in(&mut self, window: SweepRange) -> Vec<Event> {
+    fn extract_prefetched_in(&mut self, window: SweepRange) -> (Vec<Event>, u64) {
         if self.prefetched.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let mut in_window = Vec::new();
+        let mut bytes = 0u64;
         let mut remaining = Vec::with_capacity(self.prefetched.len());
-        for event in std::mem::take(&mut self.prefetched) {
-            let at = event.created_at.as_secs();
+        for item in std::mem::take(&mut self.prefetched) {
+            let at = item.event.created_at.as_secs();
             if window.since <= at && at <= window.until {
-                self.prefetched_ids.remove(&event.id);
-                in_window.push(event);
+                self.prefetched_ids.remove(&item.event.id);
+                bytes = bytes.saturating_add(item.bytes);
+                in_window.push(item.event);
             } else {
-                remaining.push(event);
+                remaining.push(item);
             }
         }
         self.prefetched = remaining;
         if self.prefetched.is_empty() {
             self.prefetched_window = None;
         }
-        in_window
+        (in_window, bytes)
+    }
+
+    fn take_all_prefetched(&mut self) -> (Vec<Event>, u64) {
+        self.prefetched_ids.clear();
+        let mut events = Vec::with_capacity(self.prefetched.len());
+        let mut bytes = 0u64;
+        for item in std::mem::take(&mut self.prefetched) {
+            bytes = bytes.saturating_add(item.bytes);
+            events.push(item.event);
+        }
+        (events, bytes)
     }
 
     fn ids_per_request(&self) -> usize {
@@ -704,7 +832,7 @@ where
             .max(1)
     }
 
-    /// Fetch `ids` in relay-cap chunks, filtering by `route` and `window`.
+    /// Fetch `ids` in relay-cap chunks, filtering by `scope` and `window`.
     /// Returns all fetched events on completion, or the partial events plus
     /// the terminal stop reason on any interruption, refusal, withheld id, or
     /// byte-budget exhaustion.
@@ -713,16 +841,17 @@ where
         window: SweepRange,
         ids: &[EventId],
     ) -> Result<Vec<Event>, (Vec<Event>, CompareEnd)> {
-        let route = self.request.route;
+        let scope = self.request.scope;
         let per_request = self.ids_per_request();
         let mut events: Vec<Event> = Vec::with_capacity(ids.len());
         let mut start = 0;
         while start < ids.len() {
+            self.last_fetch_width = Some(window.until - window.since + 1);
             let chunk = &ids[start..(start + per_request).min(ids.len())];
             // `partial` is how a partial reply ends the call.
             let (reply, partial) = match self
                 .ask(
-                    self.relay.fetch_ids(route, window, chunk),
+                    self.relay.fetch_ids(scope, window, chunk),
                     |reply| match reply {
                         IdsReply::Partial(events) => events,
                         _ => Vec::new(),
@@ -744,25 +873,25 @@ where
                 IdsReply::Answered(got) => (got, None),
                 IdsReply::Partial(got) => (got, Some(partial)),
                 IdsReply::Closed(reason) => {
-                    self.read_bytes(0);
+                    self.read_unattributed_bytes();
                     match self.refused(reason).await {
                         Ok(()) => continue,
                         Err(end) => return Err((events, end)),
                     }
                 }
                 IdsReply::Unreachable(kind) => {
-                    self.read_bytes(0);
+                    self.read_unattributed_bytes();
                     return Err((events, CompareEnd::Unreachable(kind)));
                 }
                 IdsReply::Busy => {
-                    self.read_bytes(0);
+                    self.read_unattributed_bytes();
                     return Err((events, CompareEnd::LocalBusy));
                 }
             };
             if stop.is_none_or(|end| end == CompareEnd::PartialReply) {
                 self.pacer.answered(&mut self.stats.answers);
             }
-            self.read_bytes(event_bytes(&got));
+            let raw_bytes = self.relay.take_fetched_bytes().max(event_bytes(&got));
             let asked = chunk.iter().copied().collect::<HashSet<_>>();
             let mut kept = got
                 .into_iter()
@@ -771,11 +900,16 @@ where
                     asked.contains(&event.id)
                         && at >= window.since
                         && at <= window.until
-                        && route.matches(event)
+                        && scope.matches(event)
                 })
                 .collect::<Vec<_>>();
             kept.sort_by_key(|event| event.id);
             kept.dedup_by_key(|event| event.id);
+            let kept_bytes = event_bytes(&kept).min(raw_bytes);
+            let dropped_bytes = raw_bytes.saturating_sub(kept_bytes);
+            self.pending_bytes = self.pending_bytes.saturating_add(kept_bytes);
+            self.unattributed_bytes = self.unattributed_bytes.saturating_add(dropped_bytes);
+            self.bytes_left = self.bytes_left.saturating_sub(raw_bytes);
             let short = kept.len() < chunk.len();
             self.events_left = self.events_left.saturating_sub(kept.len());
             events.extend(kept);
@@ -817,23 +951,47 @@ where
             .map(|index| missing[index * missing.len() / probe_len])
             .collect();
         self.stats.missing += probe_ids.len() as u64;
+        let pending_before = self.pending_bytes;
         let fetched = match self.fetch_chunks(window, &probe_ids).await {
             Ok(events) => events,
             Err((events, end)) => {
                 return Err(self.stop_with_prefetched(window, events, end).await);
             }
         };
-        self.prefetched_window = Some(match self.prefetched_window {
-            Some(existing) => SweepRange {
-                since: existing.since.min(window.since),
-                until: existing.until.max(window.until),
-            },
-            None => window,
-        });
-        for event in fetched {
-            if self.prefetched_ids.insert(event.id) {
-                self.prefetched.push(event);
+        let probe_bytes = self.pending_bytes.saturating_sub(pending_before);
+        self.pending_bytes = pending_before;
+        let new_events: Vec<Event> = fetched
+            .into_iter()
+            .filter(|event| self.prefetched_ids.insert(event.id))
+            .collect();
+        if !new_events.is_empty() {
+            // Keep the probe's wire bytes attached to its own events instead of
+            // leaving them in `pending_bytes` where an earlier narrowed window
+            // (possibly for a different group) would inherit them.
+            self.prefetched_window = Some(match self.prefetched_window {
+                Some(existing) => SweepRange {
+                    since: existing.since.min(window.since),
+                    until: existing.until.max(window.until),
+                },
+                None => window,
+            });
+            let weights: Vec<u64> = new_events
+                .iter()
+                .map(|event| event.as_json().len() as u64)
+                .collect();
+            let attributed =
+                probe_bytes.min(weights.iter().copied().fold(0u64, u64::saturating_add));
+            self.unattributed_bytes = self
+                .unattributed_bytes
+                .saturating_add(probe_bytes.saturating_sub(attributed));
+            for (event, bytes) in new_events
+                .into_iter()
+                .zip(distribute_bytes(attributed, &weights))
+            {
+                self.prefetched.push(PrefetchedEvent { event, bytes });
             }
+        } else {
+            self.unattributed_bytes = self.unattributed_bytes.saturating_add(probe_bytes);
         }
         Ok(())
     }
@@ -859,14 +1017,14 @@ where
                     .await,
             );
         }
-        let prefetched = self.extract_prefetched_in(window);
+        let (prefetched, prefetched_bytes) = self.extract_prefetched_in(window);
         if !prefetched.is_empty() {
             events.extend(prefetched);
             events.sort_by_key(|event| event.id);
             events.dedup_by_key(|event| event.id);
         }
         let count = u32::try_from(events.len()).unwrap_or(u32::MAX);
-        if !self.admit(window, true, events).await {
+        if !self.admit(window, true, events, prefetched_bytes).await {
             return Some(CompareEnd::SinkFailed);
         }
         self.certified_events = self.certified_events.saturating_add(count as usize);
@@ -894,13 +1052,13 @@ where
         } else {
             window
         };
-        if !self.prefetched.is_empty() {
-            events.extend(std::mem::take(&mut self.prefetched));
-            self.prefetched_ids.clear();
+        let (prefetched, prefetched_bytes) = self.take_all_prefetched();
+        if !prefetched.is_empty() {
+            events.extend(prefetched);
             events.sort_by_key(|event| event.id);
             events.dedup_by_key(|event| event.id);
         }
-        self.stop(admit_window, events, end).await
+        self.stop(admit_window, events, end, prefetched_bytes).await
     }
 
     /// Flush any remaining unadmitted probe events before returning from
@@ -910,9 +1068,8 @@ where
             return end;
         }
         let window = self.prefetched_window.take().unwrap_or(self.request.range);
-        let events = std::mem::take(&mut self.prefetched);
-        self.prefetched_ids.clear();
-        self.stop(window, events, end).await
+        let (events, prefetched_bytes) = self.take_all_prefetched();
+        self.stop(window, events, end, prefetched_bytes).await
     }
 
     /// End the call inside `window`: what it fetched there still reaches the
@@ -922,18 +1079,29 @@ where
         window: SweepRange,
         events: Vec<Event>,
         end: CompareEnd,
+        extra_bytes: u64,
     ) -> CompareEnd {
-        if events.is_empty() || self.admit(window, false, events).await {
+        if events.is_empty() {
+            self.pending_bytes = self.pending_bytes.saturating_add(extra_bytes);
+            return end;
+        }
+        if self.admit(window, false, events, extra_bytes).await {
             end
         } else {
             CompareEnd::SinkFailed
         }
     }
 
-    async fn admit(&mut self, window: SweepRange, certified: bool, mut events: Vec<Event>) -> bool {
+    async fn admit(
+        &mut self,
+        window: SweepRange,
+        certified: bool,
+        mut events: Vec<Event>,
+        extra_bytes: u64,
+    ) -> bool {
         events.sort_by_key(|event| (event.created_at, event.id));
         let fetched = events.len() as u64;
-        let bytes = std::mem::take(&mut self.pending_bytes);
+        let bytes = std::mem::take(&mut self.pending_bytes).saturating_add(extra_bytes);
         if self
             .sink
             .admit(window, certified, events, bytes)
@@ -946,10 +1114,11 @@ where
         true
     }
 
-    /// Count what the relay read: its own meter, or `kept` when it keeps none.
-    fn read_bytes(&mut self, kept: u64) {
-        let bytes = self.relay.take_fetched_bytes().max(kept);
-        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
+    /// Drain wire bytes metered on a failed or interrupted read that returned
+    /// no kept events.
+    fn read_unattributed_bytes(&mut self) {
+        let bytes = self.relay.take_fetched_bytes();
+        self.unattributed_bytes = self.unattributed_bytes.saturating_add(bytes);
         self.bytes_left = self.bytes_left.saturating_sub(bytes);
     }
 
@@ -1024,4 +1193,37 @@ fn event_bytes(events: &[Event]) -> u64 {
         .iter()
         .map(|event| event.as_json().len() as u64)
         .fold(0u64, u64::saturating_add)
+}
+
+fn distribute_bytes(total_bytes: u64, weights: &[u64]) -> Vec<u64> {
+    if weights.is_empty() {
+        return Vec::new();
+    }
+    if total_bytes == 0 {
+        return vec![0; weights.len()];
+    }
+    let total_weight: u128 = weights.iter().map(|&w| u128::from(w)).sum();
+    if total_weight == 0 {
+        let count = weights.len() as u64;
+        let base = total_bytes / count;
+        let rem = (total_bytes % count) as usize;
+        return (0..weights.len())
+            .map(|idx| base + u64::from(idx < rem))
+            .collect();
+    }
+    let mut shares: Vec<u64> = weights
+        .iter()
+        .map(|&w| ((u128::from(total_bytes) * u128::from(w)) / total_weight) as u64)
+        .collect();
+    let assigned: u64 = shares.iter().copied().sum();
+    let remainder = total_bytes.saturating_sub(assigned);
+    if remainder > 0
+        && let Some((max_idx, _)) = weights
+            .iter()
+            .enumerate()
+            .max_by(|(li, lw), (ri, rw)| lw.cmp(rw).then_with(|| ri.cmp(li)))
+    {
+        shares[max_idx] = shares[max_idx].saturating_add(remainder);
+    }
+    shares
 }

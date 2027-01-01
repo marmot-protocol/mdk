@@ -47,9 +47,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cgka_traits::transport_adapter::TransportEndpointRejectionCategory;
 use nostr::message::MachineReadablePrefix;
-use nostr::prelude::{Event, Filter, Kind, SingleLetterTag, Timestamp};
+use nostr::prelude::{Event, Filter};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+use crate::compare::CompareScope;
 
 #[cfg(feature = "sdk")]
 pub(crate) mod hint_tap;
@@ -64,10 +66,10 @@ pub(crate) use sdk::NegFailure;
 pub use sdk::SdkSweepRelay;
 
 /// Marmot group message kind.
-const GROUP_MESSAGE_KIND: u16 = 445;
+pub(crate) const GROUP_MESSAGE_KIND: u16 = 445;
 
 /// NIP-59 gift wrap kind: an account inbox's events.
-const GIFT_WRAP_KIND: u16 = 1059;
+pub(crate) const GIFT_WRAP_KIND: u16 = 1059;
 
 /// What one sweep or comparison walks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -92,33 +94,12 @@ impl SweepRoute {
     }
 
     fn second_filter(&self, since: u64, until: u64) -> Filter {
-        let (kind, tag, value) = match self {
-            Self::Group { nostr_group_id } => (GROUP_MESSAGE_KIND, 'h', nostr_group_id),
-            Self::Inbox { pubkey } => (GIFT_WRAP_KIND, 'p', pubkey),
-        };
-        Filter::new()
-            .kind(Kind::from(kind))
-            .custom_tag(
-                SingleLetterTag::from_char(tag).expect("a valid single-letter tag"),
-                hex::encode(value),
-            )
-            .since(Timestamp::from_secs(since))
-            .until(Timestamp::from_secs(until))
+        CompareScope::from(self).filter(since, until)
     }
 
     /// Whether an event a relay returned belongs to this route.
     pub(crate) fn matches(&self, event: &Event) -> bool {
-        let (kind, tag, value) = match self {
-            Self::Group { nostr_group_id } => (GROUP_MESSAGE_KIND, "h", nostr_group_id),
-            Self::Inbox { pubkey } => (GIFT_WRAP_KIND, "p", pubkey),
-        };
-        event.kind == Kind::from(kind)
-            && event.tags.iter().any(|candidate| {
-                let parts = candidate.as_slice();
-                parts.len() >= 2
-                    && parts[0] == tag
-                    && hex::decode(&parts[1]).ok().as_deref() == Some(value.as_slice())
-            })
+        CompareScope::from(self).matches(event)
     }
 }
 
@@ -173,6 +154,15 @@ pub struct SliceQuery {
     pub limit: Option<u32>,
 }
 
+/// Remaining event and wire-byte allowance for one slice fetch, enforced on
+/// every internal relay request (including a remembered-page probe and any
+/// follow-up retry).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SliceBudget {
+    pub max_events: u64,
+    pub max_bytes: u64,
+}
+
 impl SliceQuery {
     pub fn filter(&self) -> Filter {
         self.route.slice_filter(self.since, self.until, self.limit)
@@ -192,14 +182,7 @@ pub struct GroupBatchSliceQuery {
 impl GroupBatchSliceQuery {
     /// The single Nostr filter for this multi-`#h` kind-445 slice REQ.
     pub fn filter(&self) -> Filter {
-        let filter = Filter::new()
-            .kind(Kind::from(GROUP_MESSAGE_KIND))
-            .custom_tags(
-                SingleLetterTag::from_char('h').expect("a valid single-letter tag"),
-                self.nostr_group_ids.iter().map(hex::encode),
-            )
-            .since(Timestamp::from_secs(self.since))
-            .until(Timestamp::from_secs(self.until));
+        let filter = CompareScope::Groups(&self.nostr_group_ids).filter(self.since, self.until);
         match self.limit {
             Some(limit) => filter.limit(limit as usize),
             None => filter,
@@ -321,6 +304,43 @@ pub trait SweepRelay: Send + Sync {
 
     async fn fetch_slice(&self, query: SliceQuery) -> SliceReply;
 
+    /// Like [`Self::fetch_slice`], applying `budget` to every internal relay
+    /// request (including a remembered-page probe and any follow-up retry).
+    /// Relays that issue at most one request per call may inherit the default,
+    /// which clamps `query.limit` to `budget.max_events` and delegates to
+    /// [`Self::fetch_slice`].
+    async fn fetch_slice_with_budget(
+        &self,
+        mut query: SliceQuery,
+        budget: SliceBudget,
+    ) -> SliceReply {
+        if budget.max_events == 0 || budget.max_bytes == 0 {
+            return SliceReply::Answered {
+                events: Vec::new(),
+                received: 0,
+                more: true,
+            };
+        }
+        let cap = u32::try_from(budget.max_events).unwrap_or(u32::MAX);
+        let effective = query.limit.map_or(cap, |limit| limit.min(cap));
+        let clamped = Some(effective) != query.limit;
+        query.limit = Some(effective);
+        match self.fetch_slice(query).await {
+            SliceReply::Answered {
+                events,
+                received,
+                more: _,
+            } if clamped && received.max(events.len()) >= effective as usize => {
+                SliceReply::Answered {
+                    events,
+                    received,
+                    more: true,
+                }
+            }
+            reply => reply,
+        }
+    }
+
     /// Whether this relay supports multi-`#h` batched group slice queries
     /// ([`Self::fetch_group_batch_slice`]). Single-route implementations
     /// inherit `false` and fall back cleanly to per-route [`Self::fetch_slice`].
@@ -344,6 +364,14 @@ pub trait SweepRelay: Send + Sync {
     /// a relay that does not meter what it reads; a caller budgeting bytes
     /// then counts the events it gets.
     fn take_fetched_bytes(&self) -> u64 {
+        0
+    }
+
+    /// EVENT frames read for slice queries since the last call across every
+    /// internal request (including a remembered-page probe discarded before a
+    /// retry). Zero for a relay that does not meter slice events separately;
+    /// callers then count the events returned in the reply.
+    fn take_fetched_events(&self) -> u64 {
         0
     }
 
@@ -743,6 +771,7 @@ pub(crate) struct RequestPacer<'a> {
     last_request: Option<Instant>,
     rate_limited_in_a_row: u32,
     blocked_in_a_row: u32,
+    rate_limit_wait_until: Option<Instant>,
 }
 
 impl<'a> RequestPacer<'a> {
@@ -758,6 +787,7 @@ impl<'a> RequestPacer<'a> {
             last_request: None,
             rate_limited_in_a_row: 0,
             blocked_in_a_row: 0,
+            rate_limit_wait_until: None,
         }
     }
 
@@ -778,6 +808,11 @@ impl<'a> RequestPacer<'a> {
         self.rate_limited_in_a_row > 0
     }
 
+    pub(crate) fn rate_limit_wait_until(&self) -> Option<Instant> {
+        self.rate_limit_wait_until
+            .filter(|&until| until > Instant::now())
+    }
+
     pub(crate) fn answered(&mut self, answers: &mut u32) {
         *answers += 1;
         self.sending();
@@ -787,6 +822,7 @@ impl<'a> RequestPacer<'a> {
     fn sending(&mut self) {
         self.rate_limited_in_a_row = 0;
         self.blocked_in_a_row = 0;
+        self.rate_limit_wait_until = None;
     }
 
     pub(crate) async fn refused(
@@ -798,16 +834,20 @@ impl<'a> RequestPacer<'a> {
         let policy = self.policy;
         let wait = match reason.0 {
             Some(TransportEndpointRejectionCategory::RateLimited) => {
-                if self.rate_limited_in_a_row >= policy.max_rate_limit_waits {
-                    return Err(Interrupt::RateLimited);
-                }
                 let wait = policy
                     .rate_limit_backoff
                     .saturating_mul(1 << self.rate_limited_in_a_row.min(16))
                     .min(policy.max_rate_limit_backoff);
+                let at = Instant::now() + wait;
+                self.rate_limit_wait_until = Some(at);
+                if self.rate_limited_in_a_row >= policy.max_rate_limit_waits {
+                    return Err(Interrupt::RateLimited);
+                }
                 self.rate_limited_in_a_row += 1;
                 *rate_limited_waits += 1;
-                wait
+                self.wait_until(at).await?;
+                self.rate_limit_wait_until = None;
+                return Ok(());
             }
             Some(TransportEndpointRejectionCategory::Blocked)
                 if self.blocked_in_a_row < policy.blocked_retries =>
@@ -1293,8 +1333,8 @@ async fn sleep_until_deadline(deadline: Option<Instant>) {
 
 #[cfg(test)]
 pub(crate) mod model_events {
-    use super::{Event, GROUP_MESSAGE_KIND, Kind, SweepRange, Timestamp};
-    use nostr::prelude::{EventId, Keys, PublicKey, Signature, Tag};
+    use super::{Event, GROUP_MESSAGE_KIND, SweepRange};
+    use nostr::prelude::{EventId, Keys, Kind, PublicKey, Signature, Tag, Timestamp};
 
     pub(crate) struct EventFactory {
         pubkey: PublicKey,

@@ -310,9 +310,10 @@ queue budget, so the client's other requests do not use up its relay's time.
 
 ## NIP-77 comparison
 
-`compare::run_comparison` compares one route's range on one relay with the ids the caller already holds there, a
-window at a time from the oldest end, and fetches each window's difference by id (at most 500 ids per REQ, fewer
-under the relay's cap). A window whose relay set reaches the 16,384-item limit may hide more, so it halves. A window
+`compare::run_comparison` compares a range of one route, or of several groups at once (`CompareScope`), on one relay
+with the ids the caller already holds there, a window at a time from the oldest end, and fetches each window's
+difference by id (at most 500 ids per REQ, fewer under the relay's cap). A window whose relay set reaches the
+16,384-item limit, or is exactly the relay's published `max_limit`, may hide more, so it halves. A window
 is certified once every id the relay named is fetched; a call cut by its deadline, its event or byte budget, a
 withheld id or a refusal hands over what it fetched uncertified, so its caller holds those events and the next call
 resumes without fetching them again. A fetch by id that ran out of time while events were arriving does the same and

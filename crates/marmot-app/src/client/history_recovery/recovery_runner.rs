@@ -84,7 +84,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use transport_nostr_adapter::HeldFrames;
-use transport_nostr_adapter::compare::CompareRelay;
+use transport_nostr_adapter::compare::{CompareEnd, CompareRelay};
 use transport_nostr_adapter::sweep::{RelayCaps, SweepEnd, SweepRelay, SweepRoute};
 
 pub(crate) use admission::{Admission, Admitted, LiveCount, LiveFence};
@@ -1201,7 +1201,28 @@ struct SettledUnit {
     recheck_complete: bool,
     recheck_caps_rearmed: bool,
     recheck_invalidated_cache: bool,
-    mark_served: bool,
+    served: Served,
+}
+
+/// What a settled unit does to its mark as served this round.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Served {
+    Keep,
+    Mark,
+    /// Ask it again this round: what a batch of its was refused for is out of
+    /// batching now.
+    Clear,
+    /// Settled `Advanced` (on `BudgetSpent`) or requeued `Unanswered` after
+    /// fetching events/bytes in an explicit-pass combined comparison while this
+    /// unit still owes part of its range: debit its per-pass fetch allowance
+    /// (distinct from SQLite attempt refunds on `Unanswered`) and leave it
+    /// eligible again in this pass until it finishes, stops advancing, or
+    /// spends a single unit's `(group_events, group_bytes)` allowance /
+    /// batch-turn cap.
+    BudgetShare {
+        events: u64,
+        bytes: u64,
+    },
 }
 
 enum LaneResult {
@@ -1372,7 +1393,7 @@ impl LaneOutcome {
                 recheck_complete: false,
                 recheck_caps_rearmed: false,
                 recheck_invalidated_cache: false,
-                mark_served: false,
+                served: Served::Keep,
             }],
             false,
             false,
@@ -1386,8 +1407,9 @@ struct LaneRequest {
     work: PickedWork,
     fenced: bool,
     held_at_pick: bool,
-    compares: bool,
+    compares: select::Compares,
     pass: Option<PassBound>,
+    remaining_budgets: BTreeMap<UnitKey, (u64, u64)>,
     cancel: CancellationToken,
 }
 
@@ -1613,6 +1635,7 @@ fn track_begun_debt(
     turn: &DebtTurn<'_>,
     open: &OpenAttempts,
     plan: &select::SweepPlan,
+    compares: bool,
     repair: bool,
     fenced: bool,
 ) -> Option<audit::FetchAudit> {
@@ -1623,7 +1646,7 @@ fn track_begun_debt(
         turn,
         &plan.key,
         plan.best_effort,
-        plan.compare.is_some(),
+        compares,
         |route| audit::debt_purpose(turn, route, repair, fenced),
         !plan.best_effort && audit::probing(plan.prior.as_ref()),
         &plan.ranges,
@@ -1874,7 +1897,7 @@ impl<H: RunnerHost> LaneContext<H> {
                 recheck_complete: false,
                 recheck_caps_rearmed: false,
                 recheck_invalidated_cache: false,
-                mark_served: false,
+                served: Served::Keep,
             }],
             true,
             would_not_compare,
@@ -1882,24 +1905,115 @@ impl<H: RunnerHost> LaneContext<H> {
         )
     }
 
+    /// Compare the batch's groups together, then settle each.
     #[expect(
         clippy::too_many_arguments,
-        reason = "lane metadata, entries, audits, bytes, routes, suppression, wait and start are distinct inputs"
+        reason = "lane metadata, entries, audits, plan, pass bound, cancel token, and pause watch are distinct inputs"
     )]
-    async fn settle_proven_batch(
+    async fn run_batch_compare(
+        &self,
+        meta: LaneMeta,
+        entries: Vec<select::BegunBatchEntry>,
+        audits: Vec<Option<audit::FetchAudit>>,
+        plan: &compare::BatchCompare,
+        pass: Option<&PassBound>,
+        remaining_budgets: &BTreeMap<UnitKey, (u64, u64)>,
+        cancel: &CancellationToken,
+        pause_preempt: Option<watch::Receiver<bool>>,
+    ) -> LaneOutcome {
+        let mut budget_cap: Option<(u64, u64)> = None;
+        for entry in &entries {
+            if let Some(&(rem_events, rem_bytes)) = remaining_budgets.get(&entry.plan.key) {
+                budget_cap = Some(match budget_cap {
+                    Some((events, bytes)) => (events.min(rem_events), bytes.min(rem_bytes)),
+                    None => (
+                        self.policy.staging.group_events.min(rem_events),
+                        self.policy.staging.group_bytes.min(rem_bytes),
+                    ),
+                });
+            }
+        }
+        let started = Instant::now();
+        let deadline = started + self.policy.compare_quantum;
+        let compared = run_preemptible(cancel, pass, pause_preempt, |preempt| {
+            let entries = &entries;
+            async move {
+                compare::run_batch(
+                    &*self.host,
+                    entries,
+                    plan,
+                    deadline,
+                    &preempt,
+                    &self.policy,
+                    budget_cap,
+                    Arc::clone(&self.signals.staged_events),
+                )
+                .await
+            }
+        })
+        .await;
+        let transport_stopped =
+            matches!(compared.end, CompareEnd::Unreachable(_)) && self.host.transport_stopping();
+        let compared_end = if transport_stopped {
+            CompareEnd::Cancelled
+        } else {
+            compared.end
+        };
+        let suppression = if transport_stopped {
+            quantum::BatchSuppression::None
+        } else {
+            compared.suppression
+        };
+        let routes = compared
+            .reports
+            .into_iter()
+            .map(|(report, late)| {
+                let report = preempted_by_transport_stop(&*self.host, report);
+                quantum::BatchRoute::Staged(report, late)
+            })
+            .collect();
+        self.settle_batch(
+            meta,
+            entries,
+            audits,
+            compared.unstaged_bytes,
+            routes,
+            Some(compared_end),
+            suppression,
+            compared.relay_wait_until,
+            pass.is_some(),
+            started,
+        )
+        .await
+    }
+
+    /// Settle every route of a batch, each by its own report. `compared` is how a
+    /// comparison ended, for the audit.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "lane metadata, entries, audits, bytes, routes, ends, wait and start are distinct inputs"
+    )]
+    async fn settle_batch(
         &self,
         meta: LaneMeta,
         entries: Vec<select::BegunBatchEntry>,
         audits: Vec<Option<audit::FetchAudit>>,
         batch_bytes: u64,
-        staged_routes: Vec<quantum::BatchRouteStage>,
+        staged_routes: Vec<quantum::BatchRoute>,
+        compared: Option<CompareEnd>,
         suppression: quantum::BatchSuppression,
         relay_wait_until: Option<Instant>,
+        explicit_pass: bool,
         started: Instant,
     ) -> LaneOutcome {
         let policy = self.policy;
         let open = self.open.clone();
         let batch_routes = entries.len();
+        let batch_late: u64 = staged_routes
+            .iter()
+            .map(quantum::BatchRoute::late_findings)
+            .fold(0, u64::saturating_add);
+        let suppressed = !matches!(suppression, quantum::BatchSuppression::None);
         let duration_ms = elapsed_ms(started);
         let raced_counts: Vec<u64> = {
             let mut races = self.races.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1930,7 +2044,9 @@ impl<H: RunnerHost> LaneContext<H> {
                             let route_refs: Vec<(&TransportReconciliationRoute, u64)> = entries
                                 .iter()
                                 .zip(&staged_routes)
-                                .map(|(entry, stage)| (&entry.plan.key.route, stage.fetched_bytes))
+                                .map(|(entry, stage)| {
+                                    (&entry.plan.key.route, stage.uncharged_bytes())
+                                })
                                 .collect();
                             charge_batch_bytes(turn, batch_bytes, &route_refs)
                         } else {
@@ -1940,7 +2056,7 @@ impl<H: RunnerHost> LaneContext<H> {
                         let mut charged_account_bytes = 0u64;
                         for (entry, staged_input) in entries.iter().zip(&staged_routes) {
                             let res = turn.app.with_savepoint(|| {
-                                quantum::stage_and_settle_batch_route(
+                                quantum::settle_batch_route(
                                     turn,
                                     &entry.plan,
                                     staged_input,
@@ -1950,7 +2066,7 @@ impl<H: RunnerHost> LaneContext<H> {
                             });
                             if !batch_bytes_charged && res.is_ok() {
                                 charged_account_bytes = charged_account_bytes
-                                    .saturating_add(staged_input.fetched_bytes);
+                                    .saturating_add(staged_input.uncharged_bytes());
                             }
                             outcomes.push(res);
                         }
@@ -1963,25 +2079,6 @@ impl<H: RunnerHost> LaneContext<H> {
                         Ok::<_, StorageError>(outcomes)
                     })
                 };
-                let fallback_for =
-                    |staged_input: &quantum::BatchRouteStage| quantum::QuantumReport {
-                        end: SweepEnd::SinkFailed,
-                        requests: staged_input.requests,
-                        answers: staged_input.answers,
-                        partial: staged_input.partial,
-                        rate_limited: false,
-                        unstaged_bytes: 0,
-                        fetched_bytes: staged_input.fetched_bytes,
-                        newly_covered_seconds: 0,
-                        proved_seconds: staged_input.proved_seconds,
-                        proved_events: staged_input.proved_events,
-                        events_fetched: staged_input.events_fetched,
-                        events_staged: 0,
-                        asked: staged_input.delta,
-                        delta: staged_input.delta,
-                        observed_cap: staged_input.observed_cap,
-                        stop: Some(quantum::SinkStop::Local),
-                    };
                 let mut outcomes = batch_outcomes
                     .unwrap_or_else(|error| {
                         log_failure("batch_settle", error);
@@ -1990,6 +2087,7 @@ impl<H: RunnerHost> LaneContext<H> {
                     .into_iter();
                 let mut results = Vec::with_capacity(entries.len());
                 let mut escalations = Vec::new();
+                let mut primary_debit_bytes = 0u64;
                 for (index, (((entry, staged_input), fetch_audit), raced)) in entries
                     .into_iter()
                     .zip(staged_routes)
@@ -2001,16 +2099,12 @@ impl<H: RunnerHost> LaneContext<H> {
                         audit: fetch_audit,
                         end,
                         duration_ms,
-                        late_findings: 0,
+                        late_findings: staged_input.late_findings(),
                         raced,
                     };
                     let (report, outcome) = match outcomes.next() {
                         Some(Ok((report, outcome, after, escalation))) => {
-                            let audit_end = if report.end == SweepEnd::SinkFailed {
-                                marmot_forensics::RecoveryRunnerFetchEnd::SinkFailed
-                            } else {
-                                staged_input.audit_end
-                            };
+                            let audit_end = staged_input.audit_end(report.end, compared);
                             finish_settled_debt(
                                 turn,
                                 &open,
@@ -2029,15 +2123,47 @@ impl<H: RunnerHost> LaneContext<H> {
                             if let Some(Err(error)) = failed {
                                 log_failure("batch_settle", error);
                             }
+                            let report = staged_input.failed();
                             finish_settled_attempt(
                                 turn,
                                 &open,
                                 &entry.plan.key,
-                                &fallback_for(&staged_input),
+                                &report,
                                 None,
                                 finish(marmot_forensics::RecoveryRunnerFetchEnd::SinkFailed),
                             );
-                            (None, RecoveryUnitOutcome::LocalFailure)
+                            // What a comparison staged before stays.
+                            let staged = matches!(staged_input, quantum::BatchRoute::Staged(..));
+                            (staged.then_some(report), RecoveryUnitOutcome::LocalFailure)
+                        }
+                    };
+                    let debit_bytes = report
+                        .as_ref()
+                        .map_or(0, |report| staged_input.attributed_fetched_bytes(report));
+                    if index == 0 {
+                        primary_debit_bytes = debit_bytes;
+                    }
+                    let fetched_budget = report
+                        .as_ref()
+                        .is_some_and(|report| report.events_fetched > 0 || debit_bytes > 0);
+                    let requeued_unanswered =
+                        outcome == RecoveryUnitOutcome::Unanswered && fetched_budget;
+                    let served = if explicit_pass
+                        && let Some(report) = report.as_ref()
+                        && ((compared == Some(CompareEnd::BudgetSpent)
+                            && ((outcome == RecoveryUnitOutcome::Advanced
+                                && report.end != SweepEnd::Finished)
+                                || requeued_unanswered))
+                            || (index > 0 && requeued_unanswered))
+                    {
+                        Served::BudgetShare {
+                            events: report.events_fetched,
+                            bytes: debit_bytes,
+                        }
+                    } else {
+                        match (index, outcome) {
+                            (0, _) | (_, RecoveryUnitOutcome::Unanswered) => Served::Keep,
+                            _ => Served::Mark,
                         }
                     };
                     results.push(SettledUnit {
@@ -2048,8 +2174,35 @@ impl<H: RunnerHost> LaneContext<H> {
                         recheck_complete: false,
                         recheck_caps_rearmed: false,
                         recheck_invalidated_cache: false,
-                        mark_served: index > 0,
+                        served,
                     });
+                }
+                // The batch served others, or it is not asked this way again:
+                // its first chat still waits for its turn. Debit any fetched
+                // events/bytes first (using the full attributed fetch total,
+                // including any uncovered/capped later sweep window) so a chat
+                // that spent its remaining allowance on an uncertified or
+                // taken-back reply defers fallback instead of receiving that
+                // allowance again.
+                let others = results
+                    .iter()
+                    .any(|unit| matches!(unit.served, Served::Mark | Served::BudgetShare { .. }));
+                if let Some(first) = results.first_mut()
+                    && first.outcome == RecoveryUnitOutcome::Unanswered
+                    && !matches!(first.served, Served::BudgetShare { .. })
+                    && (suppressed || (compared.is_some() && others))
+                {
+                    if explicit_pass
+                        && let Some(report) = first.report.as_ref()
+                        && (report.events_fetched > 0 || primary_debit_bytes > 0)
+                    {
+                        first.served = Served::BudgetShare {
+                            events: report.events_fetched,
+                            bytes: primary_debit_bytes,
+                        };
+                    } else {
+                        first.served = Served::Clear;
+                    }
                 }
                 (results, escalations)
             })
@@ -2064,6 +2217,12 @@ impl<H: RunnerHost> LaneContext<H> {
                     .record_recovery_failure(&meta.relay, failure)
                     .await;
             }
+        }
+        if batch_late > 0 {
+            self.signals
+                .late_findings
+                .fetch_add(batch_late, Ordering::Relaxed);
+            LATE_FINDINGS.fetch_add(batch_late, Ordering::Relaxed);
         }
         let outcome = LaneOutcome::ran_units(meta, settled_units, true, false, suppression)
             .with_relay_wait_until(relay_wait_until);
@@ -2208,7 +2367,8 @@ impl<H: RunnerHost> LaneContext<H> {
                 else {
                     return Ok(BeginGate::Raced);
                 };
-                let fetch_audit = track_begun_debt(turn, &open, &plan, false, false);
+                let compares = plan.compare.is_some();
+                let fetch_audit = track_begun_debt(turn, &open, &plan, compares, false, false);
                 Ok(BeginGate::Begun((plan, fetch_audit)))
             })
             .await
@@ -2247,6 +2407,7 @@ impl<H: RunnerHost> LaneContext<H> {
                 plan,
                 fetch_audit,
                 Some(bound),
+                None,
                 &cancel,
                 None,
             )
@@ -2266,14 +2427,21 @@ impl<H: RunnerHost> LaneContext<H> {
         plan: select::SweepPlan,
         fetch_audit: Option<audit::FetchAudit>,
         pass: Option<&PassBound>,
+        remaining_budget: Option<(u64, u64)>,
         cancel: &CancellationToken,
         pause_preempt: Option<watch::Receiver<bool>>,
     ) -> LaneOutcome {
         let policy = self.policy;
+        let mut compare_policy = policy;
+        if let Some((rem_events, rem_bytes)) = remaining_budget {
+            compare_policy.staging.group_events =
+                compare_policy.staging.group_events.min(rem_events);
+            compare_policy.staging.group_bytes = compare_policy.staging.group_bytes.min(rem_bytes);
+        }
         let best_effort = candidate.best_effort;
         let started = Instant::now();
         let quantum = match plan.compare {
-            Some(_) => policy.compare_quantum,
+            Some(_) => compare_policy.compare_quantum,
             None => policy.quantum,
         };
         let deadline = started + quantum;
@@ -2300,14 +2468,22 @@ impl<H: RunnerHost> LaneContext<H> {
                             compared,
                             deadline,
                             &preempt,
-                            &policy,
+                            &compare_policy,
                             Some(Arc::clone(&self.signals.staged_events)),
                         )
                         .await;
                         (report, Some(facts))
                     }
                     None => {
-                        let report = quantum::run(host, plan, deadline, &preempt, &policy).await;
+                        let sweep_budget = remaining_budget.map(|(rem_events, rem_bytes)| {
+                            (
+                                policy.staging.group_events.min(rem_events),
+                                policy.staging.group_bytes.min(rem_bytes),
+                            )
+                        });
+                        let report =
+                            quantum::run(host, plan, deadline, &preempt, &policy, sweep_budget)
+                                .await;
                         (report, None)
                     }
                 }
@@ -2385,6 +2561,7 @@ impl<H: RunnerHost> LaneContext<H> {
 
         let primary_for_turn = primary.clone();
         let peers_for_turn = peers.clone();
+        let remaining_budgets = req.remaining_budgets.clone();
         let is_background = req.pass.is_none();
         let paused = self.paused.clone();
         let hints = self.hints.clone();
@@ -2437,6 +2614,7 @@ impl<H: RunnerHost> LaneContext<H> {
                     compares,
                     &policy,
                     probe_since,
+                    &remaining_budgets,
                 )?;
                 if maintenance_paused
                     && turn.app.recovery_non_uncover_fence_revision() == rev_before
@@ -2450,26 +2628,26 @@ impl<H: RunnerHost> LaneContext<H> {
                 };
                 match begun {
                     BegunBatch::Single(plan) => {
-                        let fetch_audit = track_begun_debt(turn, &open, &plan, repair, fenced);
+                        let compares = plan.compare.is_some();
+                        let fetch_audit =
+                            track_begun_debt(turn, &open, &plan, compares, repair, fenced);
                         Ok(BeginGate::Begun(BegunBatchWithAudit::Single(
                             plan,
                             Box::new(fetch_audit),
                         )))
                     }
-                    BegunBatch::Batch {
-                        entries,
-                        query_since,
-                        query_until,
-                    } => {
+                    BegunBatch::Batch { entries, work } => {
+                        let compares = matches!(work, select::BatchWork::Compare(_));
                         let audits = entries
                             .iter()
-                            .map(|entry| track_begun_debt(turn, &open, &entry.plan, repair, fenced))
+                            .map(|entry| {
+                                track_begun_debt(turn, &open, &entry.plan, compares, repair, fenced)
+                            })
                             .collect();
                         Ok(BeginGate::Begun(BegunBatchWithAudit::Batch {
                             entries,
                             audits,
-                            query_since,
-                            query_until,
+                            work,
                         }))
                     }
                 }
@@ -2489,8 +2667,9 @@ impl<H: RunnerHost> LaneContext<H> {
             }
         };
 
-        let (mut entries, mut audits, query_since, query_until) = match begun {
+        let (mut entries, mut audits, work) = match begun {
             BegunBatchWithAudit::Single(plan, fetch_audit) => {
+                let remaining_budget = req.remaining_budgets.get(&plan.key).copied();
                 return self
                     .execute_single_debt_plan(
                         meta,
@@ -2498,6 +2677,7 @@ impl<H: RunnerHost> LaneContext<H> {
                         *plan,
                         *fetch_audit,
                         req.pass.as_ref(),
+                        remaining_budget,
                         &req.cancel,
                         pause_preempt,
                     )
@@ -2506,17 +2686,40 @@ impl<H: RunnerHost> LaneContext<H> {
             BegunBatchWithAudit::Batch {
                 entries,
                 audits,
-                query_since,
-                query_until,
-            } => (entries, audits, query_since, query_until),
+                work,
+            } => (entries, audits, work),
         };
 
         let started = Instant::now();
-        let deadline = started + policy.quantum;
         tracing::debug!(
             target: TARGET,
             method = "batch_attempt_started",
             routes = entries.len(),
+            compared = matches!(work, select::BatchWork::Compare(_)),
+        );
+        let (query_since, query_until) = match work {
+            select::BatchWork::Sweep { since, until } => (since, until),
+            select::BatchWork::Compare(plan) => {
+                return self
+                    .run_batch_compare(
+                        meta,
+                        entries,
+                        audits,
+                        &plan,
+                        req.pass.as_ref(),
+                        &req.remaining_budgets,
+                        &req.cancel,
+                        pause_preempt,
+                    )
+                    .await;
+            }
+        };
+        let deadline = started + policy.quantum;
+        debug_assert!(
+            entries
+                .iter()
+                .all(|entry| !req.remaining_budgets.contains_key(&entry.plan.key)),
+            "quiet-sweep batching must not include units with explicit-pass remaining budgets"
         );
 
         let execution = run_preemptible(
@@ -2549,15 +2752,21 @@ impl<H: RunnerHost> LaneContext<H> {
                     suppression,
                     relay_wait_until,
                 } => {
+                    let settled = staged_routes
+                        .into_iter()
+                        .map(quantum::BatchRoute::Stage)
+                        .collect();
                     return self
-                        .settle_proven_batch(
+                        .settle_batch(
                             meta,
                             entries,
                             audits,
                             batch_bytes,
-                            staged_routes,
+                            settled,
+                            None,
                             suppression,
                             relay_wait_until,
+                            req.pass.is_some(),
                             started,
                         )
                         .await;
@@ -2582,12 +2791,14 @@ impl<H: RunnerHost> LaneContext<H> {
                             primary_entry.plan.observed_cap.max(Some(cap));
                     }
                     // Run ordinary single-route sweep on primary within the
-                    // remaining quantum deadline.
+                    // remaining quantum deadline (quiet-sweep batches exclude
+                    // units carrying an explicit-pass remaining budget above).
                     let mut report =
                         run_preemptible(&req.cancel, req.pass.as_ref(), pause_preempt, |preempt| {
                             let plan = &primary_entry.plan;
                             async move {
-                                quantum::run(&*self.host, plan, deadline, &preempt, &policy).await
+                                quantum::run(&*self.host, plan, deadline, &preempt, &policy, None)
+                                    .await
                             }
                         })
                         .await;
@@ -2858,7 +3069,7 @@ impl<H: RunnerHost> LaneContext<H> {
                 recheck_complete: settled.complete,
                 recheck_caps_rearmed: caps_rearmed,
                 recheck_invalidated_cache: settled.invalidate_recheck_cache,
-                mark_served: false,
+                served: Served::Keep,
             }],
             true,
             would_not_compare,
@@ -2872,8 +3083,7 @@ enum BegunBatchWithAudit {
     Batch {
         entries: Vec<select::BegunBatchEntry>,
         audits: Vec<Option<audit::FetchAudit>>,
-        query_since: u64,
-        query_until: u64,
+        work: select::BatchWork,
     },
 }
 
@@ -3084,7 +3294,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         pass: Option<PassBound>,
         cancel: CancellationToken,
     ) -> LaneRequest {
-        let compares = self.memory.compares(&work.primary.key.relay);
+        let compares = self
+            .memory
+            .compares(&work.primary.key.relay, self.host.now_seconds());
         let probe_since = self.memory.probe_since(&work.primary);
         let groups: Vec<Vec<u8>> = std::iter::once(&work.primary)
             .chain(&work.batch_peers)
@@ -3104,6 +3316,19 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             heard_retry: self.memory.is_heard_retry(&work.primary),
             connectivity_gen: self.seen_connectivity_restored,
         };
+        let remaining_budgets = if pass.is_some() {
+            std::iter::once(&work.primary)
+                .chain(&work.batch_peers)
+                .filter_map(|candidate| {
+                    let remaining = self
+                        .memory
+                        .remaining_batch_budget(&candidate.key, &self.policy)?;
+                    Some((candidate.key.clone(), remaining))
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         LaneRequest {
             meta,
             work,
@@ -3111,6 +3336,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             held_at_pick,
             compares,
             pass,
+            remaining_budgets,
             cancel,
         }
     }
@@ -3127,6 +3353,13 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             quantum::BatchSuppression::Relay => {
                 let now = self.host.now_seconds();
                 self.memory.suppress_batch_relay(
+                    &outcome.meta.relay,
+                    now.saturating_add(select::BATCH_SATURATION_COOLDOWN_SECS),
+                );
+            }
+            quantum::BatchSuppression::Comparisons => {
+                let now = self.host.now_seconds();
+                self.memory.suppress_comparisons(
                     &outcome.meta.relay,
                     now.saturating_add(select::BATCH_SATURATION_COOLDOWN_SECS),
                 );
@@ -3166,8 +3399,16 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     if let Some(report) = &unit.report {
                         self.refresh_staged_group(&unit.candidate, report);
                     }
-                    if unit.mark_served {
-                        self.memory.mark_served(unit.candidate.key.clone());
+                    match unit.served {
+                        Served::Keep => {}
+                        Served::Mark => self.memory.mark_served(unit.candidate.key.clone()),
+                        Served::Clear => self.memory.clear_served(&unit.candidate.key),
+                        Served::BudgetShare { events, bytes } => self.memory.record_batch_budget(
+                            unit.candidate.key.clone(),
+                            events,
+                            bytes,
+                            &self.policy,
+                        ),
                     }
                     if unit.candidate.recheck {
                         self.memory.recheck_settled(
@@ -4108,7 +4349,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 &in_flight.relays,
                 &in_flight_groups,
                 available_slots,
-                self.policy.max_quiet_sweep_batch_routes,
+                &self.policy,
             ) {
                 PickMany::Units {
                     units,
@@ -4198,9 +4439,14 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     /// One explicit pass in place, as a directly owned client's `sync()` and
     /// `next_event()` will run it after the switch-over: each unit due now runs
     /// once, in the runner's order, until every one has run or `budget` is
-    /// spent. A unit it does not reach keeps its debt. A quantum the budget
-    /// cuts gives its request in flight up to the sweep's interrupt grace
-    /// (`INTERRUPT_GRACE`) to report what it read.
+    /// spent (a unit that settled `Advanced` on `BudgetSpent` or requeued
+    /// `Unanswered` after fetching events/bytes in a combined comparison while
+    /// still owing debt may join subsequent steps in the same pass up to its
+    /// single-unit `(group_events, group_bytes)` fetch allowance — tracked
+    /// separately from SQLite attempt refunds — and
+    /// `max_quiet_sweep_batch_routes` turn cap). A unit it does not reach keeps
+    /// its debt. A quantum the budget cuts gives its request in flight up to
+    /// the sweep's interrupt grace (`INTERRUPT_GRACE`) to report what it read.
     pub(crate) async fn run_pass(&mut self, budget: Duration) -> PassReport {
         self.run_pass_within(&PassBound::within(budget)).await
     }
@@ -4222,6 +4468,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 Step::Idle { .. } | Step::Stopped => break,
             }
         }
+        self.memory.clear_batch_spent();
         report
     }
 
@@ -4251,7 +4498,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             &empty,
             &empty_groups,
             1,
-            self.policy.max_quiet_sweep_batch_routes,
+            &self.policy,
         ) {
             PickMany::Units { mut units, .. } => units.pop().expect("pick_many returned non-empty"),
             PickMany::Idle { next_due, .. } => {

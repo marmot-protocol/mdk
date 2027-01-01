@@ -28,7 +28,7 @@ for reconnect/backoff and relay status mechanics.
 | `src/pairing.rs` | Device-pairing messages as rumors gift-wrapped to the account's own key. |
 | `src/relay_list.rs` | NIP-65 kind `10002` and Marmot inbox kind `10050` relay-list event building. |
 | `src/sweep/` | Time-sliced resumable history sweep (#2660 phase 3): engine over `SweepRelay`, caller-owned sink and cursor store; `sdk.rs` is the SDK-backed relay, whose REQs are finite requests; `hint_tap.rs` counts each live REQ's reply frames. Called by `marmot-app`'s recovery runner `quantum.rs`, which owns account history debt by default since PR 5g. |
-| `src/compare/` | NIP-77 comparison of one (route, relay, range) against the caller's held ids (#2660 phase 4): windows under the relay's set limit, differences fetched by id oldest first, each window certified once every id the relay holds there is fetched or held. Called by the same recovery runner's `compare.rs`; its `host.rs` builds `SdkSweepRelay` from the account's existing pool. |
+| `src/compare/` | NIP-77 comparison of one `(route, relay, range)` or several group routes (`CompareScope`) on one relay against the caller's held ids (#2660 phase 4, #5119): windows under the relay's set limit (and not equal to its published `max_limit`), differences fetched by id oldest first, each window certified once every id the relay holds there is fetched or held. Called by the same recovery runner's `compare.rs`; its `host.rs` builds `SdkSweepRelay` from the account's existing pool. |
 | `src/replay_fence.rs` | Fences on a group's live frames (#2660 phase 4): arming at a counted EOSE, the owner's `ReplayFencePlan` answers, partial release, owner-completed holds, buffered live frames, held or waiting for admission, moving to the coverage a fresh activation installs, and the history copies its REQs ask for again owed there. Enabled by the recovery runner from PR 5g. |
 | `src/finite_req.rs` | Finite requests (#2885): history REQs sent through `Relay::send_msg` under reserved ids, whose replies a transport wrapper takes off the connection before nostr-sdk's reader and the caller's task verifies and counts. |
 | `src/lock_order.rs` | Runtime-enforced `FiniteLockRank` / `OrderedMutex` hierarchy for `finite_req.rs` (`sdk`-gated); new `std::sync` locks in `finite_req` take a rank here, and out-of-order or same-rank blocking acquisitions panic in debug and release builds. |
@@ -246,7 +246,9 @@ for reconnect/backoff and relay status mechanics.
   id set; NIP-67 `more` always splits). Count proofs hold only for kinds everyone may read: strfry spends its cap on events it
   withholds; do not sweep a restricted-read kind without another proof. Admit before saving the cursor,
   and never count a refusal, rate limit or unreachable relay as an empty page. `SdkSweepRelay` gives every NIP-77
-  comparison and ids REQ an explicit `limit`, and a comparison that fills it proves nothing. `SdkSweepRelay` dials nothing: its endpoint must already be in the client's pool.
+  comparison and ids REQ an explicit `limit`, and a comparison or single-second fallback (`fetch_second`) that fills
+  its limit or returns exactly the relay's published `max_limit` (`ids.len() == cap as usize`) proves nothing
+  (`SecondReply::Unproven`). `SdkSweepRelay` dials nothing: its endpoint must already be in the client's pool.
 - Never drop a request its relay can end itself (mdk#2719). Both drivers run each request through `ask_until_cut`: on
   its deadline or cancellation it calls the relay's `interrupt`, and when that returns `true` awaits the request for
   up to `INTERRUPT_GRACE` before dropping it, and keeps its events only when it is partial (below). `SdkSweepRelay` cancels its finite request
@@ -254,8 +256,9 @@ for reconnect/backoff and relay status mechanics.
   every event byte it was sent, and once interrupted it starts no further request, a second's next id chunk
   included. Its NIP-77 exchanges carry ids, not events, and are dropped.
 - Keep the comparison driver (`src/compare/`) a mechanism like the sweep. A window certifies only when the relay's
-  set for it stayed under `COMPARE_SET_LIMIT` and every id the relay holds there was fetched or already held; a
-  withheld id, a filled set or a cut leaves its window unproven, and a window that cannot shrink below one second
+  set for it stayed under `COMPARE_SET_LIMIT` and did not equal the relay's published `max_limit`
+  (`relay_set == cap as usize`), and every id the relay holds there was fetched or already held; a
+  withheld id, a filled set (or one of exactly `max_limit`), or a cut leaves its window unproven, and a window that cannot shrink below one second
   ends `SaturatedWindow`. Certify oldest first, so a cut proves the prefix below the oldest unfetched difference.
   When `relay_set <= set_limit` and `missing.len() > events_left`, bound over-budget narrowings (using a small
   timestamp-guidance probe when clustered differences defeat the first proportional narrow, and falling back to a
@@ -283,8 +286,9 @@ for reconnect/backoff and relay status mechanics.
 - No NIP-67 hint proves a slice; only counting does. `more` splits, `auth` asks for authentication as an
   `auth-required:` refusal does (the finite request retries once after it; a slice still hinted stays owed), and
   `finish` is never read. History slice queries (`SdkSweepRelay::ask_page`) run their post-AUTH retry in
-  `AuthRetryMode::CleanFullBudget`, discarding any pre-AUTH EVENT frames (while keeping their `fetched_bytes` wire
-  accounting) and retrying on the full budget so one clean authenticated page proves or cuts the slice in 2 REQs
+  `AuthRetryMode::CleanFullBudget` (or `AuthRetryMode::CleanRemainingBudget` when a `SliceBudget` is active), discarding
+  any pre-AUTH EVENT frames while keeping their `fetched_bytes` wire and `discarded_raw_items` frame accounting, and
+  retrying on the full (or remaining slice) budget so one clean authenticated page proves or cuts the slice in 2 REQs
   (mdk#5203); a relay that challenges that retry again stands as the `auth-required` refusal. Non-slice finite requests
   keep `AuthRetryMode::MergeRemainingBudget`. A misread `finish` would skip
   history while a misread `more` only costs requests. The collector takes hints from nostr-sdk's typed EOSE
@@ -327,9 +331,10 @@ for reconnect/backoff and relay status mechanics.
   deadline, connection) charges every EVENT frame it was sent and did not read. An
   `auth-required:` refusal, or an EOSE carrying NIP-67 `auth`, is retried once under a new id after the client
   authenticates: non-slice requests (`AuthRetryMode::MergeRemainingBudget`) spend what the first attempt left of the
-  budget and keep both attempts' events and counts, whereas history slice queries (`AuthRetryMode::CleanFullBudget`)
-  discard pre-AUTH events and retry on the full budget as one clean authenticated page while still counting both
-  attempts' wire bytes in `fetched_bytes`. Authentication still
+  budget and keep both attempts' events and counts, whereas history slice queries (`AuthRetryMode::CleanFullBudget` for
+  unbounded slices, `AuthRetryMode::CleanRemainingBudget` for budgeted slices) discard pre-AUTH events and retry on the
+  full (or remaining slice) budget as one clean authenticated page while still counting both attempts' wire bytes in
+  `fetched_bytes` and raw frames via `FiniteFetchOutcome::total_raw_items`. Authentication still
   under way at the deadline ends the request `TimedOut` (undecided), never as the refusal. The relay plane's own
   one-shot clients get finite requests through `FiniteRequests::install` (or `install_single_connection` for
   `reconnect(false)` pooled sockets, where the first connection close flips `is_single_connection_disconnected` and

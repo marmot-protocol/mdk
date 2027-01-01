@@ -159,9 +159,9 @@ async fn recovery_runner_prioritizes_active_held_frames_over_quiet_fenced_groups
         "Relay B should have compared active groups before starting quiet batches"
     );
     assert_eq!(
-        relay_b.comparisons().len(),
-        2,
-        "Relay B should use NIP-77 comparison for both staged active groups"
+        relay_b.compared_groups(),
+        [vec![active_id_a, active_id_b]],
+        "Relay B should compare both staged active groups together"
     );
 
     // Once fences release buffered frames, all 62 quiet fenced groups still

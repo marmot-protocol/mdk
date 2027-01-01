@@ -511,9 +511,10 @@ async fn begin_with_limit(
                 &candidate,
                 &[],
                 Some(caps),
-                false,
+                super::super::select::Compares::Never,
                 &policy,
                 None,
+                &std::collections::BTreeMap::new(),
             )
         })
         .await
