@@ -1492,6 +1492,7 @@ pub(super) fn supports_deferred_commit_publish(intent: &SendIntent) -> bool {
         SendIntent::Invite { .. }
             | SendIntent::RecoverMembers { .. }
             | SendIntent::RemoveMembers { .. }
+            | SendIntent::FinishUndoneLeaves { .. }
             | SendIntent::AddOwnAccountDevices { .. }
             | SendIntent::RemoveOwnAccountDevices { .. }
             | SendIntent::SelfUpdate { .. }

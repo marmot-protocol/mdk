@@ -54,7 +54,7 @@ impl<S: StorageProvider> Engine<S> {
             SendIntent::Invite { .. } => {
                 Some((SupersededIntentKind::Invite, OwnCommitBaseline::None))
             }
-            SendIntent::RemoveMembers { .. } => {
+            SendIntent::RemoveMembers { .. } | SendIntent::FinishUndoneLeaves { .. } => {
                 Some((SupersededIntentKind::RemoveMembers, OwnCommitBaseline::None))
             }
             SendIntent::UpdateGroupData { group_id, .. } => {
@@ -159,7 +159,9 @@ impl<S: StorageProvider> Engine<S> {
         let commit_id = &record.commit_id;
         let kind = match &record.intent {
             SendIntent::Invite { .. } => SupersededIntentKind::Invite,
-            SendIntent::RemoveMembers { .. } => SupersededIntentKind::RemoveMembers,
+            SendIntent::RemoveMembers { .. } | SendIntent::FinishUndoneLeaves { .. } => {
+                SupersededIntentKind::RemoveMembers
+            }
             SendIntent::UpdateGroupData { .. } => SupersededIntentKind::GroupProfile,
             SendIntent::UpdateAppComponents { .. }
             | SendIntent::ReplaceDeviceEntry { .. }
@@ -219,6 +221,16 @@ impl<S: StorageProvider> Engine<S> {
                     group_id: group_id.clone(),
                     members: remaining,
                 }
+            }
+            // Checked again when the re-issued copy is prepared.
+            SendIntent::FinishUndoneLeaves { group_id, leaves } => {
+                if self.current_undone_leavers(group_id, leaves)?.is_empty() {
+                    return without_reissue(
+                        SupersededIntentOutcome::AlreadySatisfied,
+                        "the winning branch holds no member whose leave it undid",
+                    );
+                }
+                record.intent.clone()
             }
             SendIntent::UpdateGroupData {
                 group_id,

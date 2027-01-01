@@ -12,7 +12,7 @@ use crate::overlay_storage::OverlayStorage;
 use crate::provider::{EngineCrypto, EngineOpenMlsProvider, new_crypto};
 use crate::roster_tag_keys::RosterTagSighting;
 use cgka_traits::app_event::AppMessageRetentionDecision;
-use cgka_traits::engine::CommitOrderingPriority;
+use cgka_traits::engine::{CommitOrderingPriority, LeafDeparture};
 use cgka_traits::error::EngineError;
 use cgka_traits::group::{Member, ProtocolProfile};
 use cgka_traits::message::{MessageState, OwnApplicationConvergenceStamp, StoredMessagePayload};
@@ -316,6 +316,8 @@ pub enum OpenMlsReplayObservation {
         priority: CommitOrderingPriority,
         committer: Vec<u8>,
         consumed_proposal_refs: Vec<String>,
+        /// The leaves that left by their own SelfRemove.
+        departures: Vec<LeafDeparture>,
     },
     ApplicationProcessed {
         message_id: String,
@@ -1353,11 +1355,25 @@ fn canonicalize_openmls_batch_with_materialized(
         admit_app_witnesses,
         "production canonicalization must admit application witnesses"
     );
-    Ok(crate::canonicalization::canonicalize_with_shared_seen(
+    let mut result = crate::canonicalization::canonicalize_with_shared_seen(
         input,
         shared_seen_message_ids.as_deref(),
         admit_app_witnesses,
-    ))
+    );
+    if result.selected_tip.is_some() {
+        for observation in materialized.iter().flat_map(|branch| &branch.observations) {
+            if let OpenMlsReplayObservation::CommitStaged {
+                message_id,
+                departures,
+                ..
+            } = observation
+                && !result.accepted_commits.contains(message_id)
+            {
+                result.undone_leaves.extend(departures.iter().cloned());
+            }
+        }
+    }
+    Ok(result)
 }
 
 pub fn canonicalize_stored_openmls_messages<S: StorageProvider>(
@@ -2189,6 +2205,7 @@ fn missing_required_state_result(
         deferred_messages: Vec::new(),
         invalidated_app_messages: Vec::new(),
         dropped_messages: Vec::new(),
+        undone_leaves: Vec::new(),
         already_seen: Vec::new(),
         errors: vec![error],
         #[cfg(feature = "test-conformance-snapshot")]
@@ -4136,6 +4153,13 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                 }
                 self_removed_slots.extend(context.proposal_slots(&mls_group, consumed));
             }
+            let mut departures = Vec::new();
+            for proposal in mls_group.pending_proposals() {
+                let proposal_ref = tls_hex(proposal.proposal_reference_ref())?;
+                if stamp.consumed_proposal_refs.contains(&proposal_ref) {
+                    departures.extend(group_activity::leaf_departure(&mls_group, proposal));
+                }
+            }
             // The parent tree is gone once the checkpoint is installed. Should
             // this own commit be a disband, these are the members it ends.
             let parent_former_members = retain_replayed_anchors
@@ -4202,6 +4226,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                 priority: stamp.priority,
                 committer: stamp.committer.as_slice().to_vec(),
                 consumed_proposal_refs: stamp.consumed_proposal_refs.clone(),
+                departures,
             });
             if let Some(AnchorRetention { applied_at, .. }) = retention {
                 crate::maintenance::require_replay_rotation(
@@ -4556,6 +4581,10 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                     .map(|_| group_activity::GroupActivitySnapshot::capture(&mls_group));
                 let additions = group_activity::staged_additions(&staged)?;
                 let leavers = group_activity::staged_leavers(&mls_group, &staged);
+                let departures = staged
+                    .queued_proposals()
+                    .filter_map(|proposal| group_activity::leaf_departure(&mls_group, proposal))
+                    .collect();
                 if let Some(max_rewind) = retain_replayed_anchors {
                     retain_epoch_anchor_before_advance(
                         storage,
@@ -4646,6 +4675,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                     priority,
                     committer,
                     consumed_proposal_refs,
+                    departures,
                 });
                 if let Some(before) = activity_before.as_ref() {
                     group_changes.push(AppliedGroupChanges {

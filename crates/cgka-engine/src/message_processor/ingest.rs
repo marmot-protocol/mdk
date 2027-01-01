@@ -3491,6 +3491,7 @@ mod tests {
             deferred_messages: vec![],
             invalidated_app_messages: vec![],
             dropped_messages: vec![],
+            undone_leaves: vec![],
             already_seen: vec![],
             errors: vec![],
             #[cfg(feature = "test-conformance-snapshot")]

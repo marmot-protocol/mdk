@@ -285,6 +285,18 @@ pub enum SendIntent {
         group_id: GroupId,
         members: Vec<MemberId>,
     },
+    /// Remove a member that had left, on a branch that lost. The engine queues
+    /// this itself on an admin's device; a caller removes members with
+    /// [`Self::RemoveMembers`].
+    ///
+    /// It names every leaf of the account, not the account, and is checked again whenever it is
+    /// prepared: an account that was added again, gained a device or made a
+    /// Commit since stays. With nobody left to remove it is
+    /// [`SendResult::NoChange`].
+    FinishUndoneLeaves {
+        group_id: GroupId,
+        leaves: Vec<LeafDeparture>,
+    },
     /// Add sibling devices of this device's own account, without admin
     /// authority, in a group that requires `marmot.group.account-devices.v1`
     /// (account-devices-v1.md, "Same-account operations").
@@ -898,6 +910,16 @@ impl<'de> Deserialize<'de> for EncryptedMediaSecret {
 pub struct GroupMemberLeaf {
     pub member: MemberId,
     pub leaf_index: u32,
+}
+
+/// A leaf that a Commit removed on the leaf's own authenticated SelfRemove.
+/// `encryption_key` names the leaf's exact state: every Commit its device
+/// makes replaces the key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeafDeparture {
+    pub leaf_index: u32,
+    pub encryption_key: Vec<u8>,
+    pub source_epoch: EpochId,
 }
 
 /// Ordered, decrypted output the application should render / act on.

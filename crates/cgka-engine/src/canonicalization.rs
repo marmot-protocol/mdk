@@ -11,6 +11,7 @@ use crate::convergence::{
     AppWitness, BranchCandidate, BranchSelectionTrace, ConvergencePolicy, ConvergencePolicyError,
     is_branch_eligible, select_latest_split_first,
 };
+use cgka_traits::engine::LeafDeparture;
 use serde::{Deserialize, Serialize};
 
 /// Adopted v1 app-message past-epoch delivery/decrypt window.
@@ -219,6 +220,9 @@ pub struct CanonicalizationResult {
     pub deferred_messages: Vec<DeferredMessage>,
     pub invalidated_app_messages: Vec<InvalidatedAppMessage>,
     pub dropped_messages: Vec<DroppedMessage>,
+    /// Leaves whose SelfRemove a Commit of a branch that did not win had
+    /// already carried out. The winning branch may still hold them.
+    pub undone_leaves: Vec<LeafDeparture>,
     pub already_seen: Vec<AlreadySeen>,
     pub errors: Vec<CanonicalizationError>,
     /// OpenMLS candidate replay probes consumed by this stored pass. Pure
@@ -396,6 +400,7 @@ pub(crate) fn canonicalize_with_shared_seen(
         deferred_messages: Vec::new(),
         invalidated_app_messages: Vec::new(),
         dropped_messages: Vec::new(),
+        undone_leaves: Vec::new(),
         already_seen,
         errors: Vec::new(),
         #[cfg(feature = "test-conformance-snapshot")]

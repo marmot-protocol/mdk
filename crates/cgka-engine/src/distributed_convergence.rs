@@ -2416,6 +2416,15 @@ impl<S: StorageProvider> Engine<S> {
                                     &after,
                                     output.self_removal_evidence.as_ref(),
                                 )
+                                .and_then(|effects| {
+                                    self.queue_undone_leaves_in(
+                                        storage,
+                                        group_id,
+                                        &group,
+                                        &result.undone_leaves,
+                                    )?;
+                                    Ok(effects)
+                                })
                                 .map_err(|error| {
                                     OpenMlsProjectionError::Storage(error.to_string())
                                 })?,
@@ -3132,6 +3141,7 @@ fn waiting_result(current_tip: u64) -> CanonicalizationResult {
         deferred_messages: Vec::new(),
         invalidated_app_messages: Vec::new(),
         dropped_messages: Vec::new(),
+        undone_leaves: vec![],
         already_seen: Vec::new(),
         errors: Vec::new(),
         #[cfg(feature = "test-conformance-snapshot")]

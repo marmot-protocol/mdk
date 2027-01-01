@@ -1179,6 +1179,7 @@ async fn openmls_canonicalization_apply_rolls_back_when_selected_path_fails() {
         deferred_messages: vec![],
         invalidated_app_messages: vec![],
         dropped_messages: vec![],
+        undone_leaves: vec![],
         already_seen: vec![],
         errors: vec![],
         replay_probe_count: 0,
@@ -1247,6 +1248,7 @@ fn openmls_disposition_persistence_maps_all_canonicalization_states() {
             reason: InvalidatedAppMessageReason::LosingBranch,
             decrypted_payload_ref: Some("stored-payload".into()),
         }],
+        undone_leaves: vec![],
         dropped_messages: vec![DroppedMessage {
             message_id: hex::encode(malformed_proposal_id.as_slice()),
             kind: MessageKind::Proposal,

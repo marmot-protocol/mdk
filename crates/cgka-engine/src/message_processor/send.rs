@@ -262,6 +262,13 @@ impl<S: StorageProvider> Engine<S> {
             SendIntent::RemoveMembers { group_id, members } => {
                 engine.do_send_remove_members(group_id, members)
             }
+            SendIntent::FinishUndoneLeaves { group_id, leaves } => {
+                let members = engine.current_undone_leavers(&group_id, &leaves)?;
+                if members.is_empty() {
+                    return Ok(SendResult::NoChange { group_id });
+                }
+                engine.do_send_remove_members(group_id, members)
+            }
             SendIntent::AddOwnAccountDevices {
                 group_id,
                 siblings,
