@@ -7,7 +7,7 @@ Module paths below are relative to `crates/marmot-app/`.
 Related module rules (read when editing the named files under `src/runtime/`):
 - Account setup / onboarding (`onboarding.rs`, `onboarding/`): [`onboarding/AGENTS.md`](onboarding/AGENTS.md)
 - Account worker `select!` fairness (`submission_yield_turns`), durable send turns, and seating/stopping `SpawnedRunner` (`account_worker.rs`): [`../client/history_recovery/AGENTS.md#rules`](../client/history_recovery/AGENTS.md#rules) (never let recovery-runner or native-admission turns at the loop top clear `submission_yield_turns`)
-- Off-worker Welcome waves, Welcome route lookups, fanout tails, and shared T1–T3 / L1–L3 task lifecycle rules (`account_worker/welcome_runs.rs`, `account_worker/welcome_route_lookups.rs`, `account_worker/fanout_tails.rs`, `account_worker/push_triggers.rs`): [`../client/AGENTS.md#welcomes-small-state-and-invitation-decisions`](../client/AGENTS.md#welcomes-small-state-and-invitation-decisions)
+- Off-worker Welcome waves, Welcome route lookups, fanout tails, detached pairing outbox publishes, and shared T1–T3 / L1–L3 task lifecycle rules (`account_worker/welcome_runs.rs`, `account_worker/welcome_route_lookups.rs`, `account_worker/fanout_tails.rs`, `account_worker/pairing_outbox.rs`, `account_worker/push_triggers.rs`): [`../client/AGENTS.md#welcomes-small-state-and-invitation-decisions`](../client/AGENTS.md#welcomes-small-state-and-invitation-decisions)
 - Off-worker sign-in slot reads, `WorkerInbox` FIFO, `PARKED_LIMIT`, `DEFERRED_COMMAND_LIMIT`, and sign-in read T1–T3 / L1–L2 (`account_worker/sign_in_reads.rs`, `account_worker/read_queue.rs`): [`../client/device_group/AGENTS.md#sign-ins-removal-pq-pinning-and-compromise-warnings`](../client/device_group/AGENTS.md#sign-ins-removal-pq-pinning-and-compromise-warnings)
 - Published read state `A` (`read_from_state`, `read_group_from_state`, `worker_fences.rs`): [`../client/AGENTS.md#published-read-state-a-and-worker-fences`](../client/AGENTS.md#published-read-state-a-and-worker-fences)
 - Media & idle housekeeping (`attachment_storage.rs`, `account_worker/attachments.rs`, `draft_files.rs`): [`../media/AGENTS.md`](../media/AGENTS.md)
@@ -55,6 +55,8 @@ Related module rules (read when editing the named files under `src/runtime/`):
   worker decides of a read), `account_worker/welcome_route_lookups.rs` (the worker's inbox lookups of route-less
   invitees, mdk#2261; `account_worker/tests/welcome_route_lookup_tests.rs`), `account_worker/push_triggers.rs`
   (bounded off-lane `kind 446` push-trigger retries and opportunistic server `kind 10050` lookups, mdk#4668),
+  `account_worker/pairing_outbox.rs` (single-flight detached `kind:1059` pairing outbox publishes and bounded
+  `PairingCancel` / new-device `PairingConfirm` shutdown draining, mdk#5229),
   `conversation_window.rs`, `chat_list_window.rs`,
   `presentation.rs`, `presented_chat_list.rs`, `account_attention.rs` (presentation windows and account-switcher
   attention), `chat_list_selection.rs` (select-all IDs and revalidation), `user_blocks.rs`, `moderation.rs` (reports, admin labels and operator moderation reports),

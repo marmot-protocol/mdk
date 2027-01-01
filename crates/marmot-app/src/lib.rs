@@ -978,10 +978,12 @@ pub(crate) struct MarmotAppInner {
     pub(crate) unlinked_publish_stops:
         Arc<Mutex<HashMap<String, unlinked_publish_gate::AccountPublishStop>>>,
     /// The accounts signing out through `sign_out_and_wipe` on this device,
-    /// by account id, with how many sign-outs of each are running: their
-    /// device group's removal of this device does not unlink it (mdk#2628
-    /// D67).
-    pub(crate) signing_out_accounts: Arc<Mutex<HashMap<String, usize>>>,
+    /// by account id, with how many sign-outs of each are running and a
+    /// latched cancellation token signalling detached publishers to cancel
+    /// immediately: their device group's removal of this device does not
+    /// unlink it (mdk#2628 D67).
+    pub(crate) signing_out_accounts:
+        Arc<Mutex<HashMap<String, client::sign_out::SigningOutAccountState>>>,
     pub(crate) audit_log_source: Arc<Mutex<AuditLogSource>>,
     pub(crate) audit_recorders: Arc<Mutex<HashMap<String, audit_log::AuditRecorderSlot>>>,
     pub(crate) product_analytics: marmot_observability::ProductRecorder,

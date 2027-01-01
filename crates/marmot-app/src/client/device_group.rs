@@ -1312,6 +1312,7 @@ impl AppClient {
     /// a crash before the worker stops still leaves the account signed out.
     pub(crate) fn mark_device_unlinked(&mut self) -> Result<(), AppError> {
         self.device_unlinked = true;
+        self.clear_pending_pairing_outbox_publish();
         self.app
             .stop_unlinked_account_publishing(&hex::encode(self.adapter.account_id().as_slice()));
         #[cfg(test)]

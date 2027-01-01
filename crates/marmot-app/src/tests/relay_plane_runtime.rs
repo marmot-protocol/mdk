@@ -1642,7 +1642,7 @@ async fn welcome_and_pairing_publishes_never_send_nip42_auth() {
         .remember_directory_relay_lists(&pairing_account.account_id_hex, &pairing_lists)
         .unwrap();
     pairing_client
-        .drive_device_pairing_at(crate::unix_now_seconds())
+        .drive_device_pairing_at(crate::unix_now_seconds() + 10)
         .await;
     let accepted_pairing = auth_accept_relay.received_events.lock().await.clone();
     assert!(

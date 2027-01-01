@@ -8,6 +8,7 @@ mod fanout_tails;
 #[cfg(test)]
 #[path = "account_worker/tests/isolation_tests.rs"]
 pub(crate) mod isolation_tests;
+mod pairing_outbox;
 mod push_triggers;
 mod read_queue;
 pub(crate) mod recovery_credits;
@@ -55,7 +56,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, wat
 use tokio::task::JoinHandle;
 #[cfg(test)]
 use tokio::time::timeout;
-use tokio::time::{Instant as TokioInstant, MissedTickBehavior, Sleep, interval, sleep};
+use tokio::time::{
+    Instant as TokioInstant, MissedTickBehavior, Sleep, interval, sleep, sleep_until,
+};
 
 use super::conversation_window::{
     CapturedConversation, ConversationWindowError, capture_conversation,
@@ -634,9 +637,65 @@ enum WorkerStop<'a> {
     Alone(Result<(), oneshot::error::RecvError>),
 }
 
+/// On runtime shutdown, settle Welcome waves, secondary fanout tails, and
+/// queued `PairingCancel` publishes concurrently under one shared deadline
+/// (mdk#3466 L3, mdk#5229): neither a hung Welcome/fanout nor a hung cancel
+/// can starve the others, and as soon as one `PairingCancel` finishes the next
+/// ready `PairingCancel` starts immediately.
+async fn settle_shutdown_until(
+    client: &mut AppClient,
+    shared: &RuntimeSharedServices,
+    welcome_runs: &mut welcome_runs::WelcomeRuns,
+    fanout_tail_runs: &mut fanout_tails::FanoutTailRuns,
+    pairing_outbox_runs: &mut pairing_outbox::PairingOutboxRuns,
+    deadline: TokioInstant,
+) {
+    welcome_runs.adopt(client);
+    fanout_tail_runs.adopt(client);
+    pairing_outbox_runs.start_cancel_if_staged(client);
+    loop {
+        let welcome_running = welcome_runs.is_running();
+        let fanout_running = fanout_tail_runs.is_running();
+        let cancel_running = !(client.device_unlinked() || client.signing_out())
+            && pairing_outbox_runs.is_cancel_running();
+        if !welcome_running && !fanout_running && !cancel_running {
+            break;
+        }
+        // The deadline is looked at first: work that ended after it is left to
+        // `cancel_and_join`, even when a settle ran past it.
+        tokio::select! {
+            biased;
+            () = sleep_until(deadline) => break,
+            ended = welcome_runs.next(), if welcome_running => {
+                if let Some(ended) = ended {
+                    welcome_runs.settle(client, ended).await;
+                    welcome_runs.adopt(client);
+                    welcome_runs.answer_waiting(client, shared);
+                }
+            }
+            ended = fanout_tail_runs.next(), if fanout_running => {
+                if let Some(ended) = ended {
+                    fanout_tail_runs.settle(client, ended);
+                    fanout_tail_runs.adopt(client);
+                }
+            }
+            ended = pairing_outbox_runs.next(), if cancel_running => {
+                if let Some(ended) = ended {
+                    pairing_outbox_runs.settle(client, ended, false);
+                    pairing_outbox_runs.start_cancel_if_staged(client);
+                }
+            }
+        }
+    }
+}
+
 /// Stop what runs beside the worker's writer. Push triggers are cancelled
 /// first, so none fires while the rest is waited for. What the Welcome waves
 /// and fanout tails settle is recorded before the audit closes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker shutdown coordinates distinct in-flight subsystem handles"
+)]
 async fn stop_worker(
     stop: WorkerStop<'_>,
     client: &mut AppClient,
@@ -644,23 +703,49 @@ async fn stop_worker(
     push_trigger_runs: &mut push_triggers::PushTriggerRuns,
     welcome_runs: &mut welcome_runs::WelcomeRuns,
     fanout_tail_runs: &mut fanout_tails::FanoutTailRuns,
+    pairing_outbox_runs: &mut pairing_outbox::PairingOutboxRuns,
     recovery_runner: &mut Option<SpawnedRunner>,
 ) {
     push_trigger_runs.cancel();
     match &stop {
         WorkerStop::Unlinked(_) => {
+            pairing_outbox_runs.cancel_and_join().await;
+            client.clear_pending_pairing_outbox_publish();
             stop_recovery_runner(recovery_runner, client).await;
             welcome_runs.stop(client).await;
         }
         WorkerStop::Shutdown { deadline, shared } => {
             if let Some(deadline) = *deadline {
-                welcome_runs.settle_until(client, shared, deadline).await;
-                fanout_tail_runs.settle_until(client, deadline).await;
+                settle_shutdown_until(
+                    client,
+                    shared,
+                    welcome_runs,
+                    fanout_tail_runs,
+                    pairing_outbox_runs,
+                    deadline,
+                )
+                .await;
             }
+            pairing_outbox_runs.cancel_and_join().await;
+            client.clear_pending_pairing_outbox_publish();
             welcome_runs.cancel_and_join(Some(client), false).await;
         }
-        WorkerStop::Alone(Ok(())) => welcome_runs.stop(client).await,
+        WorkerStop::Alone(Ok(())) => {
+            if !client.device_unlinked() {
+                pairing_outbox_runs
+                    .drain_cancels_until(
+                        client,
+                        TokioInstant::now() + crate::WELCOME_WAVE_SHUTDOWN_WAIT,
+                    )
+                    .await;
+            }
+            pairing_outbox_runs.cancel_and_join().await;
+            client.clear_pending_pairing_outbox_publish();
+            welcome_runs.stop(client).await;
+        }
         WorkerStop::Alone(Err(_)) => {
+            pairing_outbox_runs.cancel_and_join().await;
+            client.clear_pending_pairing_outbox_publish();
             return stop_recovery_runner(recovery_runner, client).await;
         }
     }
@@ -923,6 +1008,7 @@ async fn run_app_runtime_account_worker(
                 recovery_runner: None,
                 unit: &unit,
                 sign_in_held: false,
+                startup_draining: true,
             },
             &mut deferred,
             &mut media_http_rx,
@@ -1266,16 +1352,19 @@ async fn run_app_runtime_account_worker(
     let mut avatar_resumed = false;
     let mut avatar_identities = super::avatar::IdentityAvatarMaintenance::default();
 
-    // Detach Welcome waves and push-trigger retries before serving the
-    // ordinary command queue. Start the background retry only once initial
-    // catch-up has finished.
+    // Detach Welcome waves, push-trigger retries, and pairing outbox publishes
+    // before serving the ordinary command queue. Start the background retry
+    // only once initial catch-up has finished.
     client.detach_welcome_waves();
     client.detach_push_triggers();
+    client.detach_pairing_outbox();
     if active_catch_up.is_none() && app.cursor_persistence() != crate::CursorPersistence::Frozen {
         client.start_startup_welcome_retry();
     }
     let mut welcome_runs = welcome_runs::WelcomeRuns::default();
     let mut push_trigger_runs = push_triggers::PushTriggerRuns::default();
+    let mut pairing_outbox_runs =
+        pairing_outbox::PairingOutboxRuns::with_tasks(media_http.tasks.clone());
     // Lookups of invited recipients' inbox lists, beside the writer too
     // (mdk#2261).
     let mut welcome_route_lookups = welcome_route_lookups::WelcomeRouteLookups::default();
@@ -1330,6 +1419,7 @@ async fn run_app_runtime_account_worker(
                     &mut push_trigger_runs,
                     &mut welcome_runs,
                     &mut fanout_tail_runs,
+                    &mut pairing_outbox_runs,
                     &mut recovery_runner,
                 )
             })
@@ -1371,7 +1461,9 @@ async fn run_app_runtime_account_worker(
         // An unlinked device stops: no sends, commits, publications or
         // pairing answers once its device group removed it. The account is
         // already marked unlinked; the runtime deactivates it once this
-        // worker has exited (mdk#2628 D67).
+        // worker has exited (mdk#2628 D67). Check before adopting any
+        // prepared pairing outbox publish so an unlinked device never spawns
+        // a new pairing publish task.
         if client.device_unlinked() {
             client.open_read_state_unit();
             crate::client::boxed(|| {
@@ -1382,12 +1474,14 @@ async fn run_app_runtime_account_worker(
                     &mut push_trigger_runs,
                     &mut welcome_runs,
                     &mut fanout_tail_runs,
+                    &mut pairing_outbox_runs,
                     &mut recovery_runner,
                 )
             })
             .await;
             break 'worker;
         }
+        pairing_outbox_runs.adopt(&mut client);
         // Take the scheduled sign-in check the last unit asked for, and
         // read again for a host check whose read a replacement dropped.
         if let Some(settled) = sign_in_reads.adopt(&mut client) {
@@ -1717,6 +1811,8 @@ async fn run_app_runtime_account_worker(
         }
         let local_submission_ready = local_submission_due && looked_at >= local_submission_retry_at;
         let local_submission_service_owed = commands.submission_owed();
+        let pairing_allowed_during_startup =
+            startup_draining && client.device_pairing_allowed_during_startup();
         // A catch-up slice hands over to an owed send after its next delivery, so the
         // send gives no further turn to background work.
         let submission_turn_now = local_submission_service_owed
@@ -1735,6 +1831,7 @@ async fn run_app_runtime_account_worker(
             sign_in_reads.holds_place(),
             predecessors_only,
             startup_draining,
+            pairing_allowed_during_startup,
         );
         // Commands parked behind a waiting host check are not waiting
         // commands: group commands and the worker's own work go ahead of them.
@@ -1751,7 +1848,12 @@ async fn run_app_runtime_account_worker(
         let admit_group_commands = !startup_draining
             || pending
                 .iter()
-                .filter(|queued| queued.command().policy().waits_for_startup_drain)
+                .filter(|queued| {
+                    command_waits_for_startup_drain(
+                        queued.command(),
+                        pairing_allowed_during_startup,
+                    )
+                })
                 .take(DEFERRED_COMMAND_LIMIT)
                 .count()
                 < DEFERRED_COMMAND_LIMIT;
@@ -1825,13 +1927,24 @@ async fn run_app_runtime_account_worker(
         let now = TokioInstant::now();
         let now_wall = client.wall_now_seconds();
         // Use the initial relay inventory before running background work.
-        // Explicit attachment requests still get a turn during the drain.
+        // Explicit attachment requests (and device pairing on an ungrouped
+        // device, where D67 offline-removal cannot apply) still get a turn
+        // during the drain.
+        let pairing_job_allowed_during_startup =
+            pairing_allowed_during_startup && client.device_pairing_startup_work_owed();
         let (mut scheduled_at, job_due) = if startup_draining {
-            let job = schedule::Job::AttachmentPass;
-            (
-                schedule.next_for_job_at(job, now, now_wall),
-                schedule.due(job, now, now_wall),
-            )
+            let mut earliest =
+                schedule.next_for_job_at(schedule::Job::AttachmentPass, now, now_wall);
+            let mut due = schedule.due(schedule::Job::AttachmentPass, now, now_wall);
+            if pairing_job_allowed_during_startup {
+                if let Some(at) =
+                    schedule.next_for_job_at(schedule::Job::DevicePairing, now, now_wall)
+                {
+                    earliest = Some(earliest.map_or(at, |existing| existing.min(at)));
+                }
+                due |= schedule.due(schedule::Job::DevicePairing, now, now_wall);
+            }
+            (earliest, due)
         } else {
             (
                 schedule.next_at(now, now_wall),
@@ -2149,6 +2262,26 @@ async fn run_app_runtime_account_worker(
             }
             // Reap finished off-lane push-trigger retries and server kind-10050 lookups.
             () = push_trigger_runs.drive_next(), if push_trigger_runs.is_running() => {}
+            // Settle a finished off-worker pairing outbox publish on the writer (mdk#5229).
+            ended = pairing_outbox_runs.next(), if pairing_outbox_runs.is_running() => {
+                if let Some(ended) = ended {
+                    client.open_read_state_unit();
+                    let allow_next_publish =
+                        !startup_draining || client.device_pairing_allowed_during_startup();
+                    pairing_outbox_runs.settle(&mut client, ended, allow_next_publish);
+                    publish.pending(&mut client);
+                    schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
+                    schedule.reschedule(
+                        schedule::Job::DevicePairing,
+                        client.device_pairing_next_deadline(
+                            client.wall_now_seconds(),
+                            TokioInstant::now(),
+                            schedule::RETRY_WHILE_OWED,
+                        ),
+                        None,
+                    );
+                }
+            }
             // Consume completed blobs before admitting more commands.
             done = media_http_rx.recv() => {
                 client.open_read_state_unit();
@@ -2290,7 +2423,11 @@ async fn run_app_runtime_account_worker(
                         // keeps its order behind it. Parked commands are not
                         // ready until the check is answered.
                         if (sign_in_reads.holds_place() && policy.waits_behind_sign_in_check)
-                            || (startup_draining && policy.waits_for_startup_drain)
+                            || (startup_draining
+                                && command_waits_for_startup_drain(
+                                    &command,
+                                    pairing_allowed_during_startup,
+                                ))
                         {
                             pending.push_back(QueuedCommand::from_parts(command, wait));
                             continue;
@@ -2538,6 +2675,7 @@ async fn run_app_runtime_account_worker(
                                             recovery_runner: recovery_runner.as_mut(),
                                             unit: &unit,
                                             sign_in_held: sign_in_reads.holds_place(),
+                                            startup_draining,
                                         },
                                     )
                                 })
@@ -2575,7 +2713,15 @@ async fn run_app_runtime_account_worker(
                     && !lifecycle.is_stopping() => {
                 // A media permit can become available while the timer is polled.
                 // No newly enqueued command can join the captured prefix.
-                if ready_command_index(&pending, &media_http, sign_in_reads.holds_place(), true, startup_draining).is_some()
+                if ready_command_index(
+                    &pending,
+                    &media_http,
+                    sign_in_reads.holds_place(),
+                    true,
+                    startup_draining,
+                    pairing_allowed_during_startup,
+                )
+                .is_some()
                 {
                     continue 'worker;
                 }
@@ -2779,7 +2925,10 @@ async fn run_app_runtime_account_worker(
             _ = tokio::task::yield_now(), if active_catch_up.is_some()
                 && !lifecycle.is_stopping()
                 && !local_submission_can_run_now
-                && !predecessors_only => {
+                && !predecessors_only
+                && !(startup_draining
+                    && pairing_job_allowed_during_startup
+                    && schedule.due(schedule::Job::DevicePairing, now, now_wall)) => {
                 client.open_read_state_unit();
                 maintenance_due_dirty = true;
                 let active = active_catch_up
@@ -3157,6 +3306,17 @@ async fn run_app_runtime_account_worker(
                         // session owes its own.
                         welcome_route_lookups.replace();
                         push_trigger_runs.replace();
+                        if !client.device_unlinked() {
+                            crate::client::boxed(|| {
+                                pairing_outbox_runs.drain_cancels_until(
+                                    &mut client,
+                                    TokioInstant::now() + crate::WELCOME_WAVE_SHUTDOWN_WAIT,
+                                )
+                            })
+                            .await;
+                        }
+                        pairing_outbox_runs.cancel_and_join().await;
+                        client.clear_pending_pairing_outbox_publish();
                         scheduled_push_retry.disarm();
                         // Cancel any in-flight check when replacing the client;
                         // persisted observations stay in `app-cache.sqlite3` and
@@ -3420,6 +3580,7 @@ async fn run_app_runtime_account_worker(
                                     // maintenance's fanout retry sends them.
                                     reopened.detach_welcome_waves();
                                     reopened.detach_push_triggers();
+                                    reopened.detach_pairing_outbox();
                                     break reopened;
                                 }
                                 Err(setup_err) => {
@@ -3571,7 +3732,15 @@ async fn run_app_runtime_account_worker(
                         || (ready_command.is_none() && !buffered_predecessor))
                     && !lifecycle.is_stopping() => {
                 if local_submission_service_owed
-                    && ready_command_index(&pending, &media_http, sign_in_reads.holds_place(), true, startup_draining).is_some()
+                    && ready_command_index(
+                        &pending,
+                        &media_http,
+                        sign_in_reads.holds_place(),
+                        true,
+                        startup_draining,
+                        pairing_allowed_during_startup,
+                    )
+                    .is_some()
                 {
                     continue 'worker;
                 }
@@ -3872,6 +4041,32 @@ async fn run_app_runtime_account_worker(
                 }
             }
             if startup_draining {
+                if client.device_pairing_allowed_during_startup()
+                    && client.device_pairing_startup_work_owed()
+                    && schedule.due(schedule::Job::DevicePairing, now, now_wall)
+                {
+                    maintenance_due_dirty = true;
+                    drive_pairing_with_notifications(
+                        &mut client,
+                        &events,
+                        &account_id_hex,
+                        &account_label,
+                    )
+                    .await;
+                    if client.device_unlinked() {
+                        continue 'worker;
+                    }
+                    publish.pending(&mut client);
+                    schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
+                    schedule.arm(
+                        schedule::Job::DevicePairing,
+                        client.device_pairing_next_deadline(
+                            client.wall_now_seconds(),
+                            TokioInstant::now(),
+                            schedule::RETRY_WHILE_OWED,
+                        ),
+                    );
+                }
                 tokio::task::yield_now().await;
                 continue 'worker;
             }
@@ -3969,13 +4164,15 @@ async fn run_app_runtime_account_worker(
                     // Nothing more goes out; the next turn stops the worker.
                     continue 'worker;
                 }
+                publish.pending(&mut client);
+                schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
                 schedule.arm(
                     schedule::Job::DevicePairing,
-                    if client.device_pairing_owed() {
-                        retry()
-                    } else {
-                        None
-                    },
+                    client.device_pairing_next_deadline(
+                        client.wall_now_seconds(),
+                        TokioInstant::now(),
+                        schedule::RETRY_WHILE_OWED,
+                    ),
                 );
             }
             if schedule.due(schedule::Job::Housekeeping, now, now_wall) {
@@ -4198,6 +4395,7 @@ async fn run_app_runtime_account_worker(
     // Cancel any remaining push-trigger work immediately on any exit path
     // before joining Welcome waves and fanout tails.
     push_trigger_runs.cancel();
+    pairing_outbox_runs.cancel_and_join().await;
     // No Welcome wave or secondary fanout tail outlives the worker.
     welcome_runs.end().await;
     fanout_tail_runs.cancel_and_join(None).await;
@@ -5648,7 +5846,11 @@ async fn run_account_worker_catch_up_slice(
     let mut worker_stopped = None;
     let mut local_submission_woke = false;
     let activate_transport = !active.activated;
+    #[cfg(any(test, feature = "test-policy-overrides"))]
+    let is_startup = active.startup;
     let first_wait = active.first_wait;
+    let pairing_allowed_during_startup =
+        active.startup && client.device_pairing_allowed_during_startup();
 
     let local_submission_wait = {
         let app = context.app.clone();
@@ -5684,7 +5886,7 @@ async fn run_account_worker_catch_up_slice(
     let sync_result = {
         let mut sync = std::pin::pin!(async {
             #[cfg(any(test, feature = "test-policy-overrides"))]
-            if activate_transport
+            if (activate_transport || is_startup)
                 && let Some(barrier) = context
                     .shared
                     .take_next_catch_up_barrier(context.publish.account_id_hex)
@@ -5769,7 +5971,10 @@ async fn run_account_worker_catch_up_slice(
                 continue;
             };
             let should_yield_for_command = !(active.startup
-                && command.command().policy().waits_for_startup_drain)
+                && command_waits_for_startup_drain(
+                    command.command(),
+                    pairing_allowed_during_startup,
+                ))
                 && command_is_ready(command.command(), context.media_http, context.sign_in_held);
             deferred.push_back(command);
             if should_yield_for_command {
@@ -6219,13 +6424,17 @@ async fn run_startup_hydration_pipeline(
         let now = TokioInstant::now();
         let force_batch = turns >= STARTUP_HYDRATION_TURN_BUDGET && now >= next_batch;
         let can_activate = activation.as_ref().is_none_or(Result::is_ok);
+        let pairing_allowed_during_startup = client.device_pairing_allowed_during_startup();
         // Commands parked until the initial drain do not delay foreground work.
         let next_ordered = deferred
             .iter()
             .enumerate()
             .find_map(|(index, held)| match held {
                 DeferredStartupCommand::Command(queued)
-                    if !queued.command().policy().waits_for_startup_drain =>
+                    if !command_waits_for_startup_drain(
+                        queued.command(),
+                        pairing_allowed_during_startup,
+                    ) =>
                 {
                     Some((index, queued.command()))
                 }
@@ -7710,16 +7919,43 @@ fn command_is_ready(
         && !(sign_in_held && policy.waits_behind_sign_in_check)
 }
 
+/// Whether `command` must wait until `startup_draining` finishes. On a grouped
+/// device (or when device-group storage cannot be read), mutating
+/// `DeviceLink` ops wait for the startup drain to preserve D67 offline-removal
+/// safety and prevent `Start` from returning `WaitingForAnswer` while
+/// `Job::DevicePairing` is held (mdk#5228, mdk#5229).
+fn command_waits_for_startup_drain(
+    command: &AccountWorkerCommand,
+    pairing_allowed_during_startup: bool,
+) -> bool {
+    command.policy().waits_for_startup_drain
+        || (!pairing_allowed_during_startup
+            && matches!(
+                command,
+                AccountWorkerCommand::DeviceSync(cmd)
+                    if matches!(
+                        cmd.as_ref(),
+                        DeviceSyncCommand::DeviceLink { op, .. }
+                            if *op != crate::DeviceLinkOp::Read
+                    )
+            ))
+}
+
 fn ready_command_index(
     pending: &VecDeque<QueuedCommand>,
     media_http: &MediaHttpContext,
     sign_in_held: bool,
     predecessors_only: bool,
     startup_draining: bool,
+    pairing_allowed_during_startup: bool,
 ) -> Option<usize> {
     pending.iter().position(|queued| {
         (!predecessors_only || queued.precedes_submission())
-            && !(startup_draining && queued.command().policy().waits_for_startup_drain)
+            && !(startup_draining
+                && command_waits_for_startup_drain(
+                    queued.command(),
+                    pairing_allowed_during_startup,
+                ))
             && command_is_ready(queued.command(), media_http, sign_in_held)
     })
 }
@@ -8784,6 +9020,9 @@ struct AccountWorkerCommandContext<'a> {
     /// so `defer_commands_until` preserves the `PARKED_LIMIT` (64) cap on
     /// account-wide commands instead of admitting up to `DEFERRED_COMMAND_LIMIT`.
     sign_in_held: bool,
+    /// Whether the worker is still completing its initial startup catch-up
+    /// drain (gates D67-sensitive device-pairing operations on grouped devices).
+    startup_draining: bool,
 }
 
 /// Publish what a sign-in check changed, and answer the host check it
@@ -9365,8 +9604,18 @@ fn adopt_schedule_signals(
     {
         schedule.wake(schedule::Job::RatchetTreeCustody);
     }
-    if !schedule.pending(schedule::Job::DevicePairing) && client.device_pairing_owed() {
+    if client.device_pairing_needs_immediate_wake()
+        || (!schedule.pending(schedule::Job::DevicePairing) && client.device_pairing_owed())
+    {
         schedule.wake(schedule::Job::DevicePairing);
+    } else if schedule.pending(schedule::Job::DevicePairing)
+        && let Some(deadline) = client.device_pairing_next_deadline(
+            client.wall_now_seconds(),
+            now,
+            schedule::RETRY_WHILE_OWED,
+        )
+    {
+        schedule.arm_earlier(schedule::Job::DevicePairing, deadline);
     }
 }
 
@@ -12369,6 +12618,7 @@ mod tests {
                 recovery_runner: None,
                 unit: &unit,
                 sign_in_held: false,
+                startup_draining: false,
             },
         )
         .await;
@@ -14617,6 +14867,7 @@ mod tests {
                 recovery_runner: None,
                 unit: &unit,
                 sign_in_held: false,
+                startup_draining: false,
             },
         )
         .await;
@@ -14673,6 +14924,7 @@ mod tests {
                 recovery_runner: None,
                 unit: &unit,
                 sign_in_held: false,
+                startup_draining: false,
             },
         )
         .await;

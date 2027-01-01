@@ -38,6 +38,7 @@ use cgka_traits::storage::LeaveRequestStorage;
 use cgka_traits::{EpochState, GroupId};
 use marmot_session::{DeviceRosterEdit, DeviceRosterEditBlocked};
 use rand::RngExt;
+use tokio_util::sync::CancellationToken;
 
 use super::AppClient;
 use crate::AppError;
@@ -184,12 +185,24 @@ pub(crate) const SIGN_OUT_STEP_DOWN_NOT_ACCEPTED: &str =
 pub(crate) const SIGN_OUT_REMOVAL_NOT_SEEN: &str =
     "account is not an admin and its removal was not seen in time";
 
+/// Per-account sign-out-and-wipe fence state: active count plus a latched
+/// cancellation token whose children are handed to detached publishers (such
+/// as `PreparedPairingOutboxPublish`). Entering `sign_out_and_wipe` cancels
+/// the generation token so already-prepared sends stay permanently cancelled
+/// even if the wipe guard drops before the publisher observes it; dropping the
+/// last active guard removes the entry so future post-drop sends receive a
+/// fresh token.
+pub(crate) struct SigningOutAccountState {
+    count: usize,
+    cancel: CancellationToken,
+}
+
 /// Marks an account as signing out on this device until dropped, so a
 /// sign-out that fails or is cancelled leaves no mark behind. The account
 /// stays marked while any of its sign-outs runs.
 #[must_use]
 pub(crate) struct SigningOut {
-    accounts: Arc<Mutex<HashMap<String, usize>>>,
+    accounts: Arc<Mutex<HashMap<String, SigningOutAccountState>>>,
     account_id_hex: String,
 }
 
@@ -199,9 +212,12 @@ impl Drop for SigningOut {
             .accounts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(running) = accounts.get_mut(&self.account_id_hex) {
-            *running -= 1;
-            if *running == 0 {
+        if let Some(state) = accounts.get_mut(&self.account_id_hex) {
+            state.count = state.count.saturating_sub(1);
+            if state.count == 0 {
+                // Remove this cancelled generation so future sends after a
+                // dropped wipe get a fresh token, while already-issued child
+                // tokens stay permanently cancelled.
                 accounts.remove(&self.account_id_hex);
             }
         }
@@ -234,15 +250,24 @@ impl SignOutStepPermit {
 impl crate::MarmotApp {
     /// Note that `account_id_hex` started signing out on this device: until
     /// the returned mark drops, its device group's removal of this device
-    /// does not unlink it.
+    /// does not unlink it, and any detached pairing outbox publisher cancels
+    /// immediately.
     pub(crate) fn begin_signing_out(&self, account_id_hex: &str) -> SigningOut {
-        *self
-            .inner
-            .signing_out_accounts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(account_id_hex.to_owned())
-            .or_default() += 1;
+        {
+            let mut accounts = self
+                .inner
+                .signing_out_accounts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = accounts
+                .entry(account_id_hex.to_owned())
+                .or_insert_with(|| SigningOutAccountState {
+                    count: 0,
+                    cancel: CancellationToken::new(),
+                });
+            state.count += 1;
+            state.cancel.cancel();
+        }
         SigningOut {
             accounts: Arc::clone(&self.inner.signing_out_accounts),
             account_id_hex: account_id_hex.to_owned(),
@@ -280,7 +305,31 @@ impl crate::MarmotApp {
             .signing_out_accounts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains_key(account_id_hex)
+            .get(account_id_hex)
+            .is_some_and(|state| state.count > 0)
+    }
+
+    /// Return a per-operation child [`CancellationToken`] tied to the current
+    /// `sign_out_and_wipe` generation for `account_id_hex`.
+    ///
+    /// Cancelling the returned token only affects the caller, whereas entering
+    /// `sign_out_and_wipe` cancels every token issued for this generation and
+    /// leaves them permanently cancelled even if the wipe future is dropped
+    /// before the caller observes it. Ordinary `sign_out` does not raise this
+    /// fence and continues to drain queued cancellations.
+    pub(crate) fn signing_out_cancel_token(&self, account_id_hex: &str) -> CancellationToken {
+        let mut accounts = self
+            .inner
+            .signing_out_accounts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = accounts
+            .entry(account_id_hex.to_owned())
+            .or_insert_with(|| SigningOutAccountState {
+                count: 0,
+                cancel: CancellationToken::new(),
+            });
+        state.cancel.child_token()
     }
 }
 
@@ -714,5 +763,55 @@ mod tests {
             member_leave_send_summary(&effects).accept_disposition,
             SendAcceptDisposition::AcceptedPending,
         );
+    }
+
+    #[test]
+    fn signing_out_cancel_token_latches_across_guard_drop_and_resets_for_future_sends() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            crate::MarmotAppConfig::white_noise(),
+        );
+        let account_id_hex = "ab".repeat(32);
+
+        let before_wipe = app.signing_out_cancel_token(&account_id_hex);
+        let sibling = app.signing_out_cancel_token(&account_id_hex);
+        assert!(!before_wipe.is_cancelled());
+        assert!(!sibling.is_cancelled());
+
+        // Cancelling one child token must not cancel the account generation or siblings.
+        sibling.cancel();
+        assert!(sibling.is_cancelled());
+        assert!(!before_wipe.is_cancelled());
+
+        // Starting sign_out_and_wipe cancels already-issued tokens immediately,
+        // and overlapping guards keep mid-wipe tokens cancelled until the last drops.
+        let first = app.begin_signing_out(&account_id_hex);
+        assert!(before_wipe.is_cancelled());
+        let during_first = app.signing_out_cancel_token(&account_id_hex);
+        assert!(during_first.is_cancelled());
+
+        let second = app.begin_signing_out(&account_id_hex);
+        drop(first);
+        assert!(app.signing_out(&account_id_hex));
+        let during_second = app.signing_out_cancel_token(&account_id_hex);
+        assert!(during_second.is_cancelled());
+
+        // Dropping the last guard clears the active mark while keeping every
+        // pre-wipe and mid-wipe token permanently cancelled, and lets future
+        // post-drop sends receive a fresh uncancelled token.
+        drop(second);
+        assert!(!app.signing_out(&account_id_hex));
+        assert!(before_wipe.is_cancelled());
+        assert!(during_first.is_cancelled());
+        assert!(during_second.is_cancelled());
+
+        let after_drop = app.signing_out_cancel_token(&account_id_hex);
+        assert!(!after_drop.is_cancelled());
+        let next_wipe = app.begin_signing_out(&account_id_hex);
+        assert!(after_drop.is_cancelled());
+        drop(next_wipe);
+        assert!(after_drop.is_cancelled());
     }
 }

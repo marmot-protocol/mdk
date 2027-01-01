@@ -1886,7 +1886,10 @@ fn handle_device_sync_command<'a>(
     context: AccountWorkerCommandContext<'a>,
 ) -> CommandFuture<'a> {
     let AccountWorkerCommandContext {
-        publish, shared, ..
+        publish,
+        shared,
+        startup_draining,
+        ..
     } = context;
     let WorkerEvents {
         events,
@@ -2030,19 +2033,29 @@ fn handle_device_sync_command<'a>(
             })
         }
         DeviceSyncCommand::DeviceLink { op, respond } => crate::client::boxed(move || async move {
-            let result = client
-                .device_link_live(
-                    op,
-                    Some(&mut |client| {
-                        publish_device_link_activity_change(
-                            client,
-                            events,
-                            account_id_hex,
-                            account_label,
-                        );
-                    }),
-                )
-                .await;
+            let pairing_allowed =
+                !startup_draining || client.device_pairing_allowed_during_startup();
+            let result = if op == crate::DeviceLinkOp::Read && !pairing_allowed {
+                client.device_link_snapshot_read_only()
+            } else if op == crate::DeviceLinkOp::Start {
+                let staged = client.stage_device_link_start().await;
+                publish_device_link_activity_change(client, events, account_id_hex, account_label);
+                staged
+            } else {
+                client
+                    .device_link_live(
+                        op,
+                        Some(&mut |client| {
+                            publish_device_link_activity_change(
+                                client,
+                                events,
+                                account_id_hex,
+                                account_label,
+                            );
+                        }),
+                    )
+                    .await
+            };
             diagnostics.respond(respond, result, client);
             true
         }),

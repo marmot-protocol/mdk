@@ -473,6 +473,7 @@ mod tests {
             let (events, _) = RuntimeEventSender::channel(1);
             let mut welcome_runs = Default::default();
             let mut fanout_tail_runs = Default::default();
+            let mut pairing_outbox_runs = Default::default();
             let mut recovery_runner = None;
             {
                 let mut stop = std::pin::pin!(stop_worker(
@@ -482,6 +483,7 @@ mod tests {
                     &mut waiting.runs,
                     &mut welcome_runs,
                     &mut fanout_tail_runs,
+                    &mut pairing_outbox_runs,
                     &mut recovery_runner,
                 ));
                 assert!(futures::poll!(stop.as_mut()).is_pending());

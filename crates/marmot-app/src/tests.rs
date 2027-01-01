@@ -1052,6 +1052,7 @@ pub(crate) struct ScriptedPushRelayClient {
     pub(crate) on_published: std::sync::Mutex<Option<PublishObserver>>,
     attempted_events: std::sync::Mutex<Vec<NostrTransportEvent>>,
     publish_attempted: tokio::sync::Notify,
+    event_published: tokio::sync::Notify,
     attempted_publish_routes: std::sync::Mutex<Vec<(u64, Vec<TransportEndpoint>)>>,
     pub(crate) block_indexer_publish: std::sync::atomic::AtomicBool,
     indexer_publish_started: tokio::sync::Notify,
@@ -1828,6 +1829,42 @@ impl ScriptedPushRelayClient {
         }
     }
 
+    #[cfg(feature = "test-policy-overrides")]
+    pub(crate) async fn wait_for_publish_kind_count(
+        &self,
+        kind: u64,
+        min_count: usize,
+        use_attempted: bool,
+    ) {
+        let notify = if use_attempted {
+            &self.publish_attempted
+        } else {
+            &self.event_published
+        };
+        loop {
+            let notified = registered_release(notify);
+            let count = if use_attempted {
+                self.attempted_events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| event.kind == kind)
+                    .count()
+            } else {
+                self.published_events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| event.kind == kind)
+                    .count()
+            };
+            if count >= min_count {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub(crate) fn block_next_publish(&self) {
         self.block_next_publish
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2143,6 +2180,7 @@ impl ScriptedPushRelayClient {
             }
         }
         self.published_events.lock().unwrap().push(event.clone());
+        self.event_published.notify_waiters();
         self.accepted_publish_routes
             .lock()
             .unwrap()
@@ -2727,6 +2765,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
             .unwrap_or(true)
         {
             self.published_events.lock().unwrap().push(event.clone());
+            self.event_published.notify_waiters();
             if let Some(observe) = self.on_published.lock().unwrap().as_ref() {
                 observe(event);
             }
@@ -12488,17 +12527,20 @@ fn nip65_setter_round_trip_preserves_existing_roles() {
 #[path = "../tests/support/external_account_signer.rs"]
 mod external_account_signer;
 
+#[cfg(feature = "test-policy-overrides")]
+type HeldPairingRumorSlot = Arc<std::sync::Mutex<Option<(u16, Arc<HeldPairingRumor>)>>>;
+
 #[derive(Clone, Debug)]
 struct TestExternalAccountSigner {
     keys: nostr::prelude::Keys,
     calls: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(feature = "test-policy-overrides")]
-    held_pairing_answer: Arc<std::sync::Mutex<Option<Arc<HeldPairingAnswer>>>>,
+    held_pairing_rumor: HeldPairingRumorSlot,
 }
 
 #[cfg(feature = "test-policy-overrides")]
 #[derive(Debug, Default)]
-struct HeldPairingAnswer {
+struct HeldPairingRumor {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -12509,7 +12551,7 @@ impl TestExternalAccountSigner {
             keys,
             calls: Arc::default(),
             #[cfg(feature = "test-policy-overrides")]
-            held_pairing_answer: Arc::default(),
+            held_pairing_rumor: Arc::default(),
         }
     }
 
@@ -12525,10 +12567,25 @@ impl TestExternalAccountSigner {
     }
 
     #[cfg(feature = "test-policy-overrides")]
-    fn hold_next_pairing_answer(&self) -> Arc<HeldPairingAnswer> {
-        let hold = Arc::new(HeldPairingAnswer::default());
-        *self.held_pairing_answer.lock().unwrap() = Some(hold.clone());
+    fn hold_next_pairing_rumor(&self, kind: u16) -> Arc<HeldPairingRumor> {
+        let hold = Arc::new(HeldPairingRumor::default());
+        *self.held_pairing_rumor.lock().unwrap() = Some((kind, hold.clone()));
         hold
+    }
+
+    #[cfg(feature = "test-policy-overrides")]
+    fn hold_next_pairing_answer(&self) -> Arc<HeldPairingRumor> {
+        self.hold_next_pairing_rumor(marmot_pairing::KIND_PAIRING_ANSWER)
+    }
+
+    #[cfg(feature = "test-policy-overrides")]
+    fn hold_next_pairing_confirm(&self) -> Arc<HeldPairingRumor> {
+        self.hold_next_pairing_rumor(marmot_pairing::KIND_PAIRING_CONFIRM)
+    }
+
+    #[cfg(feature = "test-policy-overrides")]
+    fn hold_next_pairing_cancel(&self) -> Arc<HeldPairingRumor> {
+        self.hold_next_pairing_rumor(marmot_pairing::KIND_PAIRING_CANCEL)
     }
 
     fn encrypt_nip44<'a>(
@@ -12542,10 +12599,10 @@ impl TestExternalAccountSigner {
         let keys = self.signing_keys();
         #[cfg(feature = "test-policy-overrides")]
         {
-            let mut held = self.held_pairing_answer.lock().unwrap();
-            if let Some(hold) = held.take_if(|_| {
+            let mut held = self.held_pairing_rumor.lock().unwrap();
+            if let Some((_, hold)) = held.take_if(|(kind, _)| {
                 serde_json::from_str::<nostr::prelude::UnsignedEvent>(content)
-                    .is_ok_and(|rumor| rumor.kind.as_u16() == marmot_pairing::KIND_PAIRING_ANSWER)
+                    .is_ok_and(|rumor| rumor.kind.as_u16() == *kind)
             }) {
                 return Box::pin(async move {
                     hold.entered.notify_one();

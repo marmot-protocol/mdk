@@ -2399,14 +2399,19 @@ with `pairing_unsupported`.
   whose post-quantum request is refused before any answer ends with `UpdateOtherDevice`. A device group from before
   post-quantum linking keeps linking classical-only devices, and refuses post-quantum ones until it is relinked.
 - Each emoji carries an English `description` for screen readers. Users compare the pictures, not the descriptions.
-- `device_link_snapshot(account_ref)` drives pending pairing work and returns the interactive view. Re-read on
+- `device_link_snapshot(account_ref)` drives pending pairing work and returns the interactive view, except during
+  startup catch-up on a grouped device (or whenever storage cannot confirm the device is ungrouped), where it
+  intentionally returns a read-only snapshot without driving pairing and pairing jobs remain gated until startup
+  catch-up finishes so fail-closed D67 offline-removal safety is preserved. Re-read on
   `MarmotEventFfi::DeviceLinkChanged`,
   which carries no device, session or group identities. With device groups on, it also fires once each time the
   account's worker opens or reconnects. Live comparison sessions are lost then; admitted moves resume from durable progress. Inspect `moves`
   rather than assuming an interrupted comparison undid an admitted move.
 - For an incoming-link notice, use `device_link_activity(account_ref)` on initial load and after
-  `MarmotEventFfi::DeviceLinkActivityChanged`, which fires before the worker waits on an external signer to send
-  its reply. `DeviceLinkChanged` keeps its timing for the interactive snapshot. It reads the latest published activity without driving pairing or invoking an external signer.
+  `MarmotEventFfi::DeviceLinkActivityChanged`, which fires before in-worker settlement I/O or detached pairing
+  publication completes. `DeviceLinkChanged` (alongside `DeviceLinkActivityChanged`) also fires while detached
+  pairing publication (relay or external signer) remains pending. `device_link_activity` reads the latest published
+  activity without driving pairing or invoking an external signer.
   A missing value means the view is unavailable, including when device groups are off. The list can be empty
   before the worker first checks for attempts. Entries omit comparison codes and roster identities. `Linking` and `Linked`
   come only from links this device approved; an attempt for a device another device added is omitted unless this device has

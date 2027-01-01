@@ -5995,7 +5995,10 @@ impl MarmotAppRuntime {
 
         // From here until the wipe returns, the device group's removal of
         // this device does not unlink it: the sign-out finishes what it has
-        // left. The mark drops with this future, finished or cancelled.
+        // left, and raising this guard immediately cancels any pending
+        // detached pairing outbox publish while leaving ordinary `sign_out`
+        // cancellation drain untouched. The mark drops with this future,
+        // finished or cancelled.
         let _signing_out = (!account.unlinked)
             .then(|| self.accounts.app.begin_signing_out(&account.account_id_hex));
 

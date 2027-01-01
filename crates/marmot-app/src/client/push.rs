@@ -2779,18 +2779,6 @@ impl AppClient {
         Ok(())
     }
 
-    /// Publish one already-signed ephemeral `kind:1059` gift wrap (push
-    /// triggers or device pairing) without NIP-42 account authentication,
-    /// enforcing the unlinked-account stop first (mdk#2628 D67).
-    pub(crate) async fn publish_anonymous_gift_wrap(
-        &self,
-        endpoints: &[TransportEndpoint],
-        event: &transport_nostr_peeler::NostrTransportEvent,
-    ) -> Result<transport_nostr_adapter::NostrPublishOutcome, AppError> {
-        self.ensure_linked_for_anonymous_publish()?;
-        publish_anonymous_gift_wrap_on_adapter(&self.adapter, endpoints, event).await
-    }
-
     #[cfg(test)]
     async fn publish_notification_trigger_v2_tokens(
         &self,

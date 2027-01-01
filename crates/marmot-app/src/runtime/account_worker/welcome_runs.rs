@@ -12,11 +12,10 @@
 //! ([`WelcomeRuns::settle_all`]). Before the worker returns it cancels every
 //! wave and waits for its task to end ([`WelcomeRuns::end`]). A stop or an
 //! unlink first settles each wave that already returned and cancels and
-//! joins the rest ([`WelcomeRuns::stop`]). On runtime shutdown it first
-//! settles each wave whose task ends within the shutdown bound
-//! ([`WelcomeRuns::settle_until`], L3), the remaining wave of the relays a
-//! settled wave left answering included, then cancels and joins the rest
-//! ([`WelcomeRuns::cancel_and_join`]). Each happens before the worker's audit
+//! joins the rest ([`WelcomeRuns::stop`]). On runtime shutdown the worker
+//! settles each wave whose task ends within the shutdown bound (L3), the
+//! remaining wave of the relays a settled wave left answering included, then
+//! cancels and joins the rest ([`WelcomeRuns::cancel_and_join`]). Each happens before the worker's audit
 //! recording closes. A cancelled wave records nothing, a remaining wave
 //! included: its relays stay owed and are retried after their backoff.
 //!
@@ -37,7 +36,6 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use tokio::sync::oneshot;
 use tokio::task::{AbortHandle, JoinError};
-use tokio::time::{Instant as TokioInstant, sleep_until};
 
 use super::RuntimeSharedServices;
 use super::read_queue::ReadReply;
@@ -206,32 +204,6 @@ impl WelcomeRuns {
         }
         self.in_flight.clear();
         self.answer_waiting(client, shared);
-    }
-
-    /// On runtime shutdown, before [`Self::end`]: settle each wave on
-    /// `client` as its task ends, until none runs or `deadline` passes, and
-    /// answer the waits each settle completes (L3). A founding wave's
-    /// push-share retry is left for the next start.
-    pub(super) async fn settle_until(
-        &mut self,
-        client: &mut AppClient,
-        shared: &RuntimeSharedServices,
-        deadline: TokioInstant,
-    ) {
-        self.adopt(client);
-        loop {
-            // The deadline is looked at first: a wave that ended after it is
-            // left to `cancel_and_join`, even when a settle ran past it.
-            let ended = tokio::select! {
-                biased;
-                () = sleep_until(deadline) => break,
-                ended = self.running.next() => ended,
-            };
-            let Some(ended) = ended else { break };
-            self.settle(client, ended).await;
-            self.adopt(client);
-            self.answer_waiting(client, shared);
-        }
     }
 
     /// When the worker stops with its client, before its audit recording

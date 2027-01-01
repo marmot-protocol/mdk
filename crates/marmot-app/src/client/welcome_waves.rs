@@ -160,9 +160,14 @@ impl WelcomeWavesInFlight {
         start
     }
 
-    fn hold(&self) -> WelcomeWaveHold {
+    pub(crate) fn hold(&self) -> WelcomeWaveHold {
         self.0.send_modify(|running| *running += 1);
         WelcomeWaveHold(self.0.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        *self.0.borrow()
     }
 
     /// Wait until no wave's relay task runs, or until `deadline`.
