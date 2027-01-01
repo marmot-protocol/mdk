@@ -164,12 +164,6 @@ impl MarmotApp {
                 recovered,
             )),
             ExpiredGroupDecision::Prune => {
-                let group_id_bytes = hex::decode(group_id_hex)?;
-                if group_id_bytes.is_empty() {
-                    // The scan only returns groups storage can name; keep this
-                    // explicit so a malformed hex cannot become a valid GroupId.
-                    return Err(AppError::UnknownGroup(group_id_hex.to_owned()));
-                }
                 let pruned = self.secure_prune_read_expired_account_app_events(
                     label,
                     group_id_hex,
@@ -225,8 +219,10 @@ impl AppClient {
 
     /// When [`Self::sweep_expired_retention`] next has work to do, as Unix
     /// milliseconds, so a host can schedule its background sweep instead of
-    /// waking on a fixed timer (mdk#3986). `None` means nothing will expire
-    /// yet. A value at or before `now_ms` means a sweep run now would prune.
+    /// waking on a fixed timer (mdk#3986). `None` means nothing will expire or
+    /// need an erasure retry yet. A value at or before `now_ms` means a sweep
+    /// run now would prune or retry a pending WAL erasure checkpoint from an
+    /// earlier prune (a checkpoint-only retry can report `NoExpiredMessages`).
     /// Ask again after anything that can add or free an expiry: a sweep, a
     /// sync, sending or recording a message, a retention change, marking
     /// messages read, or a block-list change.
