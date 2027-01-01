@@ -462,6 +462,53 @@ fn a_member_who_left_on_a_losing_branch_reaches_the_winning_branch_and_leaves() 
     });
 }
 
+/// carol's leave completes on bob's branch, so her copy reads removed. Then
+/// alice's longer branch, which never held carol's SelfRemove, wins.
+#[test]
+fn a_member_whose_completed_leave_loses_still_ends_outside_the_group() {
+    run_composed_app_runtime_test("rival-branch-completed-leave", || async {
+        let mut fork = Fork::new().await;
+        let start = fork.published();
+        fork.clients[2].leave_group(&fork.group).await.unwrap();
+        fork.until_removed(2, &[2, 1]).await;
+        let leave = fork.published_since(start);
+        let rival = fork.longer_rival().await;
+        for index in [1, 2] {
+            deliver_events(&mut fork.clients[index], &rival).await;
+        }
+        deliver_events(&mut fork.clients[0], &leave).await;
+        fork.settle(&[0, 1, 2]).await;
+        assert_eq!(fork.name(1), fork.name(0), "one selected branch");
+        for _ in 0..8 {
+            for index in 0..3 {
+                let client = &mut fork.clients[index];
+                deliver_new(client, &fork.relay, &mut fork.cursors[index]).await;
+            }
+            fork.clock.advance_ms(60_000);
+            fork.settle(&[0, 1, 2]).await;
+        }
+        for index in [0, 1] {
+            let members = fork.clients[index].runtime.members(&fork.group).unwrap();
+            let member = |account: &str| {
+                let mut ids = members
+                    .iter()
+                    .map(|member| hex::encode(member.id.as_slice()));
+                ids.any(|id| id == account)
+            };
+            assert!(
+                !member(&fork.accounts[2]),
+                "{index} still counts carol, whose device shows she left"
+            );
+            assert!(member(&fork.accounts[0]) && member(&fork.accounts[1]));
+        }
+        assert_eq!(
+            (fork.removed(2), fork.leaving(2)),
+            (true, false),
+            "carol's own chat stays left"
+        );
+    });
+}
+
 /// #3014's first acceptance case: alice and bob each step down and leave from
 /// the same epoch. The selected branch keeps one step-down, so the other admin
 /// is now the last one and its leave is blocked (D116): still shown as

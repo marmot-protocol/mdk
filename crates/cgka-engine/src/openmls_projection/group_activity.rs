@@ -2,8 +2,11 @@
 
 use std::collections::HashSet;
 
-use cgka_traits::{MemberId, engine::GroupStateChange};
-use openmls::prelude::{MlsGroup, Proposal, StagedCommit};
+use cgka_traits::{
+    EpochId, MemberId,
+    engine::{GroupStateChange, LeafDeparture},
+};
+use openmls::prelude::{MlsGroup, Proposal, QueuedProposal, Sender, StagedCommit};
 
 pub(crate) struct GroupActivitySnapshot {
     name: Option<String>,
@@ -129,6 +132,19 @@ pub(crate) fn staged_leavers(group: &MlsGroup, staged: &StagedCommit) -> Vec<Mem
         .filter(|proposal| matches!(proposal.proposal(), Proposal::SelfRemove))
         .filter_map(|proposal| crate::identity::member_id_of_sender(proposal.sender(), group))
         .collect()
+}
+
+/// The leaf that leaves by `proposal`, a SelfRemove not yet merged into `group`.
+pub(crate) fn leaf_departure(group: &MlsGroup, proposal: &QueuedProposal) -> Option<LeafDeparture> {
+    let (Proposal::SelfRemove, Sender::Member(index)) = (proposal.proposal(), proposal.sender())
+    else {
+        return None;
+    };
+    Some(LeafDeparture {
+        leaf_index: index.u32(),
+        encryption_key: group.member_at(*index)?.encryption_key,
+        source_epoch: EpochId(group.epoch().as_u64()),
+    })
 }
 
 #[cfg(test)]

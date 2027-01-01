@@ -376,6 +376,7 @@ CanonicalizationResult {
   deferred_messages,
   invalidated_app_messages,
   dropped_messages,
+  undone_leaves,
   already_seen,
   errors,
 }
@@ -385,6 +386,10 @@ CanonicalizationResult {
 score counts from), or absent when no branch was selected. It is diagnostic only: the engine's post-settle reorg telemetry
 ([`relay-delivery-telemetry.md`](./relay-delivery-telemetry.md)) reads it to classify a settle as a forward advance or a
 reorg. It MUST NOT influence convergence or branch selection.
+
+`undone_leaves` names every leaf whose SelfRemove a Commit of a non-selected branch had carried out, whether or not the
+selected branch still holds the leaf. It does not influence selection. An admin's device reads it after the selected
+branch is applied, and removes the accounts that had left and are members again.
 
 `AlreadySeen` is observable:
 

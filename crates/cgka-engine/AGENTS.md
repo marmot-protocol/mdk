@@ -465,6 +465,15 @@ owned `GroupContextSnapshot` (exporter secret derived while the state exists) be
   `invite_leave::admin_leave::a_branch_that_blocks_a_leave_schedules_its_redrive`,
   `invite_leave::a_leave_step_down_excludes_an_authentic_stored_peer_proposal` and marmot-app's `rival_branch_leave`
   tests.
+- **A completed leave that loses a fork is finished by an admin.** The leaver's device may have applied the losing Commit:
+  its copy is then removed for good, and it never asks again. So the selected branch's apply transaction queues
+  `SendIntent::FinishUndoneLeaves` (`queue_undone_leaves_in`) on each device whose account is an admin there, one for
+  each account that left entirely. The intent names all leaves of that account by slot, encryption key and source epoch,
+  never the account alone, and `undone_leavers` decides again when it is prepared and when its Commit loses: an account
+  that was added again, has another device, or cancelled its leave as the last admin and committed since must stay.
+  Losing branches are replayed on every pass inside the rewind window, so an intent already queued is not queued twice.
+  Pinned by `membership_effects::tests` and marmot-app's
+  `a_member_whose_completed_leave_loses_still_ends_outside_the_group`.
 - **The durable `Group::epoch` mirrors the epoch manager, and hydration seeds the epoch manager from it.** Every mirror
   write belongs to the same durable unit as the MLS change it projects, and every mirror failure propagates. Write the
   record inside the merging transaction (`publish::do_confirm_published`, the inbound apply in

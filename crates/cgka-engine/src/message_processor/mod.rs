@@ -5733,11 +5733,22 @@ impl<S: StorageProvider> Engine<S> {
         intent: SendIntent,
         reissue_attempts: u32,
     ) -> Result<QueuedOutboundIntent, EngineError> {
+        self.prepare_queued_outbound_intent_in(&self.storage, group_id, intent, reissue_attempts)
+    }
+
+    /// [`Self::prepare_queued_outbound_intent`] inside a transaction on `storage`.
+    pub(crate) fn prepare_queued_outbound_intent_in(
+        &self,
+        storage: &S,
+        group_id: GroupId,
+        intent: SendIntent,
+        reissue_attempts: u32,
+    ) -> Result<QueuedOutboundIntent, EngineError> {
         if matches!(&intent, SendIntent::RecoverMembers { .. }) {
             return Err(EngineError::GroupRecoveryUnsettled { group_id });
         }
         let created_at_ms = self.convergence_now_ms();
-        let existing = self.storage.list_queued_outbound_intents(&group_id)?;
+        let existing = storage.list_queued_outbound_intents(&group_id)?;
         // Refuse before serializing or writing anything. The caller persists
         // the prepared row, so a refusal leaves nothing to compensate.
         if existing.len() >= MAX_QUEUED_OUTBOUND_INTENTS_PER_GROUP {
@@ -6095,6 +6106,7 @@ pub(crate) fn is_fair_scheduled_intent(
         SendIntent::Invite { .. }
         | SendIntent::RecoverMembers { .. }
         | SendIntent::RemoveMembers { .. }
+        | SendIntent::FinishUndoneLeaves { .. }
         | SendIntent::UpdateAppComponents { .. }
         | SendIntent::ReplaceDeviceEntry { .. }
         | SendIntent::ReplaceAccountEntry { .. }
