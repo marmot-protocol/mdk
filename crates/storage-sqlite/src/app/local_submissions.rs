@@ -17,8 +17,8 @@ pub struct LocalSubmission {
     pub payload: Option<Vec<u8>>,
     pub request_json: Option<String>,
     pub media_upload_receipt_json: Option<String>,
-    /// 0: app-owned queue; 1: engine-owned; 3: rejected before engine acceptance;
-    /// 4: refused, never sent, because the group gained a member account the
+    /// 0: app-owned queue; 1: engine-owned; 3: rejected, before the engine took
+    /// it or when it prepared its queued send; 4: refused, never sent, because the group gained a member account the
     /// send's member list leaves out. Value 2 is reserved for the API's
     /// completed outcome (stored in outcome_json).
     pub state: u8,
@@ -192,7 +192,13 @@ impl SqliteAppStorage {
     /// its member list leaves out: nothing was sent, and nothing will be.
     pub fn refuse_local_submission(&self, group: &str, token: &str) -> StorageResult<()> {
         let conn = self.lock()?;
-        Self::refuse_local_submission_tx(&conn, group, "client_token", &token)
+        Self::refuse_local_submission_tx(
+            &conn,
+            group,
+            "client_token",
+            &token,
+            LocalSubmissionRefusal::NewMembers,
+        )
     }
 
     /// [`Self::refuse_local_submission`] for a send the engine names by its
@@ -202,6 +208,7 @@ impl SqliteAppStorage {
         group: &str,
         field: &str,
         value: &dyn rusqlite::ToSql,
+        refusal: LocalSubmissionRefusal,
     ) -> StorageResult<()> {
         let group = canonical_group_id_hex(group);
         let column = match field {
@@ -209,20 +216,18 @@ impl SqliteAppStorage {
             "payload_hash" => "payload_hash",
             _ => return Err(StorageError::Backend("invalid refusal field".to_owned())),
         };
-        conn.execute_cached(&format!("UPDATE local_message_submissions SET state=4, payload=NULL, request_json=NULL, outcome_json=NULL WHERE group_id_hex=?1 AND {column}=?2 AND state IN (0, 1)"), params![group.as_ref(), value]).storage()?;
+        conn.execute_cached(&format!("UPDATE local_message_submissions SET state=?3, payload=NULL, request_json=NULL, outcome_json=NULL WHERE group_id_hex=?1 AND {column}=?2 AND state IN (0, 1)"), params![group.as_ref(), value, refusal as i64]).storage()?;
         Ok(())
     }
+}
 
-    /// The groups holding a refused send whose timeline row is still live.
-    pub fn groups_with_refused_live_local_sends(&self) -> StorageResult<Vec<String>> {
-        let conn = self.lock()?;
-        crate::app::query_rows(
-            &conn,
-            "SELECT DISTINCT local.group_id_hex FROM local_message_submissions local JOIN app_events event ON event.group_id_hex=local.group_id_hex AND event.message_id_hex=local.message_id_hex WHERE local.state=4 AND event.invalidated=0",
-            [],
-            |row| row.get(0),
-        )
-    }
+/// The state a submission ends in when the engine refuses its send.
+#[derive(Clone, Copy)]
+pub(crate) enum LocalSubmissionRefusal {
+    /// Refused as a direct send would have been.
+    Rejected = 3,
+    /// The group gained a member account the send's member list leaves out.
+    NewMembers = 4,
 }
 
 #[cfg(test)]

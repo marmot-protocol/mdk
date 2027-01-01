@@ -2,6 +2,7 @@
 //! draft a confirmed message came from, consumed in the engine's transaction,
 //! and the draft observer the app registers.
 
+use crate::app::local_submissions::LocalSubmissionRefusal;
 use crate::app::message_drafts::revisioned::{DraftAcceptance, accept_submission_tx};
 use crate::{SqliteAccountStorage, SqliteAppStorage};
 use cgka_traits::storage::StorageResult;
@@ -23,20 +24,36 @@ pub(crate) fn accept_confirmed_payload(
     accept_submission_tx(conn, group_hex, DraftAcceptance::Payload(payload))
 }
 
-/// Refuses the submission of a queued app message, identified by its payload,
-/// that the engine retired because the group gained a member it is not for.
+/// Settles the local send of a queued app message, identified by its payload,
+/// that the engine retired unsent for `error_kind`: its submission, if it has
+/// one, ends refused, and its row is owed the retraction
+/// [`SqliteAppStorage::invalidate_refused_local_sends_for_group`] makes.
 pub(crate) fn refuse_queued_payload(
     conn: &rusqlite::Connection,
     group_hex: &str,
     payload: &[u8],
+    error_kind: &str,
 ) -> StorageResult<()> {
     use sha2::{Digest, Sha256};
+    let new_members = cgka_traits::error::EngineError::AppMessageNewMembers.privacy_safe_kind();
+    let refusal = if error_kind == new_members {
+        LocalSubmissionRefusal::NewMembers
+    } else {
+        LocalSubmissionRefusal::Rejected
+    };
     SqliteAppStorage::refuse_local_submission_tx(
         conn,
         group_hex,
         "payload_hash",
         &Sha256::digest(payload).to_vec(),
-    )
+        refusal,
+    )?;
+    // A row is recorded only for an event the app could encode, so a payload
+    // that does not decode has none.
+    let Ok(event) = cgka_traits::app_event::MarmotAppEvent::decode(payload) else {
+        return Ok(());
+    };
+    SqliteAppStorage::owe_refused_local_send_retraction_tx(conn, group_hex, &event.id)
 }
 
 /// Accepts the submission and draft of a fanned-out app message, identified by

@@ -74,16 +74,12 @@ impl OutboundIntentStorage for SqliteAccountStorage {
         record: &QueuedOutboundIntent,
         error_kind: &str,
     ) -> StorageResult<()> {
-        // A message refused for a new member settles its local send in the
-        // same transaction, so a crash before the host sees the announcement
-        // cannot leave the send looking pending. Any other refusal is the
-        // plain delete.
+        // A refused message settles its local send in the same transaction, so
+        // a crash before the host sees the announcement cannot leave the send
+        // looking pending. Any other intent is the plain delete.
         let cgka_traits::SendIntent::AppMessage { payload, .. } = &record.intent else {
             return self.delete_queued_outbound_intent(&record.id);
         };
-        if error_kind != cgka_traits::error::EngineError::AppMessageNewMembers.privacy_safe_kind() {
-            return self.delete_queued_outbound_intent(&record.id);
-        }
         self.connection.with_transaction(|| {
             self.delete_queued_outbound_intent(&record.id)?;
             let conn = self.lock()?;
@@ -91,6 +87,7 @@ impl OutboundIntentStorage for SqliteAccountStorage {
                 &conn,
                 &hex::encode(record.group_id.as_slice()),
                 payload,
+                error_kind,
             )
         })
     }
