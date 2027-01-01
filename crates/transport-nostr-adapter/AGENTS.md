@@ -370,15 +370,17 @@ for reconnect/backoff and relay status mechanics.
   capacity allows (up to `MAX_SPARE_PARTIAL_BATCHES_PER_FAMILY` extra partial per effective family and
   `MAX_SPARE_PARTIAL_BATCHES_PER_RELAY` across all families sharing any canonical relay URL), avoiding redundant
   historical replays of established groups while preserving their original lower floors and verbatim endpoints on the
-  wire. Live partial batches are bucketed by their uniform surviving `fresh` family (or on-wire family when
-  mixed-target) so advancing `sync.since` never resets spare counts, and uncommitted dirty/compacting repacks keep
-  their relay spare capacity reserved until commit so a partial rollback cannot exceed the relay cap. Untouched
-  partial batches still awaiting their first stored event/EOSE fold at zero replay cost; when the spare partial budget
-  would be exceeded, uniform partial batches compact smallest-first and mixed-target partial batches fall back to
-  compacting at the target floor when doing so neither widens past the batch's live floor nor narrows any surviving
-  member's required floor. A replaced route keeps the floor it was issued at, or starts
-  at the sync's floor only when its own batch is fully settled and acknowledged at ingress (never
-  from wire EOSE alone); completed coverage alone repacks nothing. Connected dirty batches and target families form one
+  wire. Live partial batches are reserved from committed pre-sync routing state (`SpareBudgetReservation` — including
+  routes that a pending removal would restore on rollback) so advancing `sync.since` never resets spare counts and
+  uncommitted dirty/removal/compacting repacks keep their relay spare capacity reserved until commit so a partial
+  rollback cannot exceed the relay cap. Untouched partial batches still awaiting their first stored event/EOSE fold at
+  zero replay cost; when the spare partial budget would be exceeded, compaction prefers uniform settled partials
+  (smallest-first) and absorbable mixed-target partials at the target floor, then falls back to debt-preserving
+  compaction of unsettled/delegated partials or dirty same-family batches at the widest existing required floor (never
+  advancing an unsettled batch's floor). A replaced route keeps the floor it was issued at, or starts
+  at the sync's floor only when its own batch is settled (`batch_settled`, which relies on `request_admitted`,
+  including fence-held claims transferred into `ready_history` on retirement and `transport-nostr`'s fence-capped
+  `sync.since`, never from wire EOSE alone); completed coverage alone repacks nothing. Connected dirty batches and target families form one
   `FamilyRepack`, which commits once all of its batches went out (`commit_group_sync`). A repack whose batch failed
   keeps its replaced batches, routes (a route it removed among them) and coverage, closes the REQs its batches
   installed, and is tried again by the next sync, which `AccountRoutes::retry_repacks` keeps from returning early as

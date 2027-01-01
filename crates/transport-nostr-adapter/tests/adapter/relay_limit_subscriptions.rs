@@ -3970,3 +3970,128 @@ async fn advancing_floors_and_equivalent_relay_urls_stay_within_subscription_cap
     }
     fx.shutdown().await;
 }
+
+/// Regression for mdk#5271 review blocker 1: when existing partial batches
+/// remain permanently unsettled due to `RelayReplay::Delegated` (500-event
+/// capped relay replies), repeated joins at advancing `sync.since` values
+/// must compact at the existing older recovery floor rather than bypassing
+/// per-family / per-relay subscription limits or clearing replay debt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delegated_capped_partial_batches_stay_within_subscription_cap_on_repeated_joins() {
+    const FLOOR: u64 = 1_700_000_000;
+    const CAPPED_EVENTS: usize = RELAY_REPLAY_PAGE_LIMIT + 5;
+    // Budget: 1 inbox + 1 base batch + 1 spare partial + 1 add-before-close
+    // transient slot = 4 max concurrent live REQs on this relay.
+    const CAP: usize = 4;
+
+    let fx = Fixture::new(LimitConfig {
+        max_subscriptions: CAP,
+        ..LimitConfig::default()
+    })
+    .await;
+    let url = fx.limit.url();
+    let keys = Keys::generate();
+
+    // Seed 505 stored events for group 0 and 505 for group 1 so BOTH initial
+    // partial batches hit the 500-event cap (`RelayReplay::Delegated`, never
+    // settled).
+    for g in [0usize, 1usize] {
+        for j in 0..CAPPED_EVENTS {
+            let ev = group_event_at(
+                &keys,
+                g,
+                format!("cap-{g}-{j}"),
+                FLOOR + 1 + (j as u64 % 50),
+            );
+            fx.database.save_event(&ev).await.unwrap();
+        }
+    }
+
+    // Activate with group 0 at FLOOR -> 1 inbox + 1 delegated partial batch.
+    let mut current = vec![fresh_group_route(0, &url)];
+    fx.adapter
+        .activate_account(TransportAccountActivation {
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+            ..fx.activation(&url, current.clone())
+        })
+        .await
+        .unwrap();
+    let delivered_g0 = distinct_deliveries(&fx, SETTLE_TIMEOUT).await;
+    assert_eq!(delivered_g0, RELAY_REPLAY_PAGE_LIMIT);
+    let after_init = fx.wait_quiet().await;
+    assert_eq!(
+        after_init.active_now(),
+        2,
+        "after_init stats: {after_init:?}"
+    );
+    assert!(
+        !fx.adapter
+            .account_subscription_eose(&fx.account)
+            .await
+            .complete(),
+        "capped group 0 must remain unsettled (RelayReplay::Delegated)"
+    );
+
+    // Join group 1 at FLOOR -> allowed as the 1 spare partial (3 live REQs:
+    // inbox + group 0 + group 1), and group 1 also hits the 500-event cap.
+    current.push(fresh_group_route(1, &url));
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current.clone(),
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let delivered_g1 = distinct_deliveries(&fx, SETTLE_TIMEOUT).await;
+    assert_eq!(delivered_g1, RELAY_REPLAY_PAGE_LIMIT);
+    let after_g1 = fx.wait_quiet().await;
+    assert_eq!(after_g1.active_now(), 3);
+    assert_eq!(after_g1.rejections_total(), 0);
+
+    // Repeated joins (groups 2..6) at advancing `sync.since` while BOTH live
+    // partials stay unsettled (`Delegated`): must compact at floor `FLOOR`,
+    // keeping active REQs at 3, peak <= CAP (4), 0 rejections, replay debt
+    // preserved, and every new group's marker delivered.
+    for step in 0..4usize {
+        let g = 2 + step;
+        let since = FLOOR + 100 + step as u64;
+        let marker = group_event_at(&keys, g, format!("marker-{g}"), since + 1);
+        let marker_id = marker.id.to_hex();
+        fx.database.save_event(&marker).await.unwrap();
+        current.push(fresh_group_route(g, &url));
+        fx.adapter
+            .sync_account_groups(TransportGroupSync {
+                account_id: fx.account.clone(),
+                group_subscriptions: current.clone(),
+                since: Some(cgka_traits::Timestamp(since)),
+            })
+            .await
+            .unwrap();
+        let got = drain_and_ack_ids(&fx, &HashSet::from([marker_id.clone()])).await;
+        assert!(
+            got.contains(&marker_id),
+            "step {step}: newly joined group {g} must receive its marker event"
+        );
+        let stats = fx.wait_quiet().await;
+        assert_eq!(
+            stats.active_now(),
+            3,
+            "step {step}: unsettled delegated partials must compact rather than exceed 1 spare"
+        );
+        assert!(
+            stats.peak_active() <= CAP,
+            "step {step}: peak {} exceeded cap {CAP}",
+            stats.peak_active()
+        );
+        assert_eq!(stats.rejections_total(), 0);
+        assert!(
+            !fx.adapter
+                .account_subscription_eose(&fx.account)
+                .await
+                .complete(),
+            "step {step}: compacting delegated batches must preserve incomplete replay debt"
+        );
+    }
+    fx.shutdown().await;
+}
