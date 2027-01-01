@@ -1015,6 +1015,8 @@ fn whitenoise_command_surface_names_are_present() {
         "management",
         "recovery-status",
         "resync-from-device",
+        "confirm-resync",
+        "cancel-resync",
         "confirm-rejoin",
         "decline-rejoin",
         "quarantined",
@@ -8740,6 +8742,17 @@ fn groups_resync_from_device_surfaces_sibling_recovery_in_one_shot_and_daemon() 
             .is_some_and(|hint| hint.contains("wn daemon start"))
     );
 
+    let one_shot_confirm_missing_flag = alice_cli.error(&["groups", "confirm-resync", group_id]);
+    assert_eq!(
+        one_shot_confirm_missing_flag["code"],
+        "confirmation_required"
+    );
+    let one_shot_confirm_refused =
+        alice_cli.error(&["groups", "confirm-resync", group_id, "--confirm"]);
+    assert_eq!(one_shot_confirm_refused["code"], "daemon_required");
+    let one_shot_cancel_refused = alice_cli.error(&["groups", "cancel-resync", group_id]);
+    assert_eq!(one_shot_cancel_refused["code"], "daemon_required");
+
     let disabled_socket = single_home.path().join("disabled-dev").join("wnd.sock");
     let disabled_daemon = DaemonGuard::start(&disabled_socket, |wnd| {
         configure_settlement(
@@ -8753,6 +8766,16 @@ fn groups_resync_from_device_surfaces_sibling_recovery_in_one_shot_and_daemon() 
         .account(&alice)
         .error(&["groups", "resync-from-device", group_id]);
     assert_eq!(disabled["code"], "roster_unsupported");
+    let disabled_confirm = cli(single_home.path())
+        .socket(disabled_sock_arg)
+        .account(&alice)
+        .error(&["groups", "confirm-resync", group_id, "--confirm"]);
+    assert_eq!(disabled_confirm["code"], "roster_unsupported");
+    let disabled_cancel = cli(single_home.path())
+        .socket(disabled_sock_arg)
+        .account(&alice)
+        .error(&["groups", "cancel-resync", group_id]);
+    assert_eq!(disabled_cancel["code"], "roster_unsupported");
     stop_owned_test_daemon(disabled_daemon);
 
     let single_socket = single_home.path().join("single-dev").join("wnd.sock");
@@ -8766,6 +8789,20 @@ fn groups_resync_from_device_surfaces_sibling_recovery_in_one_shot_and_daemon() 
         .account(&alice)
         .error(&["groups", "resync-from-device", group_id]);
     assert_eq!(no_dg["code"], "not_trusted_device_group");
+    let no_pending_grant = cli(single_home.path())
+        .socket(single_sock_arg)
+        .account(&alice)
+        .error(&["groups", "confirm-resync", group_id, "--confirm"]);
+    assert_eq!(
+        no_pending_grant["code"],
+        "no_pending_sibling_recovery_grant"
+    );
+    let cancel_idle = cli(single_home.path())
+        .socket(single_sock_arg)
+        .account(&alice)
+        .run(&["groups", "cancel-resync", group_id]);
+    assert_eq!(cancel_idle["group_id"], group_id);
+    assert!(cancel_idle.get("sibling_recovery").is_none());
     stop_owned_test_daemon(single_daemon);
 
     // 2. Two linked devices sharing a trusted device group: `resync-from-device`
@@ -8865,15 +8902,25 @@ fn groups_resync_from_device_surfaces_sibling_recovery_in_one_shot_and_daemon() 
     let unknown = dev0.error(&["groups", "resync-from-device", &missing_group]);
     assert_eq!(unknown["code"], "unknown_group");
     assert_eq!(unknown["group_id"], missing_group);
+    let unknown_confirm = dev0.error(&["groups", "confirm-resync", &missing_group, "--confirm"]);
+    assert_eq!(unknown_confirm["code"], "unknown_group");
+    assert_eq!(unknown_confirm["group_id"], missing_group);
+    let unknown_cancel = dev0.error(&["groups", "cancel-resync", &missing_group]);
+    assert_eq!(unknown_cancel["code"], "unknown_group");
+    assert_eq!(unknown_cancel["group_id"], missing_group);
+
+    // Stop device 1 before probing so device 0 remains deterministically in
+    // `probing` until explicitly cancelled via `wn groups cancel-resync`.
+    let mut daemons_iter = daemons.into_iter();
+    let daemon0 = daemons_iter.next().expect("daemon 0");
+    let daemon1 = daemons_iter.next().expect("daemon 1");
+    stop_owned_test_daemon(daemon1);
 
     let resynced = dev0.run(&["groups", "resync-from-device", chat_id]);
     assert_eq!(resynced["group_id"], chat_id);
     assert_eq!(resynced["sibling_recovery"]["trigger"], "manual");
-    assert!(
-        matches!(
-            resynced["sibling_recovery"]["state"].as_str(),
-            Some("probing" | "already_converged" | "no_healthy_sibling")
-        ),
+    assert_eq!(
+        resynced["sibling_recovery"]["state"], "probing",
         "unexpected sibling_recovery state: {}",
         resynced["sibling_recovery"]
     );
@@ -8884,7 +8931,25 @@ fn groups_resync_from_device_surfaces_sibling_recovery_in_one_shot_and_daemon() 
     assert_eq!(resynced["sibling_recovery"]["delivery_unverified"], false);
     assert_eq!(resynced["sibling_recovery"]["requires_admin_resync"], false);
 
+    // Pre-grant confirm requires `--confirm` and refuses while still `probing`
+    // (no offer in `awaiting_grant_confirmation`).
+    let confirm_without_flag = dev0.error(&["groups", "confirm-resync", chat_id]);
+    assert_eq!(confirm_without_flag["code"], "confirmation_required");
+    let confirm_while_probing = dev0.error(&["groups", "confirm-resync", chat_id, "--confirm"]);
+    assert_eq!(
+        confirm_while_probing["code"],
+        "no_pending_sibling_recovery_grant"
+    );
+
+    // Cancel the active `probing` episode via `wn groups cancel-resync` and
+    // verify `state == "cancelled"` across daemon and one-shot `recovery-status`.
+    let cancelled = dev0.run(&["groups", "cancel-resync", chat_id]);
+    assert_eq!(cancelled["group_id"], chat_id);
+    assert_eq!(cancelled["sibling_recovery"]["state"], "cancelled");
+    assert_eq!(cancelled["sibling_recovery"]["trigger"], "manual");
+
     let daemon_status = dev0.run(&["groups", "recovery-status", chat_id]);
+    assert_eq!(daemon_status["sibling_recovery"]["state"], "cancelled");
     assert_eq!(daemon_status["sibling_recovery"]["trigger"], "manual");
 
     let daemon_plain_output = wn_plain(homes[0].path())
@@ -8906,21 +8971,21 @@ fn groups_resync_from_device_surfaces_sibling_recovery_in_one_shot_and_daemon() 
     );
     let daemon_plain = String::from_utf8(daemon_plain_output.stdout).expect("plain stdout UTF-8");
     assert!(
-        daemon_plain.contains("sibling_recovery state=") && daemon_plain.contains("trigger=manual"),
-        "expected sibling_recovery summary in daemon plain output, got:\n{daemon_plain}"
+        daemon_plain.contains("sibling_recovery state=cancelled")
+            && daemon_plain.contains("trigger=manual"),
+        "expected cancelled sibling_recovery summary in daemon plain output, got:\n{daemon_plain}"
     );
     assert!(daemon_plain.contains("delivery_unverified=false requires_admin_resync=false"));
 
-    for daemon in daemons {
-        stop_owned_test_daemon(daemon);
-    }
+    stop_owned_test_daemon(daemon0);
 
     // One-shot `wn groups recovery-status` after daemon stop still reads the
-    // durable sibling_recovery episode in both JSON and plain output.
+    // durable cancelled sibling_recovery episode in both JSON and plain output.
     let one_shot_status = cli(homes[0].path())
         .relay(relay.url())
         .account(&accounts[0])
         .run(&["groups", "recovery-status", chat_id]);
+    assert_eq!(one_shot_status["sibling_recovery"]["state"], "cancelled");
     assert_eq!(one_shot_status["sibling_recovery"]["trigger"], "manual");
     let one_shot_plain = run_plain(
         homes[0].path(),
@@ -8935,9 +9000,9 @@ fn groups_resync_from_device_surfaces_sibling_recovery_in_one_shot_and_daemon() 
         ],
     );
     assert!(
-        one_shot_plain.contains("sibling_recovery state=")
+        one_shot_plain.contains("sibling_recovery state=cancelled")
             && one_shot_plain.contains("trigger=manual"),
-        "expected sibling_recovery summary in one-shot plain output, got:\n{one_shot_plain}"
+        "expected cancelled sibling_recovery summary in one-shot plain output, got:\n{one_shot_plain}"
     );
 }
 

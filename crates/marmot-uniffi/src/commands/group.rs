@@ -1428,6 +1428,43 @@ impl Marmot {
             .into())
     }
 
+    /// Explicitly confirm a pending pre-grant sibling chat recovery offer
+    /// (`SiblingChatRecoveryStateFfi::AwaitingGrantConfirmation`, including
+    /// superseding an expired grant that retained the signer) and sign/send
+    /// its `grant`. Returns the updated `GroupRecoveryStatusFfi`.
+    pub async fn confirm_sibling_chat_resync(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+    ) -> Result<crate::conversions::GroupRecoveryStatusFfi, MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        Ok(self
+            .runtime
+            .confirm_sibling_chat_resync(&account_ref, &group_id)
+            .await?
+            .into())
+    }
+
+    /// Cancel an active sibling chat recovery episode (`Probing`,
+    /// `AwaitingGrantConfirmation`, `Granted`, or `AwaitingConfirmation`)
+    /// without discarding the local chat copy. For a live `Granted` episode,
+    /// marks the durable grant cancelled while retaining its private
+    /// KeyPackages/signers so any late `recovery_welcome` still requires fresh
+    /// explicit confirmation via `confirm_group_rejoin`. Returns the updated
+    /// `GroupRecoveryStatusFfi`.
+    pub async fn cancel_sibling_chat_resync(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+    ) -> Result<crate::conversions::GroupRecoveryStatusFfi, MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        Ok(self
+            .runtime
+            .cancel_sibling_chat_resync(&account_ref, &group_id)
+            .await?
+            .into())
+    }
+
     /// List incoming invites whose external ratchet tree is hosted only outside
     /// the deployment's media servers and therefore await explicit user consent
     /// before any external host is contacted. Refresh on
@@ -2848,21 +2885,28 @@ mod tests {
             .account_id_hex;
 
         // Invalid and empty hex fail at the binding boundary before reaching
-        // the account worker.
-        assert!(matches!(
-            kit.request_sibling_chat_resync(alice_hex.clone(), String::new())
-                .await,
-            Err(MarmotKitError::InvalidHex { .. })
-        ));
-        assert!(matches!(
-            kit.request_sibling_chat_resync(alice_hex.clone(), "zz".to_owned())
-                .await,
-            Err(MarmotKitError::InvalidHex { .. })
-        ));
+        // the account worker across request, confirm, and cancel.
+        for bad_hex in [String::new(), "zz".to_owned()] {
+            assert!(matches!(
+                kit.request_sibling_chat_resync(alice_hex.clone(), bad_hex.clone())
+                    .await,
+                Err(MarmotKitError::InvalidHex { .. })
+            ));
+            assert!(matches!(
+                kit.confirm_sibling_chat_resync(alice_hex.clone(), bad_hex.clone())
+                    .await,
+                Err(MarmotKitError::InvalidHex { .. })
+            ));
+            assert!(matches!(
+                kit.cancel_sibling_chat_resync(alice_hex.clone(), bad_hex)
+                    .await,
+                Err(MarmotKitError::InvalidHex { .. })
+            ));
+        }
 
         // A real 16-byte OpenMLS group id passes variable-length MLS GroupId
         // decoding (not rejected by any 32-byte route-id check) and reaches
-        // marmot-app::request_sibling_chat_resync.
+        // marmot-app::request_sibling_chat_resync / confirm / cancel.
         let group_id_hex = kit
             .create_group(
                 alice_hex.clone(),
@@ -2887,7 +2931,9 @@ mod tests {
         assert_eq!(before.sibling_recovery, None);
 
         // Single-device account without a linked trusted device group receives
-        // the runtime's Refused { code: "not_trusted_device_group" }.
+        // the runtime's Refused { code: "not_trusted_device_group" } on request,
+        // Refused { code: "no_pending_sibling_recovery_grant" } on confirm,
+        // and Ok (no-op with sibling_recovery = None) on cancel.
         let err = kit
             .request_sibling_chat_resync(alice_hex.clone(), group_id_hex.clone())
             .await
@@ -2900,10 +2946,41 @@ mod tests {
             "expected Refused(not_trusted_device_group), got {err:?}"
         );
 
+        let confirm_err = kit
+            .confirm_sibling_chat_resync(alice_hex.clone(), group_id_hex.clone())
+            .await
+            .expect_err("confirm without a pending grant must refuse");
+        assert!(
+            matches!(
+                &confirm_err,
+                MarmotKitError::Refused { code } if code == "no_pending_sibling_recovery_grant"
+            ),
+            "expected Refused(no_pending_sibling_recovery_grant), got {confirm_err:?}"
+        );
+
+        let cancelled = kit
+            .cancel_sibling_chat_resync(alice_hex.clone(), group_id_hex.clone())
+            .await
+            .expect("cancel without an active episode returns current recovery status");
+        assert_eq!(cancelled.group_id_hex, group_id_hex);
+        assert_eq!(cancelled.sibling_recovery, None);
+
+        let missing_group = "cd".repeat(16);
+        assert!(matches!(
+            kit.confirm_sibling_chat_resync(alice_hex.clone(), missing_group.clone())
+                .await,
+            Err(MarmotKitError::UnknownGroup { .. })
+        ));
+        assert!(matches!(
+            kit.cancel_sibling_chat_resync(alice_hex.clone(), missing_group)
+                .await,
+            Err(MarmotKitError::UnknownGroup { .. })
+        ));
+
         kit.runtime.shutdown_and_close().await.unwrap();
 
         // With device groups disabled, the same 16-byte group id fails with
-        // Refused { code: "roster_unsupported" }.
+        // Refused { code: "roster_unsupported" } on request, confirm, and cancel.
         let disabled_app = MarmotApp::with_relays_and_config(
             root.path(),
             vec![relay_url],
@@ -2916,7 +2993,7 @@ mod tests {
             app: disabled_app,
         };
         let disabled_err = disabled_kit
-            .request_sibling_chat_resync(alice_hex, group_id_hex)
+            .request_sibling_chat_resync(alice_hex.clone(), group_id_hex.clone())
             .await
             .expect_err("device-groups-disabled runtime must refuse sibling resync");
         assert!(
@@ -2925,6 +3002,28 @@ mod tests {
                 MarmotKitError::Refused { code } if code == "roster_unsupported"
             ),
             "expected Refused(roster_unsupported), got {disabled_err:?}"
+        );
+        let disabled_confirm_err = disabled_kit
+            .confirm_sibling_chat_resync(alice_hex.clone(), group_id_hex.clone())
+            .await
+            .expect_err("device-groups-disabled runtime must refuse confirm sibling resync");
+        assert!(
+            matches!(
+                &disabled_confirm_err,
+                MarmotKitError::Refused { code } if code == "roster_unsupported"
+            ),
+            "expected Refused(roster_unsupported) on confirm, got {disabled_confirm_err:?}"
+        );
+        let disabled_cancel_err = disabled_kit
+            .cancel_sibling_chat_resync(alice_hex, group_id_hex)
+            .await
+            .expect_err("device-groups-disabled runtime must refuse cancel sibling resync");
+        assert!(
+            matches!(
+                &disabled_cancel_err,
+                MarmotKitError::Refused { code } if code == "roster_unsupported"
+            ),
+            "expected Refused(roster_unsupported) on cancel, got {disabled_cancel_err:?}"
         );
         disabled_kit.runtime.shutdown_and_close().await.unwrap();
     }

@@ -293,6 +293,8 @@ wn --account <npub-or-hex> groups disband-status <group-hex>
 wn --account <npub-or-hex> groups acknowledge-disband-failure <group-hex>
 wn --account <npub-or-hex> groups recovery-status <group-hex>
 wn --account <npub-or-hex> groups resync-from-device <group-hex>
+wn --account <npub-or-hex> groups confirm-resync <group-hex> --confirm
+wn --account <npub-or-hex> groups cancel-resync <group-hex>
 wn --account <npub-or-hex> groups commit-delivery <group-hex>
 wn --account <npub-or-hex> groups pending-commit <group-hex>
 wn --account <npub-or-hex> groups changes-not-delivered <group-hex>
@@ -433,20 +435,38 @@ or `post_join_rotation_pending_retryable`); a pending post-join rotation does no
 **Recovery and rejoin.** Consent is branch-bound. `groups recovery-status` returns the durable snapshot
 (`automatic_recovery_failed`, `pending_reinvites`, `failed_reinvites`, `rejoin_invitations` with each offer's
 `welcome_id_hex`, authenticated `welcomer_account_id_hex`, `epoch`, and `local_state_token`, `history_may_be_incomplete`,
-`history_notice_ids`, and optional `sibling_recovery`). `groups resync-from-device <group-hex>` requires a running
-`wnd` daemon (fails with `daemon_required` in one-shot mode because the probe/grant/Welcome exchange finishes
-asynchronously in the daemon's account worker): it attempts to broadcast a read-only probe inside the account's trusted
-device group to heal a lagging or forked chat from another linked device and returns that same `GroupRecoveryStatus`
-JSON envelope (idempotent while an unexpired `probing`, `awaiting_grant_confirmation`, `granted`, or
-`awaiting_confirmation` episode is in flight; check `sibling_recovery.state` on success because it may already report
-`no_healthy_sibling` or `failed`; fails with `roster_unsupported`, `not_trusted_device_group`, `device_group_forbidden`,
-or `sender_not_tagged` when device-group healing is unavailable, targets the device group itself, or this device's leaf is
-not yet tagged). When present, `sibling_recovery` reports `state` (`probing`, `awaiting_grant_confirmation`, `granted`,
+`history_notice_ids`, and optional `sibling_recovery`). `groups resync-from-device <group-hex>`, `groups confirm-resync
+<group-hex> --confirm`, and `groups cancel-resync <group-hex>` all require a running `wnd` daemon (failing with
+`daemon_required` in one-shot mode because the probe/grant/Welcome exchange runs asynchronously in the daemon's account
+worker):
+- `groups resync-from-device <group-hex>` attempts to broadcast a read-only probe inside the account's trusted device
+  group to heal a lagging or forked chat from another linked device and returns that same `GroupRecoveryStatus` JSON
+  envelope (idempotent while an unexpired `probing`, `awaiting_grant_confirmation`, `granted`, or
+  `awaiting_confirmation` episode is in flight; check `sibling_recovery.state` on success because it may already report
+  `no_healthy_sibling` or `failed`; fails with `roster_unsupported`, `not_trusted_device_group`,
+  `device_group_forbidden`, or `sender_not_tagged` when device-group healing is unavailable, targets the device group
+  itself, or this device's leaf is not yet tagged).
+- `groups confirm-resync <group-hex> --confirm` confirms a pending pre-grant offer (`awaiting_grant_confirmation`,
+  including superseding an expired grant that retained the signer) and signs/sends its `grant`, returning the updated
+  `GroupRecoveryStatus` JSON envelope (`--confirm` is required because authorizing a sibling grant lets a linked device
+  replace this device's leaf; fails with `no_pending_sibling_recovery_grant`, `sibling_recovery_offer_expired`,
+  `sibling_recovery_baseline_ineligible`, `roster_unsupported`, `not_trusted_device_group`, `device_group_forbidden`, or
+  `sender_not_tagged`).
+- `groups cancel-resync <group-hex>` cancels an active sibling recovery episode (`probing`,
+  `awaiting_grant_confirmation`, `granted`, or `awaiting_confirmation`) without discarding the local copy and returns
+  the updated `GroupRecoveryStatus` JSON envelope (`state: "cancelled"`; for a live `granted` episode, marks the durable
+  grant cancelled while retaining its private keys so any late `recovery_welcome` still requires fresh confirmation via
+  `groups confirm-rejoin`).
+
+When present, `sibling_recovery` reports `state` (`probing`, `awaiting_grant_confirmation`, `granted`,
 `awaiting_confirmation`, `cancelled`, `healed`, `already_converged`, `requires_admin_resync`, `no_healthy_sibling`,
-`fallback_nip59`, or `failed`; CLI confirm/cancel commands for `awaiting_grant_confirmation` follow in Wave 3),
-`trigger` (`manual`, `unrecoverable`, or `automatic`), `started_at`, `updated_at`, `confirmed_missing_own_message_ids`,
-`delivery_unverified`, and `requires_admin_resync`. `groups confirm-rejoin` needs the exact offer id and token from that
-snapshot plus `--confirm`,
+`fallback_nip59`, or `failed`), `trigger` (`manual`, `unrecoverable`, or `automatic`), `started_at`, `updated_at`,
+`confirmed_missing_own_message_ids` (reserved for upgrade compatibility; empty on new episodes), `delivery_unverified`
+(local own messages on the probed epoch have unverified delivery on the canonical branch), and `requires_admin_resync`.
+Human-readable `groups recovery-status` output distinguishes pre-grant confirmation (`awaiting_grant_confirmation` ->
+`wn groups confirm-resync` / `cancel-resync`) from post-grant Welcome confirmation (`awaiting_confirmation` ->
+`wn groups confirm-rejoin` / `decline-rejoin`) and surfaces a `delivery_unverified` notice when set. `groups
+confirm-rejoin` needs the exact offer id and token from that snapshot plus `--confirm`,
 because it discards the current local copy; `groups accept` never stands in for rejoin authorization. `groups quarantined`
 lists stored groups that failed hydration with a `reason`, and `groups retry-hydrate` re-attempts one without discarding
 state (`recovered` is the engine outcome; an id that is not quarantined is `unknown_group`).
