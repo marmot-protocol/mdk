@@ -14241,7 +14241,7 @@ fn drop_account_caches_evicts_storage_and_directory_handles_and_warm_flags() {
     assert!(app.account_storage_cached_for_test(&alice.label));
     assert!(app.directory_cache_cached_for_test(&alice.label));
     let context = app.account_context(&alice.label);
-    assert!(context.open.ready.load(Ordering::SeqCst));
+    assert!(context.open.prepared_for.lock().is_some());
     assert!(context.open.chat_list.lock().is_current());
     let evicted = app.account_storage(&alice.label).unwrap();
     let migration = app.legacy_media_migration(&alice.label);
@@ -14254,7 +14254,7 @@ fn drop_account_caches_evicts_storage_and_directory_handles_and_warm_flags() {
         &migration,
         &app.legacy_media_migration(&alice.label)
     ));
-    assert!(!context.open.ready.load(Ordering::SeqCst));
+    assert!(context.open.prepared_for.lock().is_none());
     // Eviction advances the chat-list generation rather than dropping it,
     // so the next incarnation's first read rebuilds (mdk#2923), also after a
     // folder read that still has the evicted handle.

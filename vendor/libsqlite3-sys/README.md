@@ -2,7 +2,7 @@
 
 This directory is a minimal copy of `libsqlite3-sys` 0.39.1 from upstream
 `rusqlite` commit `0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58` (`sqlcipher-src =420.0.0`),
-carrying two small changes in `build.rs`:
+carrying three changes in `build.rs`:
 
 1. Backport of upstream `rusqlite` PR #1995
    (`fe8932f1ea48de3936a1c586aadbfd955c064f6f`, shipped in `rusqlite 0.44.0` /
@@ -15,6 +15,9 @@ carrying two small changes in `build.rs`:
    --git`, custom `LIBSQLITE3_FLAGS` builds, and downstream Rust workspaces
    patching `libsqlite3-sys` from MDK automatically link `sqlcipher-crypto`
    without silently falling back to OpenSSL or CommonCrypto.
+3. Setting `SQLITE_DEFAULT_MEMSTATUS=0` for bundled SQLCipher. That default
+   applies to the workspace, `cargo install --git`, and downstream builds using
+   the vendored patch.
 
 The pre-generated system-SQLite bindings (`bindgen-bindings/`) are kept so
 other crates in a patched downstream workspace can still link system SQLite.

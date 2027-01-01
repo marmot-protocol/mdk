@@ -9956,7 +9956,8 @@ async fn setup_rollback_waiting_for_readiness_does_not_block_external_storage_op
         .unwrap();
 
     let (opened_while_ready_held, rollback) = std::thread::scope(|scope| {
-        let ready = app.inner.account_preparation.lock();
+        let preparation = app.account_context(&account.label).preparation.clone();
+        let ready = preparation.lock();
         let (requested, wait_requested) = channel();
         let rollback = scope.spawn(|| {
             crate::ACCOUNT_CACHE_EVICTION_LOCK_REQUESTED.set(Some(requested));

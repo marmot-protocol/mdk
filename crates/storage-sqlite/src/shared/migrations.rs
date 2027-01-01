@@ -147,7 +147,7 @@ fn applied_count(conn: &Connection, migrations: &[Migration]) -> StorageResult<u
     if !table_exists(conn, LEDGER)? {
         return Ok(0);
     }
-    let reference = Connection::open_in_memory().map_err(sqlite_error)?;
+    let reference = crate::open_sqlite_in_memory().map_err(sqlite_error)?;
     reference.execute_batch(LEDGER_SQL).map_err(sqlite_error)?;
     if !table_matches(conn, &reference, LEDGER)? {
         return Err(invalid_history());
@@ -212,13 +212,13 @@ fn invalid_shape() -> StorageError {
 }
 
 fn version_1(tx: &Transaction<'_>) -> StorageResult<()> {
-    let reference = Connection::open_in_memory().map_err(sqlite_error)?;
+    let reference = crate::open_sqlite_in_memory().map_err(sqlite_error)?;
     reference
         .execute_batch(VERSION_1_SQL)
         .map_err(sqlite_error)?;
-    let legacy = Connection::open_in_memory().map_err(sqlite_error)?;
+    let legacy = crate::open_sqlite_in_memory().map_err(sqlite_error)?;
     legacy.execute_batch(LEGACY_SQL).map_err(sqlite_error)?;
-    let appended = Connection::open_in_memory().map_err(sqlite_error)?;
+    let appended = crate::open_sqlite_in_memory().map_err(sqlite_error)?;
     appended
         .execute_batch(VERSION_1_SQL)
         .map_err(sqlite_error)?;

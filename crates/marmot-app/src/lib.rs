@@ -59,7 +59,6 @@ use nostr_sdk::prelude::{
 use rand::Rng as _;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use storage_sqlite::{
     SecurePruneAppEventsResult, SqliteAccountStorage, SqliteSharedStorage, StoredAppMessageQuery,
@@ -983,9 +982,6 @@ pub(crate) struct MarmotAppInner {
     /// device group's removal of this device does not unlink it (mdk#2628
     /// D67).
     pub(crate) signing_out_accounts: Arc<Mutex<HashMap<String, usize>>>,
-    /// Held while an account's state is prepared for use, and while what is open for
-    /// an account is dropped: one at a time, whichever account it is.
-    pub(crate) account_preparation: Arc<lock_order::OrderedMutex<()>>,
     pub(crate) audit_log_source: Arc<Mutex<AuditLogSource>>,
     pub(crate) audit_recorders: Arc<Mutex<HashMap<String, audit_log::AuditRecorderSlot>>>,
     pub(crate) product_analytics: marmot_observability::ProductRecorder,
@@ -2619,10 +2615,6 @@ impl MarmotApp {
                 device_group_wakes: Arc::new(Default::default()),
                 unlinked_publish_stops: Arc::default(),
                 signing_out_accounts: Arc::default(),
-                account_preparation: Arc::new(lock_order::OrderedMutex::new(
-                    lock_order::StorageLockRank::AccountPreparation,
-                    (),
-                )),
                 audit_log_source: Arc::default(),
                 audit_recorders: Arc::default(),
                 product_analytics,
@@ -7519,8 +7511,8 @@ impl MarmotApp {
     }
 
     /// The account's record, once its state is prepared in this process.
-    /// Almost every storage access comes through here, so it reads the record
-    /// file only once.
+    /// Almost every storage access comes through here, so once the state is
+    /// prepared it reads the record file only once.
     fn ready_account(&self, account_ref: &str) -> Result<AccountSummary, AppError> {
         let _span = tracing::debug_span!(
             target: "marmot_app::storage",
@@ -7528,12 +7520,24 @@ impl MarmotApp {
             method = "ready_account"
         )
         .entered();
-        let account = self.account_home().account(account_ref)?;
-        let label = account.label.as_str();
-        let _preparation = self.inner.account_preparation.lock();
+        self.prepare_account(self.account_home().account(account_ref)?)
+    }
+
+    /// See [`Self::ready_account`]. The account can be removed after `found` was
+    /// read. The call then fails, also when its label or key finds another record.
+    fn prepare_account(&self, found: AccountSummary) -> Result<AccountSummary, AppError> {
+        let label = found.label.as_str();
+        let preparation = self.account_context(label).preparation.clone();
+        let _preparation = preparation.lock();
+        // Look the context up under the lock: a removal this waited for replaces it.
         let context = self.account_context(label);
-        if context.open.ready.load(Ordering::Acquire) {
-            return Ok(account);
+        if context.open.prepared_for.lock().as_ref() == Some(&found.account_id_hex) {
+            return Ok(found);
+        }
+        let account = self.account_home().account(label)?;
+        // The lookup falls back to the public key when the label is gone.
+        if account.label != found.label || account.account_id_hex != found.account_id_hex {
+            return Err(AccountHomeError::UnknownAccount(found.account_id_hex).into());
         }
         #[cfg(test)]
         self.inner
@@ -7547,7 +7551,7 @@ impl MarmotApp {
         self.account_storage(label)?
             .app_storage()
             .ensure_account_projection_with_identity(label, &account.account_id_hex)?;
-        context.open.ready.store(true, Ordering::Release);
+        *context.open.prepared_for.lock() = Some(account.account_id_hex.clone());
         Ok(account)
     }
 
@@ -8905,7 +8909,8 @@ impl MarmotApp {
 
     fn rollback_unpublished_account_setup(&self, account: &AccountSummary) -> Result<(), AppError> {
         let label = &account.label;
-        let preparation = self.lock_account_preparation_for_eviction();
+        let preparation = self.account_context(label).preparation.clone();
+        let preparation = lock_account_preparation_for_eviction(&preparation);
         self.with_account_opens_blocked(label, || {
             // A rollback also succeeds for an account that it keeps.
             let mut deleting = false;
@@ -8931,11 +8936,10 @@ impl MarmotApp {
         label: &str,
         remove: impl FnOnce(&AccountHome) -> Result<T, AccountHomeError>,
     ) -> Result<T, AppError> {
-        let preparation = self.lock_account_preparation_for_eviction();
+        let preparation = self.account_context(label).preparation.clone();
+        let preparation = lock_account_preparation_for_eviction(&preparation);
         self.with_account_opens_blocked(label, || {
             self.drop_account_caches_under(&preparation, label);
-            // Every account shares this lock, and deleting files takes time.
-            drop(preparation);
             self.remove_account_key_package_artifacts(label)?;
             let removed = remove(&self.account_home());
             self.drop_deleted_account_context(label, removed.is_ok());
@@ -8945,7 +8949,7 @@ impl MarmotApp {
 
     /// Run `work` while no caller can open either of `label`'s databases.
     ///
-    /// Lock order: `account_preparation`, these open locks, then AccountHome's
+    /// Lock order: the account's `preparation`, these open locks, then AccountHome's
     /// mutation lock, which an opener takes to load an external signer's
     /// secret. `work` must not wait for storage admission: `close_storage`
     /// may be waiting there for an opener that waits here.
@@ -8957,20 +8961,11 @@ impl MarmotApp {
         work()
     }
 
-    fn lock_account_preparation_for_eviction(&self) -> lock_order::OrderedMutexGuard<'_, ()> {
-        #[cfg(test)]
-        ACCOUNT_CACHE_EVICTION_LOCK_REQUESTED.with(|signal| {
-            if let Some(signal) = signal.take() {
-                let _ = signal.send(());
-            }
-        });
-        self.inner.account_preparation.lock()
-    }
-
     /// Let go of what is open for `label`, for an account that stays on disk. To
     /// delete the account as well, call [`Self::evict_and_remove_account`].
     fn drop_account_caches(&self, label: &str) {
-        self.drop_account_caches_under(&self.lock_account_preparation_for_eviction(), label);
+        let preparation = self.account_context(label).preparation.clone();
+        self.drop_account_caches_under(&lock_account_preparation_for_eviction(&preparation), label);
     }
 
     fn drop_account_caches_under(
@@ -8996,7 +8991,7 @@ impl MarmotApp {
             media_store,
             legacy_media_migration,
             directory,
-            ready,
+            prepared_for,
             chat_list,
         } = &context.open;
         *storage.lock() = None;
@@ -9009,7 +9004,7 @@ impl MarmotApp {
         }
         *legacy_media_migration.lock() = Default::default();
         *directory.lock() = None;
-        ready.store(false, Ordering::Release);
+        *prepared_for.lock() = None;
         chat_list.lock().invalidate();
     }
 
@@ -10477,11 +10472,23 @@ pub(crate) fn retained_route_goal_until(retained_since: cgka_traits::transport::
         .saturating_add(2 * HISTORY_FLOOR_CLOCK_SKEW_ALLOWANCE.as_secs())
 }
 
+fn lock_account_preparation_for_eviction(
+    preparation: &lock_order::OrderedMutex<()>,
+) -> lock_order::OrderedMutexGuard<'_, ()> {
+    #[cfg(test)]
+    ACCOUNT_CACHE_EVICTION_LOCK_REQUESTED.with(|signal| {
+        if let Some(signal) = signal.take() {
+            let _ = signal.send(());
+        }
+    });
+    preparation.lock()
+}
+
 fn sqlite_file_requires_key(path: &Path) -> bool {
     if !path.exists() {
         return false;
     }
-    Connection::open(path)
+    storage_sqlite::open_sqlite(path)
         .and_then(|conn| {
             conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
                 row.get::<_, i64>(0)

@@ -1,7 +1,7 @@
 ---
 title: "Conversation readiness and runtime latency telemetry"
 created: 2026-09-18
-updated: 2026-12-27
+updated: 2026-12-31
 status: implementation
 tags: [marmot, runtime, telemetry, performance]
 ---
@@ -271,8 +271,8 @@ lock. A slow device's first open applies every migration, so `account_state` can
 longer than 45 s and still become ready. When a ready-wait expires, reconcile shuts the
 worker down and aborts it after the shutdown wait, but a step running on that thread stays
 in flight until the thread leaves it: the span outlives its worker. `ensure_account_state`
-holds a process-wide lock, so a later open of any account waits in `account_state` behind a
-stuck one. A later open of the same account that finds the session claimed fails fast with
+holds the account's own preparation lock, so a later open of the same account waits in
+`account_state` behind a stuck one, and other accounts do not. A later open of the same account that finds the session claimed fails fast with
 `AccountSessionBusy` instead.
 
 - Where a ready-wait expired: `timeouts` on the step, once its span has ended; while it is

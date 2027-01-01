@@ -172,7 +172,7 @@ pub(crate) enum AccountStartupStage {
     /// The blocking open is waiting for a blocking-pool thread.
     OpenQueued,
     /// `ensure_account_state`: first account database open, under the
-    /// process-wide account-state lock.
+    /// account's own preparation lock.
     AccountState,
     /// `open_account`: session-owner claim, SQLCipher key and session open,
     /// and seeded group hydration.

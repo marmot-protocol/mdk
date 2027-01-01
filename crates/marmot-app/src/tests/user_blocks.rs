@@ -700,7 +700,9 @@ async fn block_list_fetch_paused_across_label_reuse_and_sign_out_protects_storag
         .push(NostrTransportEvent::from_nostr_event(&remote).unwrap());
 
     let app_for_fetch = app.clone();
-    let fetch = tokio::spawn(async move { app_for_fetch.fetch_block_list("alice").await });
+    let original_account = original.clone();
+    let fetch =
+        tokio::spawn(async move { app_for_fetch.fetch_block_list(&original_account).await });
     tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
         .await
         .expect("foreground fetch should enter relay read");

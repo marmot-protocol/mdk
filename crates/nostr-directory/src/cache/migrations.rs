@@ -192,7 +192,7 @@ fn version_7(tx: &Transaction<'_>) -> Result<(), DirectoryError> {
 /// primary keys and index columns, before blessing an unversioned database.
 /// The reference is empty and memory-only; no cached records leave SQLCipher.
 fn validate_version_1(conn: &Connection) -> Result<(), DirectoryError> {
-    let reference = Connection::open_in_memory()?;
+    let reference = storage_sqlite::open_sqlite_in_memory()?;
     reference.execute_batch(VERSION_1_SQL)?;
     let mut statement = reference.prepare(
         "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')

@@ -191,17 +191,39 @@ class DbOpenSite(G4Case):
     def test_prepared_and_read_only_opens_pass(self):
         self.write(
             "crates/storage-sqlite/src/shared.rs",
-            "fn open(path: &Path) {\n    ensure_private_db_files(path)?;\n    let c = rusqlite::Connection::open(path);\n}\n"
+            "fn open(path: &Path) {\n    ensure_private_db_files(path)?;\n    let c = open_sqlite(path);\n}\n"
             "fn ro(path: &Path) {\n    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;\n"
-            "    let c = rusqlite::Connection::open_with_flags(path, flags);\n}\n"
-            "#[cfg(test)]\nmod tests {\n    fn t() { rusqlite::Connection::open(p); }\n}\n",
+            "    let c = open_sqlite_with_flags(path, flags);\n}\n"
+            "#[cfg(test)]\nmod tests {\n    fn t() { open_sqlite(p); }\n}\n",
         )
         self.assertEqual(g4.check_db_open_site(self.tree.root), [])
 
     def test_unprepared_open_fails(self):
-        self.write("crates/storage-sqlite/src/app/x.rs", "fn open(path: &Path) {\n    let c = Connection::open(path);\n}\n")
+        self.write("crates/storage-sqlite/src/app/x.rs", "fn open(path: &Path) {\n    let c = open_sqlite(path);\n}\n")
         violations = g4.check_db_open_site(self.tree.root)
         self.assertEqual(violations[0].split(": ")[0], "crates/storage-sqlite/src/app/x.rs:2", violations)
+
+
+class SqliteProcessSetup(G4Case):
+    def test_only_the_setup_and_tests_open_raw_connections(self):
+        self.write("crates/storage-sqlite/src/base/process_setup.rs", "fn f() {\n    Connection::open(path);\n}\n")
+        self.write(
+            "crates/a/src/lib.rs",
+            "/// See [`Connection::open`].\nfn f() {\n    storage_sqlite::open_sqlite(path);\n}\n"
+            "#[cfg(test)]\nmod tests {\n    fn t() { Connection::open_in_memory(); }\n}\n",
+        )
+        self.write("crates/a/src/tests.rs", "fn t() {\n    Connection::open(path);\n}\n")
+        self.assertEqual(g4.check_sqlite_process_setup(self.tree.root), [])
+
+    def test_raw_opens_fail(self):
+        self.write(
+            "crates/a/src/lib.rs",
+            "fn f() {\n    Connection::open(path);\n    rusqlite::Connection::open_in_memory();\n"
+            "    Connection::open_with_flags(path, flags);\n}\n",
+        )
+        violations = g4.check_sqlite_process_setup(self.tree.root)
+        self.assertEqual([violation.split(": ")[0] for violation in violations],
+                         [f"crates/a/src/lib.rs:{line}" for line in (2, 3, 4)], violations)
 
 
 class OctalModeParser(G4Case):

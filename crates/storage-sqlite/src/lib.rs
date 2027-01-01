@@ -231,6 +231,7 @@ pub use base::connection::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use base::connection::{SnapshotFault, relax_storage_for_test_process};
+pub use base::process_setup::{open_sqlite, open_sqlite_in_memory};
 #[cfg(any(test, feature = "test-support"))]
 pub fn decode_group_record(
     bytes: &[u8],

@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use storage_sqlite::{
     CloseableConnection, ConnectionGuard, SqlCipherHardening, SqlCipherKey,
-    configure_statement_cache, open_hardened_sqlcipher,
+    configure_statement_cache, open_hardened_sqlcipher, open_sqlite,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -153,7 +153,7 @@ impl DirectoryCache {
         // file's mode) never appear at umask-default permissions, and tighten
         // sidecars left behind by earlier permissive builds.
         fs_private::ensure_private_db_files(&path)?;
-        let conn = Connection::open(path)?;
+        let conn = open_sqlite(path)?;
         // Mirror storage-sqlite's hardened open: enable cipher_memory_security
         // before keying, pin cipher_compatibility after keying, and scrub
         // deleted rows / keep temp state in memory for this long-lived

@@ -264,7 +264,14 @@ impl KeychainSecretStore {
 
     #[cfg(target_os = "ios")]
     fn migrate_legacy_ios_secret(&self, account: &AccountSummary) -> AccountHomeResult<Keys> {
+        // Two records can share this credential, and accounts open in parallel:
+        // the second caller finds what the first one migrated.
+        static MIGRATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _migration = MIGRATION.lock().unwrap_or_else(|held| held.into_inner());
         let id = &account.account_id_hex;
+        if let Some(secret) = self.current_password(id)? {
+            return Keys::parse(secret.as_str()).map_err(|_| AccountHomeError::InvalidSecretKey);
+        }
         let legacy_secret = Self::password(&self.legacy_entry_for_account(id)?)?
             .ok_or_else(|| AccountHomeError::SecretNotFound(id.clone()))?;
         let keys =

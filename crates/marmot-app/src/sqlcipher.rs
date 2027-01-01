@@ -26,7 +26,7 @@ use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
-use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
+use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher, open_sqlite};
 use zeroize::Zeroizing;
 
 use crate::{AppError, MarmotApp};
@@ -597,7 +597,7 @@ fn finish_interrupted_sqlcipher_migration(
     }
 
     let passphrase = SqlCipherKey::new(hex::encode(&material))?;
-    let conn = Connection::open(db_path)?;
+    let conn = open_sqlite(db_path)?;
     if open_hardened_sqlcipher(&conn, &passphrase, SqlCipherHardening::cipher_only()).is_ok() {
         rekey_sqlcipher_connection(db_path, &conn, &new_key)?;
         return Ok(true);
@@ -611,7 +611,7 @@ fn finish_interrupted_sqlcipher_migration(
 fn probe_raw_sqlcipher(db_path: &Path, key: &SqlCipherKey) -> Result<bool, AppError> {
     check_raw_sqlcipher_marker(db_path)?;
     fs_private::ensure_private_db_files(db_path)?;
-    let conn = Connection::open(db_path)?;
+    let conn = open_sqlite(db_path)?;
     #[cfg(any(test, feature = "app-performance-telemetry"))]
     count_sqlcipher_migration_probe(&SQLCIPHER_MIGRATION_PROBE_RUNS);
     #[cfg(test)]
@@ -687,7 +687,7 @@ fn rekey_legacy_sqlcipher_database(
     new_key: &SqlCipherKey,
 ) -> Result<(), AppError> {
     fs_private::ensure_private_db_files(db_path)?;
-    let conn = Connection::open(db_path)?;
+    let conn = open_sqlite(db_path)?;
     // Enable cipher_memory_security before keying and pin cipher_compatibility
     // after keying, matching storage-sqlite, so the rekey open does not depend
     // on SQLCipher defaults and key material is wiped from the heap.
@@ -711,7 +711,7 @@ fn rekey_sqlcipher_connection(
     conn.pragma_update(None, "rekey", new_key.as_secret_str())?;
     // Reopen before clearing intent or recording a cached verdict. This
     // verification is not an interrupted-migration probe for telemetry.
-    let verified = Connection::open(db_path)?;
+    let verified = open_sqlite(db_path)?;
     open_hardened_sqlcipher(&verified, new_key, SqlCipherHardening::cipher_only())?;
     clear_raw_sqlcipher_marker(db_path)
 }

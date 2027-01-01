@@ -17,6 +17,7 @@ use crate::base::connection::{
     finish_account_open, open_account_in_memory,
 };
 use crate::base::migrations::RENEWED_PER_DATABASE;
+use crate::base::process_setup::{open_sqlite, open_sqlite_in_memory, open_sqlite_with_flags};
 use cgka_traits::storage::StorageResult;
 use rusqlite::backup::Backup;
 use rusqlite::{Connection, OpenFlags};
@@ -81,7 +82,7 @@ fn publish(opened: &OpenedAccount, template: &Path) {
     let written = (|| -> StorageResult<()> {
         let source = opened.connection.lock()?;
         ensure_private_db_files(&staging)?;
-        let mut file = Connection::open(&staging).storage()?;
+        let mut file = open_sqlite(&staging).storage()?;
         Backup::new(&source, &mut file)
             .storage()?
             .run_to_completion(c_int::MAX, Duration::ZERO, None)
@@ -144,12 +145,12 @@ fn remove_earlier_builds(current: &Path) {
 /// per-database values.
 fn copy(template: &Path, options: &SqliteStorageOptions) -> StorageResult<Connection> {
     ensure_private_db_files(template)?;
-    let source = Connection::open_with_flags(
+    let source = open_sqlite_with_flags(
         template,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .storage()?;
-    let mut connection = Connection::open_in_memory().storage()?;
+    let mut connection = open_sqlite_in_memory().storage()?;
     apply_pre_key_pragmas(&connection, options)?;
     Backup::new(&source, &mut connection)
         .storage()?
