@@ -6964,6 +6964,7 @@ impl AppClient {
                     continue;
                 }
                 let before = self.state.groups.len();
+                let was_projected = self.state.groups.contains(group_id);
                 let plain_message = plain_message_on_mirrored_group(
                     event,
                     &self.state.groups,
@@ -7007,6 +7008,9 @@ impl AppClient {
                     event_outer_transport_at,
                     self.app.allow_loopback_blob_endpoints(),
                 );
+                if !was_projected && self.state.groups.contains(group_id) {
+                    self.wake_post_join_if_newly_projected(group_id);
+                }
                 // A mirrored group whose projection failed (or whose admin
                 // policy lookup was incomplete, including on initial join)
                 // keeps taking the full projection, its messages included,

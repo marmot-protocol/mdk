@@ -2142,4 +2142,86 @@ mod tests {
             assert!(!has_rewrap_material(&store, i));
         }
     }
+
+    #[test]
+    fn list_owed_post_join_group_ids_matches_rust_predicate_for_all_trigger_phase_pairs() {
+        let triggers = [
+            MaintenanceTrigger::PostJoin,
+            MaintenanceTrigger::Periodic,
+            MaintenanceTrigger::Manual,
+        ];
+        let phases = [
+            MaintenancePhase::CatchUp,
+            MaintenancePhase::EoseTimeout,
+            MaintenancePhase::Grace,
+            MaintenancePhase::Quiet,
+            MaintenancePhase::Jitter,
+            MaintenancePhase::Overdue,
+            MaintenancePhase::Paused,
+            MaintenancePhase::ClockSkewBlocked,
+            MaintenancePhase::PendingPublication,
+            MaintenancePhase::Fanout,
+            MaintenancePhase::Retry,
+            MaintenancePhase::SupersededByConvergence,
+            MaintenancePhase::Complete,
+            MaintenancePhase::Failed,
+        ];
+        for (idx, (&trigger, &phase)) in triggers
+            .iter()
+            .flat_map(|t| phases.iter().map(move |p| (t, p)))
+            .enumerate()
+        {
+            // Exhaustive matches so adding any enum variant fails to compile
+            // until the SQL allowlist and this parity test are updated.
+            let trigger_is_post_join = match trigger {
+                MaintenanceTrigger::PostJoin => true,
+                MaintenanceTrigger::Periodic | MaintenanceTrigger::Manual => false,
+            };
+            let phase_is_post_join_fetch = match phase {
+                MaintenancePhase::CatchUp | MaintenancePhase::EoseTimeout => true,
+                MaintenancePhase::Grace
+                | MaintenancePhase::Quiet
+                | MaintenancePhase::Jitter
+                | MaintenancePhase::Overdue
+                | MaintenancePhase::Paused
+                | MaintenancePhase::ClockSkewBlocked
+                | MaintenancePhase::PendingPublication
+                | MaintenancePhase::Fanout
+                | MaintenancePhase::Retry
+                | MaintenancePhase::SupersededByConvergence
+                | MaintenancePhase::Complete
+                | MaintenancePhase::Failed => false,
+            };
+            let expected = trigger_is_post_join && phase_is_post_join_fetch;
+
+            let store = SqliteAccountStorage::in_memory().unwrap();
+            let group_id = gid(u8::try_from(idx + 1).unwrap());
+            store
+                .put_group(&sample_group(group_id.clone(), 0, 0))
+                .unwrap();
+            store
+                .put_maintenance_obligation(&MaintenanceObligation {
+                    group_id: group_id.clone(),
+                    trigger,
+                    phase,
+                    created_at: Timestamp(100),
+                    ..obligation(mid(u8::try_from(idx + 1).unwrap()))
+                })
+                .unwrap();
+            assert_eq!(
+                store.list_owed_post_join_group_ids().unwrap(),
+                if expected {
+                    vec![group_id.clone()]
+                } else {
+                    Vec::new()
+                },
+                "list_owed_post_join_group_ids drift for ({trigger:?}, {phase:?})"
+            );
+            assert_eq!(
+                store.group_has_owed_post_join(&group_id).unwrap(),
+                expected,
+                "group_has_owed_post_join drift for ({trigger:?}, {phase:?})"
+            );
+        }
+    }
 }

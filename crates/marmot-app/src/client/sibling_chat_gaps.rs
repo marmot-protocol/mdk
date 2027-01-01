@@ -838,11 +838,11 @@ impl AppClient {
             || current_held.contains(&exchange.group_id)
             || !claimant_is_eligible(&exchange, &exchange.own_slot)
             || !exchange.tagged;
-        if current_held.contains(&exchange.group_id) {
+        let sender_ready = !sender_blocked && self.group_quiet(&exchange.group_id)?;
+        if current_held.contains(&exchange.group_id) || (!sender_blocked && !sender_ready) {
             // Look again when the device group's hold ends.
             self.retry_when_quiet(&exchange.group_id)?;
         }
-        let sender_ready = !sender_blocked && self.group_quiet(&exchange.group_id)?;
         self.sibling_chat_gaps.sender_waiting = sender_blocked
             || (!sender_ready && self.quiet_retry_at(&exchange.group_id)? != Some(0));
         if eligible.is_empty() {

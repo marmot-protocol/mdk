@@ -1093,6 +1093,7 @@ impl AccountDeviceSession {
     }
 
     pub(crate) fn group_has_owed_post_join(&self, group_id: &GroupId) -> SessionResult<bool> {
+        self.engine.check_group_live(group_id)?;
         Ok(self.storage.group_has_owed_post_join(group_id)?)
     }
 

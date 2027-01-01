@@ -385,7 +385,7 @@ impl AppClient {
 
     /// Wake the worker's `PostJoin` job when a group enters `state.groups` for
     /// the first time and already has owed post-join work waiting in storage.
-    fn wake_post_join_if_newly_projected(&mut self, group_id: &GroupId) {
+    pub(super) fn wake_post_join_if_newly_projected(&mut self, group_id: &GroupId) {
         if self.post_join_wake_owed
             || self.app.cursor_persistence() == crate::CursorPersistence::Frozen
             || self.runtime.maintenance_is_paused()

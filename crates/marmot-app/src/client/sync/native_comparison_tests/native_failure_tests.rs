@@ -2063,3 +2063,79 @@ async fn post_join_unprojected_terminal_idles_and_healthy_starts_after_projectio
         "worker must return to idle after healthy fetch finishes despite unprojected terminal candidate"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_join_wakes_when_locally_deleted_chat_is_restored_by_message_event() {
+    use cgka_traits::storage::MaintenanceStorage;
+
+    let (_inbox_relay, inbox_url) = post_join_relay::mock_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = crate::AccountHome::open(dir.path());
+    home.create_account("sender").unwrap();
+    let recipient = home.create_account("receiver").unwrap();
+    let config = crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    let app = crate::MarmotApp::with_relay_and_config(dir.path(), &inbox_url, config);
+    remember_test_member_inbox(&app, &recipient.account_id_hex, &inbox_url);
+    let mut receiver = client_on_app_relay_plane(&app, "receiver").await;
+    receiver.publish_key_package().await.unwrap();
+    receiver.prepare_transport().await.unwrap();
+    let mut sender = client_on_app_relay_plane(&app, "sender").await;
+
+    let group = create_on_relay(
+        &mut sender,
+        &recipient.account_id_hex,
+        "deleted-then-restored",
+        inbox_url,
+    )
+    .await;
+    wait_for_post_join(
+        &mut receiver,
+        &[&group],
+        "group joins and finishes initial post-join",
+    )
+    .await;
+    advance_post_join(&mut receiver).await;
+
+    // Delete the active chat locally so it leaves `state.groups` and carries a
+    // local deletion frontier, then arm an owed post-join fetch in storage.
+    assert!(
+        crate::client::boxed(|| receiver.delete_group_local(&group))
+            .await
+            .unwrap()
+    );
+    assert!(!receiver.state.groups.contains(&group));
+    let storage = app.account_storage("receiver").unwrap();
+    let mut state = storage.group_maintenance(&group).unwrap().unwrap();
+    state.post_join_history = Some(cgka_traits::PostJoinHistoryFetch::new(
+        cgka_traits::MessageId::new(vec![0x94; 32]),
+    ));
+    storage.put_group_maintenance(&state).unwrap();
+    receiver.post_join_wake_owed = false;
+    assert!(
+        !receiver.post_join_owed(),
+        "locally deleted chat must stay idle for post-join until restored"
+    );
+
+    // Send a newer message past the deletion frontier so `observe_event`
+    // restores the chat without populating `summary.joined_groups`.
+    crate::client::boxed(|| sender.send(&group, b"newer message restores chat"))
+        .await
+        .unwrap();
+    let summary = crate::client::boxed(|| receiver.sync()).await.unwrap();
+    assert!(
+        summary.joined_groups.is_empty(),
+        "restoration via MessageReceived must not populate joined_groups"
+    );
+    assert!(
+        receiver.state.groups.contains(&group),
+        "newer message must restore the locally deleted chat into state.groups"
+    );
+    assert!(
+        receiver.post_join_owed(),
+        "restored chat with owed post-join fetch must report post_join_owed"
+    );
+    assert!(
+        receiver.post_join_wake_owed,
+        "restoring a locally deleted chat via observe_event must arm post_join_wake_owed"
+    );
+}
