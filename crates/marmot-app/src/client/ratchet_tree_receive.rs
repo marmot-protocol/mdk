@@ -1418,6 +1418,7 @@ impl AppClient {
                         self.settle_sibling_recovery_join_outcome(
                             &expected_grant.group_id,
                             episode,
+                            &effective_grant,
                             outcome,
                             offers_before,
                         )
@@ -2395,6 +2396,7 @@ impl AppClient {
                             .settle_sibling_recovery_join_outcome(
                                 &effective_grant.group_id,
                                 &mut episode,
+                                &effective_grant,
                                 outcome,
                                 offers_before,
                             )
