@@ -158,6 +158,11 @@ impl AccountSetup<'_> {
         let account = account.clone();
         retain_unfinished_onboarding_handles(&mut tasks);
         tasks.handles.push(tokio::spawn(async move {
+            let guard = InflightCancellationGuard {
+                tasks: Arc::clone(&state.onboarding_cancellations),
+                account_id: account.account_id_hex.clone(),
+                sender: Some(sender),
+            };
             let setup = AccountSetup::new(&state, &manager);
             let outcome = match setup
                 .complete_onboarding_cancellation(&account, attempt, false)
@@ -167,17 +172,7 @@ impl AccountSetup<'_> {
                 Err(AppError::AccountWorkerResponseTimedOut) => OnboardingCancelOutcome::TimedOut,
                 Err(_) => OnboardingCancelOutcome::Failed,
             };
-            let _ = sender.send(Some(outcome));
-            let mut tasks = setup
-                .state
-                .onboarding_cancellations
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(current) = tasks.inflight.get(&account.account_id_hex)
-                && current.attempt == attempt
-            {
-                tasks.inflight.remove(&account.account_id_hex);
-            }
+            guard.finish(outcome);
         }));
         receiver
     }
@@ -375,6 +370,44 @@ impl AccountSetup<'_> {
             sender.send_replace(snapshot.clone());
         }
         updates.remove(account_id);
+    }
+}
+
+/// Unregisters a cancellation task from `inflight` before notifying waiters (or
+/// closing the channel on unwind), so a caller waking from `cancel_onboarding`
+/// never joins a finished task's outcome. Constructed inside the spawned task
+/// so dropping an unpolled future inline during `tokio::spawn` never re-enters
+/// the `onboarding_cancellations` lock.
+pub(super) struct InflightCancellationGuard {
+    pub(super) tasks: Arc<StdMutex<OnboardingCancellationTasks>>,
+    pub(super) account_id: String,
+    pub(super) sender: Option<watch::Sender<Option<OnboardingCancelOutcome>>>,
+}
+
+impl InflightCancellationGuard {
+    fn finish(mut self, outcome: OnboardingCancelOutcome) {
+        if let Some(sender) = self.sender.take() {
+            self.remove_entry(&sender);
+            let _ = sender.send(Some(outcome));
+        }
+    }
+
+    fn remove_entry(&self, sender: &watch::Sender<Option<OnboardingCancelOutcome>>) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(current) = tasks.inflight.get(&self.account_id)
+            && current.outcome.same_channel(sender)
+        {
+            tasks.inflight.remove(&self.account_id);
+        }
+    }
+}
+
+impl Drop for InflightCancellationGuard {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            self.remove_entry(&sender);
+            drop(sender);
+        }
     }
 }
 
