@@ -58,6 +58,42 @@ use crate::session::{ReInitPhase2InlineMeasurement, SessionPreparedReInitPhase2}
 /// with a new `kind 462`, while the group's epoch has not changed.
 pub(super) const REINIT_OFFER_REREQUEST_SECS: u64 = 24 * 60 * 60;
 
+/// Recipient inbox-route classification for automatic ReInit Phase 2 preflight.
+struct ReInitRecipientRoutes {
+    missing_routes: Vec<MemberId>,
+    has_auth_only_recipient: bool,
+}
+
+/// Internal reason automatic ReInit Phase 1 preflight held a commit.
+///
+/// Only size/capability blockers map to the persisted
+/// [`ReInitPhase2Undeliverable`] enum; missing cached inbox routes and
+/// auth-only inbox relays log distinct reasons without misreporting a size
+/// failure in persisted maintenance state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReInitPhase2Hold {
+    Undeliverable(ReInitPhase2Undeliverable),
+    MissingInboxRoutes,
+    InboxRelaysRequireAuth,
+}
+
+impl ReInitPhase2Hold {
+    const fn log_reason(self) -> &'static str {
+        match self {
+            Self::Undeliverable(reason) => reason.as_str(),
+            Self::MissingInboxRoutes => "missing_inbox_routes",
+            Self::InboxRelaysRequireAuth => "inbox_relays_require_auth",
+        }
+    }
+
+    const fn persisted_undeliverable(self) -> Option<ReInitPhase2Undeliverable> {
+        match self {
+            Self::Undeliverable(reason) => Some(reason),
+            Self::MissingInboxRoutes | Self::InboxRelaysRequireAuth => None,
+        }
+    }
+}
+
 /// Delay range before answering a received `kind 462` ReInit KeyPackage
 /// request with a `kind 463` offer, spreading member echoes across time.
 const REINIT_OFFER_RESPONSE_JITTER_MIN_SECS: u64 = 5;
@@ -446,17 +482,15 @@ where
         let transition = self
             .session
             .reinit_upgrade_account_proof_transition(group_id, target)?;
-        if let Some(reason) =
-            boxed(|| self.reinit_phase2_undeliverable(group_id, target, transition)).await?
-        {
+        if let Some(hold) = boxed(|| self.reinit_phase2_hold(group_id, target, transition)).await? {
             tracing::warn!(
                 target: TRACE_TARGET,
                 method = "commit_reinit_auto_upgrade",
-                reason = reason.as_str(),
+                reason = hold.log_reason(),
                 "automatic ReInit held: its Phase 2 could not reach every member"
             );
             schedule.due_at = self.reinit_auto_upgrade_retry_at(now);
-            schedule.undeliverable = Some(reason);
+            schedule.undeliverable = hold.persisted_undeliverable();
             self.store_reinit_auto_upgrade(group_id, Some(schedule.clone()))?;
             return Ok(AccountDeviceEffects::default());
         }
@@ -490,18 +524,50 @@ where
         .await
     }
 
+    /// Classify each recipient's cached inbox route for Phase 2 Welcome
+    /// preflight: missing routes need host directory discovery, while known
+    /// routes whose endpoints are all `welcome_ineligible` (e.g.
+    /// `auth_required`) cannot deliver anonymous Welcomes.
+    fn classify_reinit_recipient_routes(
+        &self,
+        welcomes: &[cgka_traits::OutboundWelcome],
+    ) -> ReInitRecipientRoutes {
+        let limits = self.adapter.event_size_limits();
+        let mut missing_routes = Vec::new();
+        let mut has_auth_only_recipient = false;
+        for welcome in welcomes {
+            let Ok(target) = self.routing.inbox_target(&welcome.recipient) else {
+                missing_routes.push(welcome.recipient.clone());
+                continue;
+            };
+            let endpoints = limits.publish_endpoints(&target);
+            if endpoints.is_empty() {
+                missing_routes.push(welcome.recipient.clone());
+            } else if !endpoints
+                .iter()
+                .any(|endpoint| !limits.welcome_ineligible(endpoint))
+            {
+                has_auth_only_recipient = true;
+            }
+        }
+        ReInitRecipientRoutes {
+            missing_routes,
+            has_auth_only_recipient,
+        }
+    }
+
     /// Why Phase 2 of a `ReInit` of `group_id` to `target` committed now
     /// could not reach every member, or `None` when it could. It decides as
     /// the host's Phase 2 does: by reference when every offer takes the
     /// ratchet tree that way (`0xF2E1`), the host can put it on Blossom, and
     /// the inline Welcomes pass 64 KiB or a relay's limit; inline otherwise.
     /// Whichever it sends must fit each member's relays.
-    async fn reinit_phase2_undeliverable(
+    async fn reinit_phase2_hold(
         &mut self,
         group_id: &GroupId,
         target: u16,
         transition: ReInitAccountProofTransition,
-    ) -> AccountResult<Option<ReInitPhase2Undeliverable>> {
+    ) -> AccountResult<Option<ReInitPhase2Hold>> {
         let measured = self.session.measure_reinit_phase2_before_commit(
             group_id,
             target,
@@ -528,19 +594,25 @@ where
             // `auth_required`) so general sends do not misreport auth gates as
             // `EventTooLarge`. Phase 2 Welcomes are always sent anonymously,
             // so preflight must require at least one reachable inbox relay
-            // eligible for anonymous delivery before retiring `G_old`.
-            let limits = self.adapter.event_size_limits();
-            let every_recipient_has_eligible_relay = referenced.iter().all(|welcome| {
-                let Ok(target) = self.routing.inbox_target(&welcome.recipient) else {
-                    return false;
-                };
-                limits
-                    .publish_endpoints(&target)
-                    .iter()
-                    .any(|endpoint| !limits.welcome_ineligible(endpoint))
-            });
-            return Ok((!(referenced_fits && every_recipient_has_eligible_relay))
-                .then_some(ReInitPhase2Undeliverable::ReferencedWelcomeTooLarge));
+            // eligible for anonymous delivery before retiring `G_old`. When a
+            // recipient's inbox route is missing from this device's cache, ask
+            // the host to resolve it via `plan_welcome_route_lookups` so the
+            // next preflight retry can proceed after discovery.
+            let routes = self.classify_reinit_recipient_routes(referenced);
+            let has_missing_route = !routes.missing_routes.is_empty();
+            self.note_reinit_preflight_missing_routes(group_id, routes.missing_routes);
+            if !referenced_fits {
+                return Ok(Some(ReInitPhase2Hold::Undeliverable(
+                    ReInitPhase2Undeliverable::ReferencedWelcomeTooLarge,
+                )));
+            }
+            if has_missing_route {
+                return Ok(Some(ReInitPhase2Hold::MissingInboxRoutes));
+            }
+            if routes.has_auth_only_recipient {
+                return Ok(Some(ReInitPhase2Hold::InboxRelaysRequireAuth));
+            }
+            return Ok(None);
         }
         // Above the 64 KiB inline threshold, only explicitly verified relay
         // limits (e.g. a deployment override, never an unverified NIP-11
@@ -552,13 +624,29 @@ where
             inline_decision.inline_fits_known_relays
         };
         if inline_deliverable {
+            self.clear_reinit_preflight_missing_routes(group_id);
             return Ok(None);
         }
-        Ok(Some(if measured.inline.all_support_ratchet_tree_ref {
-            ReInitPhase2Undeliverable::NoRatchetTreeEndpoint
+        if inline_decision.exceeds_threshold && inline_decision.inline_fits_known_relays {
+            let routes = self.classify_reinit_recipient_routes(inline);
+            let has_missing_route = !routes.missing_routes.is_empty();
+            self.note_reinit_preflight_missing_routes(group_id, routes.missing_routes);
+            if has_missing_route {
+                return Ok(Some(ReInitPhase2Hold::MissingInboxRoutes));
+            }
+            if routes.has_auth_only_recipient {
+                return Ok(Some(ReInitPhase2Hold::InboxRelaysRequireAuth));
+            }
         } else {
-            ReInitPhase2Undeliverable::MemberCannotTakeTreeByReference
-        }))
+            self.clear_reinit_preflight_missing_routes(group_id);
+        }
+        Ok(Some(ReInitPhase2Hold::Undeliverable(
+            if measured.inline.all_support_ratchet_tree_ref {
+                ReInitPhase2Undeliverable::NoRatchetTreeEndpoint
+            } else {
+                ReInitPhase2Undeliverable::MemberCannotTakeTreeByReference
+            },
+        )))
     }
 
     /// When a step that did not go out retries: a new random delay from
