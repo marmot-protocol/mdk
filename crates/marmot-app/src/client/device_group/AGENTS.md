@@ -330,6 +330,10 @@ gates, and verification see [`../../../AGENTS.md`](../../../AGENTS.md) and [`../
   when its trusted device-group pin changes or a hand-off commits genuinely new stock, including through a pending
   native projection retry. Failed/duplicate inserts do not advance the memory-only received-stock generation.
   Never retain a selection context across maintenance passes.
+  A failed Add makes the chat wait before its next one (`client/sibling_add_retries.rs`): 60 s, doubling to at most a
+  day, until an Add succeeds. This pass and gap filling share the waits, so neither takes over retries the other holds
+  back. The sibling keeps at most 300 private KeyPackages for this device and ciphersuite, each for 30 days, and never
+  learns that one was spent, so a chat whose relays refuse every Commit must not use them up. Memory-only; a restart forgets the waits.
   `chats_closed_to_linked_devices` lists the chats that take no same-account Add at all, each with its reason, and
   the kind 477 inventory carries their count as `closed`. Add at most
   `LINK_CHAT_ADDS_PER_PASS` chats a pass.
@@ -341,7 +345,8 @@ gates, and verification see [`../../../AGENTS.md`](../../../AGENTS.md) and [`../
   kind-458 advisory claims and the existing private Add path. Claim content must match its canonical bytes; a leaving
   device neither claims nor suppresses another claimant. Claims are transient, expire from their original event time
   after ten minutes, and never authorize an Add; replay cannot extend one. A live own claim delays another local
-  attempt after a terminal Add failure until that same expiry; restart can forget it. Only changed/due chats load their
+  attempt after a terminal Add failure until that same expiry, and the shared wait above may hold it longer; restart
+  can forget both. Only changed/due chats load their
   MLS trees: compare effective target keys/exclusions, each target's `linked_by` and `linked_at`, pending-setting
   readiness and claimant eligibility with the last actually scheduled inputs. A blocked sender does not consume changes; routine busy/ready cycles and device-group commits do not
   invalidate all chats. Preserve live claims and stock waiters for roster-eligible targets during a local settings

@@ -124,6 +124,7 @@ mod receipts;
 pub(crate) mod recovery;
 pub(crate) mod relay_checks;
 mod retention;
+pub(crate) mod sibling_add_retries;
 pub(crate) mod sibling_chat_gaps;
 pub(crate) mod sibling_recovery;
 pub(crate) mod sign_ins;
@@ -1398,11 +1399,10 @@ pub struct AppClient {
     /// chat Add while more chats remain owed, spreading onboarding Adds over
     /// time instead of bursting them on one pass.
     pub(crate) link_chat_add_due_at: Option<u64>,
-    /// Per-`(chat, target_slot)` retry floor (Unix seconds) after a failed
-    /// onboarding Add so one persistently failing chat never monopolizes the
-    /// one-Add-per-pass budget or starves later chats and gap filling.
-    pub(crate) link_chat_add_failed_until:
-        HashMap<(GroupId, cgka_traits::app_components::DeviceSlotId), u64>,
+    /// How long each chat whose last Add of a sibling failed waits for the
+    /// next one, so it neither takes the one Add a pass makes from other
+    /// chats nor uses up the sibling's private KeyPackages.
+    pub(crate) sibling_add_retries: sibling_add_retries::SiblingAddRetries,
     /// Kind `478` repeats owed to devices this device linked, and a hold on
     /// its private KeyPackages while it waits for its linker's seed
     /// (mdk#4174).
@@ -5351,8 +5351,7 @@ impl AppClient {
             self.pending_own_add_push_snapshots.remove(hop);
             self.history_recovery.forget_settled_recovery_copy(hop);
             self.forget_push_gossip_memory_for_group(hop);
-            self.link_chat_add_failed_until
-                .retain(|(group, _), _| group != hop);
+            self.sibling_add_retries.forget_chat(hop);
         }
         for group_hex in &chain_hex {
             self.push_snapshot_due_at_ms

@@ -5576,7 +5576,8 @@ async fn linked_device_chat_onboarding_paces_adds_one_per_pass_with_cooldown() {
 /// backoff expires.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_persistently_failing_chat_does_not_block_later_chats_under_one_add_per_pass() {
-    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let clock = crate::test_support::ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
     let chats = chats(&mut phone, 2).await;
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     // Hand over private KeyPackages from laptop to phone without adding yet.
@@ -5595,18 +5596,18 @@ async fn a_persistently_failing_chat_does_not_block_later_chats_under_one_add_pe
         .await;
     relay.allow_all_publish_kinds();
     assert_eq!(used_first, 1);
-    assert_eq!(
-        phone.client.link_chat_add_failed_until.len(),
-        1,
-        "failed chat Add must record per-(chat, device) backoff"
-    );
-    let ((failed_chat, _), &retry_at) = phone
-        .client
-        .link_chat_add_failed_until
-        .iter()
-        .next()
-        .unwrap();
-    let failed_chat = failed_chat.clone();
+    let laptop_slot = laptop.slot();
+    let now = clock.wall_secs();
+    let mut waiting = chats.iter().filter_map(|chat| {
+        let until = phone
+            .client
+            .sibling_add_retries
+            .waits_until(chat, &laptop_slot, now)?;
+        Some((chat.clone(), until))
+    });
+    let (failed_chat, retry_at) = waiting.next().expect("the failed Add waits");
+    assert!(waiting.next().is_none(), "only the failed chat waits");
+    drop(waiting);
     let other_chat = chats
         .iter()
         .find(|chat| **chat != failed_chat)
@@ -5652,7 +5653,7 @@ async fn a_persistently_failing_chat_does_not_block_later_chats_under_one_add_pe
     );
 
     // Pass 4: once the failure backoff expires, `failed_chat` is retried and added.
-    phone.client.link_chat_add_failed_until.clear();
+    clock.advance_secs(retry_at - clock.wall_secs());
     // Ensure laptop still holds stock if the first failed Commit spent one.
     passes(&relay, &mut [&mut laptop], 1).await;
     deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
@@ -5660,5 +5661,74 @@ async fn a_persistently_failing_chat_does_not_block_later_chats_under_one_add_pe
     let used_fourth = phone.add_linked_devices_to_chats().await;
     assert_eq!(used_fourth, 1);
     assert_eq!(leaves_of(&phone, &laptop, &failed_chat, &group), 1);
-    assert!(phone.client.link_chat_add_failed_until.is_empty());
+    assert_eq!(phone.client.sibling_add_retries.next_due(), None);
+}
+
+/// Every relay of one chat refuses every Commit. Each Add still spends one of
+/// the new device's private KeyPackages, so the chat is tried less and less
+/// often, by the direct pass and by gap filling together. Other chats get the
+/// device meanwhile, and this one does once its relay takes the Commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chat_whose_relays_refuse_every_add_spends_ever_fewer_key_packages() {
+    use cgka_traits::TransportEndpointRejectionCategory::TooLarge;
+    const STRICT: &str = "wss://strict.example";
+    let clock = crate::test_support::ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+    let refused = boxed(|| {
+        phone.client.create_group_with_options(
+            "refused",
+            &[],
+            AppCreateGroupOptions {
+                relays: Some(vec![STRICT.into()]),
+                ..AppCreateGroupOptions::default()
+            },
+        )
+    })
+    .await
+    .unwrap()
+    .operation
+    .expect("eligible fixture members");
+    let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    hold_key_packages(&relay, &mut phone, &mut laptop).await;
+    assert_eq!(taken_from(&phone, &laptop), 0);
+    relay.refuse_publishes_of_kind_at(
+        transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
+        STRICT,
+        TooLarge,
+    );
+
+    // Three hours, looking again each time a gap-fill claim is over.
+    const LOOKS: usize = 18;
+    for _ in 0..LOOKS {
+        pass_once(&relay, &mut [&mut phone, &mut laptop]).await;
+        clock.advance_secs(601);
+    }
+    let taken = taken_from(&phone, &laptop);
+    assert!(
+        (4..=8).contains(&taken),
+        "{taken} KeyPackages spent in {LOOKS} looks"
+    );
+    assert_eq!(leaves_of(&phone, &laptop, &refused, &group), 0);
+
+    let other = create_chat(&mut phone.client, "other", &[]).await;
+    passes_until(
+        &relay,
+        &mut [&mut phone, &mut laptop],
+        3,
+        "the other chat gets the laptop",
+        |devices| leaves_of(devices[0], devices[1], &other, &group) == 1,
+    )
+    .await;
+    assert_eq!(leaves_of(&phone, &laptop, &refused, &group), 0);
+
+    relay.stop_refusing_publishes();
+    clock.advance_secs(3 * 60 * 60);
+    passes_until(
+        &relay,
+        &mut [&mut phone, &mut laptop],
+        3,
+        "the refused chat gets the laptop",
+        |devices| leaves_of(devices[0], devices[1], &refused, &group) == 1,
+    )
+    .await;
 }

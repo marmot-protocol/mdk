@@ -922,8 +922,7 @@ impl AppClient {
         self.app_storage()?
             .mark_group_reinitialized_and_retire_push(&group_id_hex)?;
         self.forget_push_gossip_memory_for_group(group_id);
-        self.link_chat_add_failed_until
-            .retain(|(group, _), _| group != group_id);
+        self.sibling_add_retries.forget_chat(group_id);
         self.push_snapshot_due_at_ms
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

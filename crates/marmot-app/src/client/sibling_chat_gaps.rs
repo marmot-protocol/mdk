@@ -1025,7 +1025,11 @@ impl AppClient {
             }
             let repair = self.gap_repair(exchange, &gap, selection)?;
             let retire = match &repair {
-                GapRepair::Present | GapRepair::Waiting => continue,
+                GapRepair::Present => {
+                    self.sibling_add_retries.added(chat, slot);
+                    continue;
+                }
+                GapRepair::Waiting => continue,
                 GapRepair::Add => Vec::new(),
                 GapRepair::Retire(keys) => keys.clone(),
             };
@@ -1045,6 +1049,13 @@ impl AppClient {
                 .sibling_chat_gaps
                 .claim_wait_until(&gap, &exchange.own_slot, now)
                 .or_else(|| self.approver_claim_wait(exchange, chat, slot, now))
+                .or_else(|| {
+                    // Retiring unused leaves spends no KeyPackage.
+                    retire
+                        .is_empty()
+                        .then(|| self.sibling_add_retries.waits_until(chat, slot, now))
+                        .flatten()
+                })
             {
                 self.sibling_chat_gaps.schedule(chat.clone(), expiry);
                 continue;
@@ -1168,7 +1179,8 @@ impl AppClient {
             };
             *budget -= 1;
             selection.record_attempt(slot, &candidate.key_package_ref_hex);
-            self.add_sibling_to_chat(chat, slot, candidate).await?;
+            self.add_sibling_to_chat_or_wait(chat, slot, candidate)
+                .await?;
             self.sibling_chat_gaps
                 .waiting_for_stock
                 .remove(&(chat.clone(), *slot));
