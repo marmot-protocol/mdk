@@ -59,6 +59,23 @@ pub(in crate::client::history_recovery) async fn fixture_on(
         stored,
         lookback,
         crate::MarmotAppConfig::white_noise(),
+        None,
+    )
+    .await
+}
+
+pub(in crate::client::history_recovery) async fn fixture_on_with_clock(
+    relays: Vec<String>,
+    stored: Option<u64>,
+    lookback: Option<Duration>,
+    clock: crate::ManualSessionClock,
+) -> Fixture {
+    fixture_on_config(
+        relays,
+        stored,
+        lookback,
+        crate::MarmotAppConfig::white_noise(),
+        Some(clock),
     )
     .await
 }
@@ -91,7 +108,7 @@ pub(super) fn scripted_app(
 
 pub(super) fn set_recent_cursor(app: &crate::MarmotApp) {
     let mut state = app.load_state("alice").unwrap();
-    state.last_transport_timestamp = Some(unix_now_seconds().saturating_sub(60));
+    state.last_transport_timestamp = Some(app.wall_now_seconds().saturating_sub(60));
     app.save_state(&state).unwrap();
 }
 
@@ -100,9 +117,13 @@ async fn fixture_on_config(
     stored: Option<u64>,
     lookback: Option<Duration>,
     config: crate::MarmotAppConfig,
+    clock: Option<crate::ManualSessionClock>,
 ) -> Fixture {
     let endpoints = relays.clone();
-    let (dir, relay, app) = scripted_app(relays, config, lookback);
+    let (dir, relay, mut app) = scripted_app(relays, config, lookback);
+    if let Some(clock) = clock {
+        app = app.with_session_clock_for_test(clock);
+    }
     *relay.stored_before_eose.lock().unwrap() = stored;
     set_recent_cursor(&app);
     relay
@@ -841,6 +862,7 @@ async fn current_coverage_routes_excludes_required_relays_from_best_effort() {
         Some(STORED_AT),
         None,
         config,
+        None,
     )
     .await;
 

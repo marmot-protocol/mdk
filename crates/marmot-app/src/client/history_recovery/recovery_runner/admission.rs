@@ -230,11 +230,10 @@ struct Group {
     /// change solely from clock progression (without DB writes, ticket changes,
     /// or route/tail changes).
     clock_expires_at: Option<u64>,
-    /// Earliest wall-clock second at which this group's `frontier()` can
-    /// change solely from clock progression (relay cooldown expiry or a
-    /// currently debt-free member starting to owe; future-bounded captures on
-    /// members already owing older debt cannot move `frontier()`).
-    frontier_clock_expires_at: Option<u64>,
+    /// Earliest active relay cooldown expiry across this group's members,
+    /// combined lazily with debt-free member frontier growth for paused
+    /// blocked-staging caching.
+    frontier_cooldown_expires_at: Option<u64>,
 }
 
 impl Group {
@@ -1048,12 +1047,20 @@ impl<'t> Admission<'t> {
         let mut undecodable = Vec::new();
         let mut blocked_groups = Vec::new();
         for key in keys {
-            let group = self.group(&key)?;
-            let before = group.frontier().unwrap_or(NO_FRONTIER);
-            let frontier_clock_expires_at = group.frontier_clock_expires_at;
-            let routes = group.routes.clone();
+            let (before, routes) = {
+                let group = self.group(&key)?;
+                (
+                    group.frontier().unwrap_or(NO_FRONTIER),
+                    group.routes.clone(),
+                )
+            };
             let read = app.staged_recovery_events(&routes, before, per_turn)?;
             if read.events.is_empty() && read.undecodable.is_empty() {
+                let frontier_clock_expires_at = if keyed {
+                    self.frontier_clock_expires_at(&key)?
+                } else {
+                    None
+                };
                 blocked_groups.push((key, frontier_clock_expires_at));
                 continue;
             }
@@ -1189,12 +1196,16 @@ impl<'t> Admission<'t> {
         } else {
             turn.app.recovery_unit_debts(&query)?
         };
-        type PendingGroup = (
-            Option<u64>,
-            Option<u64>,
-            Vec<(Member, Vec<RecoveryCoverageRange>)>,
-        );
-        let mut pending: BTreeMap<&GroupKey, PendingGroup> = keys
+        struct PendingMember<'a> {
+            member: Member,
+            captures: Vec<RecoveryCoverageRange>,
+            route: &'a TransportReconciliationRoute,
+            relay: &'a str,
+            max_future_until: Option<u64>,
+            can_lose_serves: bool,
+        }
+        type PendingGroup<'a> = (Option<u64>, Option<u64>, Vec<PendingMember<'a>>);
+        let mut pending: BTreeMap<&GroupKey, PendingGroup<'_>> = keys
             .iter()
             .map(|key| (key, (None, None, Vec::new())))
             .collect();
@@ -1237,7 +1248,6 @@ impl<'t> Admission<'t> {
                 || (position.is_none()
                     && state.is_none_or(|state| state == RecoveryUnitState::Active));
             let mut member_expires = cooldown_until;
-            let mut member_frontier_expires = cooldown_until;
             // Upper bound derived from `DebtTurn::owed_until` (live tail and
             // retained `goal_until`): when neither pins the unit at or below
             // `now`, advancing the wall clock can only create new debt if the
@@ -1252,56 +1262,37 @@ impl<'t> Admission<'t> {
                 (None, None) => None,
             };
             let owed_grows_next_second = max_future_until.is_none_or(|cap| cap > turn.now);
-            if owed_grows_next_second && (!left || pursued || serves) {
-                // `first_owed` is the oldest owed second inside `captures`, and
-                // clock progression only grows debt at the top end (`> now`).
-                // Once `first_owed` is already `Some`, advancing the clock can
-                // never change it; only when `first_owed` is `None` can a
-                // future-bounded capture enter the owed window.
-                if first_owed.is_none() && (!left || pursued) {
-                    for range in &captures {
-                        let until = max_future_until
-                            .map_or(range.until_seconds, |cap| cap.min(range.until_seconds));
-                        if until > turn.now {
-                            member_expires = super::sooner(
-                                member_expires,
-                                next_owed_second(
-                                    &turn,
-                                    &route.route,
-                                    relay,
-                                    range.since_seconds,
-                                    until,
-                                )?,
-                            );
-                        }
+            // `first_owed` is the oldest owed second inside `captures`, and
+            // clock progression only grows debt at the top end (`> now`).
+            // Once `first_owed` is already `Some`, advancing the clock can
+            // never change it; only when `first_owed` is `None` can a
+            // future-bounded capture enter the owed window.
+            if owed_grows_next_second && first_owed.is_none() && (!left || pursued) {
+                for range in &captures {
+                    let until = max_future_until
+                        .map_or(range.until_seconds, |cap| cap.min(range.until_seconds));
+                    if until > turn.now {
+                        member_expires = super::sooner(
+                            member_expires,
+                            next_owed_second(
+                                &turn,
+                                &route.route,
+                                relay,
+                                range.since_seconds,
+                                until,
+                            )?,
+                        );
                     }
-                }
-                let has_future_saturated = unit
-                    .as_ref()
-                    .and_then(|unit| unit.saturated_second)
-                    .is_some_and(|second| second > turn.now);
-                // `frontier()` can move whenever a currently debt-free member
-                // starts owing. `release_before()` can move from clock growth
-                // only when a currently serving failed/future-saturated member
-                // starts owing (which can strand the group) or when a
-                // future-bounded capture first becomes owed (above).
-                let needs_frontier_growth = position.is_none();
-                let needs_serving_growth =
-                    position.is_none() && ((left && serves) || has_future_saturated);
-                if needs_frontier_growth {
-                    let next_debt_at = next_owed_second(
-                        &turn,
-                        &route.route,
-                        relay,
-                        0,
-                        max_future_until.unwrap_or(u64::MAX),
-                    )?;
-                    if needs_serving_growth {
-                        member_expires = super::sooner(member_expires, next_debt_at);
-                    }
-                    member_frontier_expires = super::sooner(member_frontier_expires, next_debt_at);
                 }
             }
+            let has_future_saturated = unit
+                .as_ref()
+                .and_then(|unit| unit.saturated_second)
+                .is_some_and(|second| second > turn.now);
+            let can_lose_serves = serves
+                && owed_grows_next_second
+                && position.is_none()
+                && (left || has_future_saturated);
             let member = Member {
                 key,
                 position,
@@ -1318,8 +1309,15 @@ impl<'t> Admission<'t> {
                 .entry(group)
                 .or_insert_with(|| (None, None, Vec::new()));
             entry.0 = super::sooner(entry.0, member_expires);
-            entry.1 = super::sooner(entry.1, member_frontier_expires);
-            entry.2.push((member, captures));
+            entry.1 = super::sooner(entry.1, cooldown_until);
+            entry.2.push(PendingMember {
+                member,
+                captures,
+                route: &route.route,
+                relay,
+                max_future_until,
+                can_lose_serves,
+            });
         }
         // Fetched input not yet admitted inside a capture keeps it fenced,
         // on any of its group's routes.
@@ -1339,8 +1337,8 @@ impl<'t> Admission<'t> {
             pending
                 .iter()
                 .flat_map(|(group, (_, _, members))| {
-                    members.iter().flat_map(move |(_, captures)| {
-                        captures.iter().flat_map(move |capture| {
+                    members.iter().flat_map(move |pm| {
+                        pm.captures.iter().flat_map(move |capture| {
                             group_routes(group)
                                 .filter(move |route| {
                                     staged_routes.is_none_or(|routes| routes.contains(*route))
@@ -1366,8 +1364,8 @@ impl<'t> Admission<'t> {
                 .collect::<BTreeMap<_, _>>()
         };
         for (group, (_, _, members)) in &mut pending {
-            for (member, captures) in members {
-                for capture in captures.iter() {
+            for pm in members {
+                for capture in &pm.captures {
                     let first = group_routes(group)
                         .filter_map(|route| {
                             staged
@@ -1377,26 +1375,65 @@ impl<'t> Admission<'t> {
                         })
                         .min();
                     if let Some(at) = first {
-                        member.first_staged = super::sooner(member.first_staged, Some(at));
-                        if !member.fences.contains(capture) {
-                            member.fences.push(*capture);
+                        pm.member.first_staged = super::sooner(pm.member.first_staged, Some(at));
+                        if !pm.member.fences.contains(capture) {
+                            pm.member.fences.push(*capture);
                         }
                     }
                 }
-                member.fences.sort_by_key(|range| range.since_seconds);
+                pm.member.fences.sort_by_key(|range| range.since_seconds);
             }
         }
-        for (key, (clock_expires_at, frontier_clock_expires_at, members)) in pending {
-            let mut group_members = members
-                .into_iter()
-                .map(|(member, _)| member)
-                .collect::<Vec<_>>();
+        for (key, (mut clock_expires_at, frontier_cooldown_expires_at, pending_members)) in pending
+        {
             // A failed source stops holding up its peers. With no source left
             // to serve the group, each one still pursuing its debt holds
             // instead: a frame opened ahead of history its relay may still
             // return can put that history past the ratchet's out-of-order
             // window.
-            let stranded = !group_members.iter().any(|member| member.serves);
+            let stranded = !pending_members.iter().any(|pm| pm.member.serves);
+            // Clock-driven debt growth on a serving `left` or future-saturated
+            // member can move `release_before()` only when the group is not yet
+            // stranded, at least one pursued `left` member already owes capture
+            // debt that stranding would bring back onto the frontier, and every
+            // currently serving member can lose `serves` from time passing
+            // alone (no healthy `!left` or tail-pinned serving peer keeps the
+            // group served). When all three hold, stranding occurs only once
+            // the last serving member starts owing (`max`).
+            let has_latent_stranded_fence = pending_members
+                .iter()
+                .any(|pm| pm.member.first_owed.is_some() && pm.member.left && pm.member.pursued);
+            if !stranded
+                && has_latent_stranded_fence
+                && pending_members
+                    .iter()
+                    .filter(|pm| pm.member.serves)
+                    .all(|pm| pm.can_lose_serves)
+            {
+                let mut stranded_at: Option<u64> = Some(0);
+                for pm in pending_members.iter().filter(|pm| pm.member.serves) {
+                    match next_owed_second(
+                        &turn,
+                        pm.route,
+                        pm.relay,
+                        0,
+                        pm.max_future_until.unwrap_or(u64::MAX),
+                    )? {
+                        Some(at) => {
+                            stranded_at = stranded_at.map(|cur| cur.max(at));
+                        }
+                        None => {
+                            stranded_at = None;
+                            break;
+                        }
+                    }
+                }
+                clock_expires_at = super::sooner(clock_expires_at, stranded_at);
+            }
+            let mut group_members = pending_members
+                .into_iter()
+                .map(|pm| pm.member)
+                .collect::<Vec<_>>();
             for member in &mut group_members {
                 member.on_frontier = member.position.is_some()
                     && if stranded {
@@ -1412,11 +1449,55 @@ impl<'t> Admission<'t> {
                     routes,
                     members: group_members,
                     clock_expires_at,
-                    frontier_clock_expires_at,
+                    frontier_cooldown_expires_at,
                 },
             );
         }
         Ok(())
+    }
+
+    /// Earliest wall-clock second at which `key`'s `frontier()` can change
+    /// solely from clock progression (relay cooldown expiry or a currently
+    /// debt-free member starting to owe), computed lazily only for paused
+    /// groups with staged events blocked behind their frontier.
+    fn frontier_clock_expires_at(&self, key: &GroupKey) -> StorageResult<Option<u64>> {
+        let Some(group) = self.read.get(key) else {
+            return Ok(None);
+        };
+        let mut expires = group.frontier_cooldown_expires_at;
+        let Some(routes) = self.groups.get(key) else {
+            return Ok(expires);
+        };
+        for member in &group.members {
+            if member.position.is_some() {
+                continue;
+            }
+            let Some(route) = routes.iter().find(|r| r.route == member.key.route) else {
+                continue;
+            };
+            let max_future_until = match (
+                self.turn.tails.history_end(&route.route, &member.key.relay),
+                route.goal_until,
+            ) {
+                (Some(end), Some(until)) => Some(end.min(until)),
+                (Some(end), None) => Some(end),
+                (None, Some(until)) => Some(until),
+                (None, None) => None,
+            };
+            if max_future_until.is_none_or(|cap| cap > self.turn.now) {
+                expires = super::sooner(
+                    expires,
+                    next_owed_second(
+                        &self.turn,
+                        &route.route,
+                        &member.key.relay,
+                        0,
+                        max_future_until.unwrap_or(u64::MAX),
+                    )?,
+                );
+            }
+        }
+        Ok(expires)
     }
 
     /// A failed source stops holding up its peers. Its range stays owed;
@@ -3856,6 +3937,197 @@ mod tests {
             rb_plan1.batch.events.len(),
             1,
             "backward clock jump into relay_a's cooldown must invalidate blocked staging cache and release the event at NOW - 15"
+        );
+    }
+
+    #[test]
+    fn caught_up_fenced_groups_with_left_tailless_relay_do_not_arm_1hz_clock_expiry() {
+        struct NoTails;
+        impl crate::client::history_recovery::recovery_runner::tails::LiveTailRead for NoTails {
+            fn history_end(
+                &self,
+                _route: &TransportReconciliationRoute,
+                _relay: &str,
+            ) -> Option<u64> {
+                None
+            }
+        }
+
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let app = storage.app_storage();
+        let policy = RecoveryRunnerPolicy::default();
+        let now = 1_500_000u64;
+        let floor = now - 3_600;
+        let route = TransportReconciliationRoute::Group([9u8; 32]);
+        let relay_left = "wss://left.example/";
+        let relay_good = "wss://good.example/";
+        let relay_owed = "wss://owed.example/";
+        let relay_later = "wss://later.example/";
+
+        app.widen_recovery_coverage_goals(
+            std::slice::from_ref(&route),
+            floor,
+            CopyFloorReason::Clamp,
+        )
+        .unwrap();
+        for relay in [relay_left, relay_good] {
+            app.record_recovery_coverage(
+                &[RecoveryCoverageSlice {
+                    route: &route,
+                    relay,
+                    since_seconds: floor,
+                    until_seconds: now,
+                    proof: RecoveryCoverageProof::SweepSlice,
+                }],
+                now,
+            )
+            .unwrap();
+        }
+        app.settle_recovery_unit(
+            &route,
+            relay_left,
+            storage_sqlite::RecoveryUnitOutcome::Unreachable,
+            &policy.unit,
+            now,
+        )
+        .unwrap();
+
+        let live_counts = vec![LiveCount {
+            routes: vec![route.clone()],
+            relay: relay_left.to_owned(),
+            since: now - 300,
+            oldest_seen: Some(now - 10),
+        }];
+        let tails = NoTails;
+        let empty_held = BTreeMap::new();
+        let noop_audit = |_: Option<&[u8]>, _: marmot_forensics::AuditEventKind| {};
+        let make_route = |required: Vec<&str>| {
+            vec![RunnerRoute {
+                route: route.clone(),
+                group_id: Some(vec![9u8; 16]),
+                local_epoch: Some(1),
+                required: required.into_iter().map(str::to_owned).collect(),
+                best_effort: Vec::new(),
+                window: false,
+                goal_until: None,
+                unrecoverable: false,
+                welcome_floor: None,
+            }]
+        };
+
+        // 1. Caught-up fenced group with a `left` tail-less relay (alone or
+        //    paired with a healthy relay) owes no capture debt, so losing
+        //    `serves` at `now + 1` cannot change `release_before()`.
+        for required in [vec![relay_left], vec![relay_good, relay_left]] {
+            let routes = make_route(required);
+            let turn = DebtTurn {
+                app: &app,
+                routes: &routes,
+                now,
+                tails: &tails,
+                live_counts: &live_counts,
+                live_held_frames: &empty_held,
+                inbox: [0u8; 32],
+                audit: &noop_audit,
+                audits: false,
+                repair_until: None,
+            };
+            let snap = Admission::new(&turn).live_fences_snapshot().unwrap();
+            assert!(snap.fences.is_empty());
+            assert!(
+                snap.clock_sensitive.is_empty(),
+                "caught-up fenced group with left tail-less relay must not arm now + 1 expiry"
+            );
+        }
+
+        // 2. Add a `left && pursued` sibling (`relay_owed`) that still owes a
+        //    persisted capture fence, while `relay_good` (`!left`) also serves:
+        //    because `relay_good` stays `!left` even once it owes `now + 1`,
+        //    the group cannot strand from clock growth alone.
+        app.set_recovery_unit_fences(
+            &route,
+            relay_owed,
+            &[RecoveryCoverageRange {
+                since_seconds: now - 60,
+                until_seconds: now - 10,
+            }],
+        )
+        .unwrap();
+        app.begin_recovery_unit_attempt(&route, relay_owed, None, now)
+            .unwrap();
+        app.settle_recovery_unit(
+            &route,
+            relay_owed,
+            storage_sqlite::RecoveryUnitOutcome::NoProgress,
+            &policy.unit,
+            now,
+        )
+        .unwrap();
+        let routes_with_good = make_route(vec![relay_good, relay_left, relay_owed]);
+        let turn_with_good = DebtTurn {
+            app: &app,
+            routes: &routes_with_good,
+            now,
+            tails: &tails,
+            live_counts: &live_counts,
+            live_held_frames: &empty_held,
+            inbox: [0u8; 32],
+            audit: &noop_audit,
+            audits: false,
+            repair_until: None,
+        };
+        let snap_with_good = Admission::new(&turn_with_good)
+            .live_fences_snapshot()
+            .unwrap();
+        assert!(snap_with_good.fences.is_empty());
+        assert!(
+            snap_with_good.clock_sensitive.is_empty(),
+            "healthy !left serving sibling prevents clock-driven stranding"
+        );
+
+        // 3. When every serving sibling is `left` (`relay_left` covered through
+        //    `now`, `relay_later` covered through `now + 120`), stranding waits
+        //    until the LAST serving sibling starts owing (`now + 121`).
+        app.record_recovery_coverage(
+            &[RecoveryCoverageSlice {
+                route: &route,
+                relay: relay_later,
+                since_seconds: floor,
+                until_seconds: now + 120,
+                proof: RecoveryCoverageProof::SweepSlice,
+            }],
+            now,
+        )
+        .unwrap();
+        app.settle_recovery_unit(
+            &route,
+            relay_later,
+            storage_sqlite::RecoveryUnitOutcome::Unreachable,
+            &policy.unit,
+            now,
+        )
+        .unwrap();
+        let routes_all_left = make_route(vec![relay_left, relay_later, relay_owed]);
+        let turn_all_left = DebtTurn {
+            app: &app,
+            routes: &routes_all_left,
+            now,
+            tails: &tails,
+            live_counts: &live_counts,
+            live_held_frames: &empty_held,
+            inbox: [0u8; 32],
+            audit: &noop_audit,
+            audits: false,
+            repair_until: None,
+        };
+        let snap_all_left = Admission::new(&turn_all_left)
+            .live_fences_snapshot()
+            .unwrap();
+        assert!(snap_all_left.fences.is_empty());
+        assert_eq!(
+            snap_all_left.clock_sensitive,
+            vec![(vec![route], now + 121)],
+            "stranding expiry must wait until the last serving left sibling owes"
         );
     }
 }

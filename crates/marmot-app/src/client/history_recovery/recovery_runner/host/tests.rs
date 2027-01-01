@@ -7073,4 +7073,1043 @@ async fn account_runner_host_records_per_relay_recovery_failures_through_telemet
     }
 }
 
+/// Caught-up fenced groups with a `left` tail-less relay do not arm a 1 Hz
+/// `clock_expires_at = now + 1` cascade, and unchanged unpaused
+/// `DebtHousekeeping::Full` turns (including zero-release `admit` +
+/// `survey_for_pick` steps across 1-second clock advances) skip rebuilding
+/// `live_fences_snapshot()`, re-pushing `fence_live_frames`, and repeating
+/// full-account rejoin/epoch-gap housekeeping until an input actually moves
+/// (mdk#5328).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unchanged_unpaused_full_debt_turns_and_zero_release_steps_skip_rebuilds() {
+    use crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on_with_clock;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+
+    thread_local! {
+        static FENCE_SELECTS: Cell<usize> = const { Cell::new(0) };
+        static GAP_SELECTS: Cell<usize> = const { Cell::new(0) };
+    }
+    fn trace_idle_reads(event: TraceEvent<'_>) {
+        let TraceEvent::Stmt(_, sql) = event else {
+            return;
+        };
+        let trimmed = sql.trim_start();
+        if !trimmed.starts_with("SELECT") {
+            return;
+        }
+        if trimmed.contains("account_recovery_unit_fences") {
+            FENCE_SELECTS.with(|c| c.set(c.get() + 1));
+        }
+        if trimmed.contains("account_recovery_epoch_gaps") {
+            GAP_SELECTS.with(|c| c.set(c.get() + 1));
+        }
+    }
+
+    let clock = crate::ManualSessionClock::from_system_now();
+    let t0 = clock.wall_secs();
+    let mut fixture = fixture_on_with_clock(
+        vec!["wss://a.example".into(), "wss://b.example".into()],
+        Some(t0 - 30),
+        Some(Duration::from_secs(120)),
+        clock.clone(),
+    )
+    .await;
+    let ledger = fixture.storage.app_storage();
+    let route = group_routes(&fixture.client).pop().unwrap();
+    let relay_a = transport_nostr::canonical_relay("wss://a.example");
+    let relay_b = transport_nostr::canonical_relay("wss://b.example");
+
+    // Close relay B's live group subscription so relay B has no standing live
+    // tail (`max_future_until == None`), while relay A retains its non-empty
+    // `LiveCount` capture `[t0 - 120, t0 - 30]`.
+    let mut b_subs = Vec::new();
+    {
+        let observation = fixture.client.adapter.replay_admission().await;
+        for source in observation
+            .sources()
+            .filter(|source| source.group_routes().next().is_some())
+        {
+            let id = source.id().to_owned();
+            for ep in source.endpoints() {
+                if transport_nostr::canonical_relay(ep.endpoint().as_str()) == relay_b {
+                    b_subs.push((ep.endpoint().as_str().to_owned(), id.clone()));
+                }
+            }
+        }
+    }
+    assert!(!b_subs.is_empty(), "fixture must subscribe to relay B");
+    for (endpoint, id) in b_subs {
+        fixture
+            .relay
+            .close_subscription(&cgka_traits::TransportEndpoint(endpoint), &id, "closed")
+            .await;
+    }
+
+    let floor = t0 - HOUR;
+    ledger
+        .widen_recovery_coverage_goals(
+            std::slice::from_ref(&route),
+            floor,
+            storage_sqlite::CopyFloorReason::Clamp,
+        )
+        .unwrap();
+    for relay in [&relay_a, &relay_b] {
+        ledger
+            .record_recovery_coverage(
+                &[RecoveryCoverageSlice {
+                    route: &route,
+                    relay,
+                    since_seconds: 0,
+                    until_seconds: t0,
+                    proof: RecoveryCoverageProof::SweepSlice,
+                }],
+                t0,
+            )
+            .unwrap();
+    }
+    cover_inbox(&fixture.client, &ledger);
+    let policy = RecoveryRunnerPolicy::default();
+    ledger
+        .settle_recovery_unit(
+            &route,
+            &relay_b,
+            RecoveryUnitOutcome::Unreachable,
+            &policy.unit,
+            t0,
+        )
+        .unwrap();
+
+    let AccountRunner {
+        mut runner,
+        mut turns,
+        ..
+    } = fixture.client.build_recovery_runner().await;
+    let host = runner.host.clone();
+
+    async fn run_one_step(
+        runner: &mut RecoveryRunner<AccountRunnerHost>,
+        turns: &mut tokio::sync::mpsc::Receiver<RunnerTurn>,
+        client: &mut AppClient,
+    ) -> super::super::Step {
+        let step = runner.step();
+        tokio::pin!(step);
+        loop {
+            tokio::select! {
+                biased;
+                out = &mut step => break out,
+                Some(turn) = turns.recv() => turn.serve(client).await,
+            }
+        }
+    }
+
+    // 1. Seed the host via a real unpaused zero-release `admit` + `survey` step.
+    let first_step = run_one_step(&mut runner, &mut turns, &mut fixture.client).await;
+    assert!(matches!(
+        first_step,
+        super::super::Step::Idle { next_due: None }
+    ));
+    assert_eq!(
+        host.next_fence_expiration(),
+        None,
+        "caught-up fenced group with left tail-less relay B must not arm a 1 Hz fence expiration"
+    );
+    assert!(held_routes(&fixture).await.is_empty());
+    let seeded_fenced = host
+        .last_fenced
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("initial debt turn must populate last_fenced");
+
+    // 2. Across 1-second and multi-second clock advances with no expired
+    //    `clock_sensitive` entries and unchanged inputs, unpaused
+    //    `DebtHousekeeping::Full` turns skip `live_fences_snapshot()`,
+    //    `fence_live_frames`, and redundant rejoin / epoch-gap housekeeping.
+    fixture
+        .storage
+        .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_idle_reads))
+        .unwrap();
+    for delta in [1u64, 5] {
+        clock.advance_secs(delta);
+        FENCE_SELECTS.with(|c| c.set(0));
+        GAP_SELECTS.with(|c| c.set(0));
+
+        serve_debt_turn(&host, &mut turns, &mut fixture.client).await;
+
+        assert_eq!(
+            FENCE_SELECTS.with(Cell::get),
+            0,
+            "unchanged unpaused full debt_turn after +{delta}s must not rebuild live_fences_snapshot"
+        );
+        assert_eq!(
+            GAP_SELECTS.with(Cell::get),
+            0,
+            "unchanged unpaused full debt_turn after +{delta}s must skip queue_epoch_gap_handoffs"
+        );
+        let after = host.last_fenced.lock().unwrap().clone().unwrap();
+        assert!(
+            Arc::ptr_eq(&seeded_fenced, &after),
+            "unchanged unpaused full debt_turn after +{delta}s must reuse last_fenced without re-pushing fence_live_frames"
+        );
+    }
+
+    // 3. A subsequent unpaused zero-release `runner.step()` (`admit` +
+    //    `survey_for_pick`) at the next second also keeps `last_fenced` intact
+    //    without rebuilding live fences.
+    clock.advance_secs(1);
+    let follow_step = run_one_step(&mut runner, &mut turns, &mut fixture.client).await;
+    fixture
+        .storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    assert!(matches!(
+        follow_step,
+        super::super::Step::Idle { next_due: None }
+    ));
+    let after_step = host.last_fenced.lock().unwrap().clone().unwrap();
+    assert!(
+        Arc::ptr_eq(&seeded_fenced, &after_step),
+        "zero-release admit + survey_for_pick must not rebuild or re-push unchanged live fences"
+    );
+
+    // 4. When capture coverage is actually lost, the next unpaused `debt_turn`
+    //    invalidates `last_fenced`, rebuilds `live_fences_snapshot()`, and
+    //    immediately re-fences the route.
+    ledger
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&route),
+            t0 - 120,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    serve_debt_turn(&host, &mut turns, &mut fixture.client).await;
+    let after_uncover = host.last_fenced.lock().unwrap().clone().unwrap();
+    assert!(
+        !Arc::ptr_eq(&seeded_fenced, &after_uncover),
+        "uncovering capture debt must replace cached live_fences_snapshot"
+    );
+    assert!(
+        held_routes(&fixture).await.contains(&route),
+        "rebuilt live_fences_snapshot must immediately re-fence route"
+    );
+
+    // 5. Through the warmed host, a changed group copy invalidates
+    //    `last_housekeeping` and settles on the next full `debt_turn`.
+    use cgka_traits::storage::GroupStorage as _;
+    let _ = fixture.client.history_recovery.take_recovery_copy_settled();
+    assert_eq!(
+        ledger.recovery_copy(fixture.group.as_slice()).unwrap(),
+        Some(storage_sqlite::RecoveryCopy::Settled(0)),
+        "warmed host must already have settled the initial copy"
+    );
+    assert!(
+        host.last_housekeeping.lock().unwrap().is_some(),
+        "warmed host must carry a populated housekeeping snapshot"
+    );
+    let mut copy = fixture.storage.get_group(&fixture.group).unwrap();
+    copy.join_epoch = cgka_traits::EpochId(0);
+    copy.local_copy_install_epoch = cgka_traits::EpochId(1);
+    copy.local_copy_welcome_created_at = Some(cgka_traits::Timestamp(t0 - HOUR));
+    fixture.storage.put_group(&copy).unwrap();
+
+    serve_debt_turn(&host, &mut turns, &mut fixture.client).await;
+    assert_eq!(
+        ledger.recovery_copy(fixture.group.as_slice()).unwrap(),
+        Some(storage_sqlite::RecoveryCopy::Settled(1)),
+        "warmed host must invalidate housekeeping and settle the changed copy"
+    );
+    assert!(
+        fixture.client.history_recovery.take_recovery_copy_settled(),
+        "settling a changed copy through the warmed host must mark recovery_copy_settled"
+    );
+    assert!(
+        host.last_housekeeping.lock().unwrap().is_some(),
+        "successful settlement must re-warm housekeeping state"
+    );
+
+    // 6. A failed copy settlement through the warmed host must discard
+    //    `last_housekeeping` and retry on the next turn once the fault clears,
+    //    even with no subsequent DB version, engine-write, or route change.
+    ledger
+        .execute_batch_for_test(
+            "CREATE TEMP TRIGGER fail_warmed_copy_settle
+             BEFORE UPDATE ON account_recovery_copies
+             BEGIN SELECT RAISE(ABORT, 'injected warmed copy settle fault'); END;",
+        )
+        .unwrap();
+    copy.join_epoch = cgka_traits::EpochId(0);
+    copy.local_copy_install_epoch = cgka_traits::EpochId(2);
+    copy.local_copy_welcome_created_at = Some(cgka_traits::Timestamp(t0 - 30 * 60));
+    fixture.storage.put_group(&copy).unwrap();
+
+    let host_fail = host.clone();
+    let failed_turn = tokio::spawn(async move { host_fail.debt_turn(None, |_, _| Ok(())).await });
+    turns.recv().await.unwrap().serve(&mut fixture.client).await;
+    assert!(
+        failed_turn
+            .await
+            .unwrap()
+            .expect("debt_turn served")
+            .is_err(),
+        "injected trigger must fail copy settlement during debt_turn"
+    );
+    assert!(
+        host.last_housekeeping.lock().unwrap().is_none(),
+        "failed housekeeping must discard last_housekeeping instead of stamping a clean entry"
+    );
+    assert_eq!(
+        ledger.recovery_copy(fixture.group.as_slice()).unwrap(),
+        Some(storage_sqlite::RecoveryCopy::Settled(1)),
+        "failed settlement must leave previous copy intact"
+    );
+
+    let dv_before_drop = ledger.data_version().unwrap();
+    let ew_before_drop = fixture.client.engine_storage.write_count();
+    ledger
+        .execute_batch_for_test("DROP TRIGGER fail_warmed_copy_settle;")
+        .unwrap();
+    assert_eq!(
+        ledger.data_version().unwrap(),
+        dv_before_drop,
+        "dropping temp trigger on the same connection must not bump data_version"
+    );
+    assert_eq!(
+        fixture.client.engine_storage.write_count(),
+        ew_before_drop,
+        "dropping temp trigger must not bump engine_writes"
+    );
+
+    serve_debt_turn(&host, &mut turns, &mut fixture.client).await;
+    assert_eq!(
+        ledger.recovery_copy(fixture.group.as_slice()).unwrap(),
+        Some(storage_sqlite::RecoveryCopy::Settled(2)),
+        "next debt_turn after fault clears must retry and settle the changed copy"
+    );
+    assert!(
+        fixture.client.history_recovery.take_recovery_copy_settled(),
+        "retried settlement must mark recovery_copy_settled"
+    );
+}
+
+/// A sibling DB connection committing between the epoch-gap scan and the
+/// `last_housekeeping` stamp in `prepare_debt_housekeeping` must discard the
+/// housekeeping cache entry instead of stamping the newer `data_version` as
+/// already inspected; otherwise a resolved epoch gap with a future retry would
+/// be skipped on the next unchanged turn and spend a visit / uncover coverage
+/// when due (mdk#5328).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sibling_commit_between_housekeeping_scan_and_stamp_discards_cache_and_settles_gap() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static POST_SCAN_COMMIT: StdMutex<Option<Box<dyn FnOnce() + Send>>> = StdMutex::new(None);
+    static COMMIT_FIRED: AtomicBool = AtomicBool::new(false);
+
+    struct TraceCleanup<'a> {
+        storage: &'a storage_sqlite::SqliteAccountStorage,
+    }
+    impl Drop for TraceCleanup<'_> {
+        fn drop(&mut self) {
+            let _ = self
+                .storage
+                .trace_queries_for_test(TraceEventCodes::empty(), None);
+            *POST_SCAN_COMMIT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    fn commit_on_gap_scan_finish(event: TraceEvent<'_>) {
+        let TraceEvent::Profile(stmt, _) = event else {
+            return;
+        };
+        let sql = stmt.sql();
+        if !sql.contains("SELECT group_id, stalled_epoch")
+            || !sql.contains("FROM account_recovery_epoch_gaps")
+        {
+            return;
+        }
+        if let Some(commit) = POST_SCAN_COMMIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            commit();
+            COMMIT_FIRED.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let relay = published_relay::app_relay().await;
+    let url = relay.url().await.to_string();
+    let canonical_relay = transport_nostr::canonical_relay(&url);
+    let clock = crate::ManualSessionClock::from_system_now();
+    let dir = tempfile::tempdir().unwrap();
+    crate::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = crate::MarmotApp::with_relay_and_config(
+        dir.path(),
+        &url,
+        crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    )
+    .with_session_clock_for_test(clock.clone());
+    let mut client = app.client("alice").await.unwrap();
+    client.prepare_transport().await.unwrap();
+
+    let group = empty_group(&mut client, "sibling-post-scan-gap").await;
+    client
+        .update_group_profile(&group, Some("moved on"), None)
+        .await
+        .unwrap();
+    let advanced_epoch = client.group_mls_state(&group).unwrap().epoch;
+    assert!(advanced_epoch > 0, "group must advance past epoch 0");
+    assert!(
+        client.has_in_place_recovery_runner(),
+        "direct client must run check_direct_epoch_handoffs during debt_turn"
+    );
+
+    let t0 = clock.wall_secs();
+    let floor = t0.saturating_sub(HOUR);
+    let route = client
+        .recovery_runner_routes_at(t0)
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.group_id.as_deref() == Some(group.as_slice()))
+        .expect("group has runner route")
+        .route;
+    let storage = app.account_storage("alice").unwrap();
+    let ledger = storage.app_storage();
+    ledger
+        .widen_recovery_coverage_goals(
+            std::slice::from_ref(&route),
+            floor,
+            storage_sqlite::CopyFloorReason::Clamp,
+        )
+        .unwrap();
+    ledger
+        .record_recovery_coverage(
+            &[storage_sqlite::RecoveryCoverageSlice {
+                route: &route,
+                relay: &canonical_relay,
+                since_seconds: floor,
+                until_seconds: t0,
+                proof: RecoveryCoverageProof::SweepSlice,
+            }],
+            t0,
+        )
+        .unwrap();
+
+    let AccountRunner {
+        runner, mut turns, ..
+    } = client.build_recovery_runner().await;
+    let host = runner.host.clone();
+    let policy = runner.policy;
+
+    // Commit a resolved epoch gap with a future retry (`t0 + 60`) on a sibling
+    // DB connection right after `try_queue_epoch_gap_handoffs` finishes its
+    // `account_recovery_epoch_gaps` scan and before `prepare_debt_housekeeping`
+    // reads the post-housekeeping `data_version` to stamp `last_housekeeping`.
+    let sibling = fault_connection(&client);
+    let group_bytes = group.as_slice().to_vec();
+    let stalled_epoch = i64::try_from(advanced_epoch - 1).unwrap();
+    let opened_ms = i64::try_from(t0.saturating_mul(1_000)).unwrap();
+    let future_retry = i64::try_from(t0 + 60).unwrap();
+    COMMIT_FIRED.store(false, Ordering::SeqCst);
+    *POST_SCAN_COMMIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move || {
+        let gap_id = [0x92_u8; 16];
+        sibling
+            .execute(
+                "INSERT INTO account_recovery_epoch_gaps (
+                     group_id, id, revision, stalled_epoch, evidence_floor_epoch,
+                     opened_at_ms, updated_at_ms, next_retry_at_seconds
+                 ) VALUES (?1, ?2, 1, ?3, ?3, ?4, ?4, ?5)",
+                rusqlite::params![
+                    group_bytes.as_slice(),
+                    gap_id.as_slice(),
+                    stalled_epoch,
+                    opened_ms,
+                    future_retry,
+                ],
+            )
+            .unwrap();
+    }));
+
+    let started_first = {
+        let _cleanup = TraceCleanup { storage: &storage };
+        storage
+            .trace_queries_for_test(
+                TraceEventCodes::SQLITE_TRACE_PROFILE,
+                Some(commit_on_gap_scan_finish),
+            )
+            .unwrap();
+        let host_first = host.clone();
+        let debt_task = tokio::spawn(async move {
+            host_first
+                .debt_turn(None, move |turn, admission| {
+                    let advanced = super::super::epoch_gap::advance(
+                        turn,
+                        &policy,
+                        &super::super::admission::Stalled::default(),
+                        admission,
+                    )?;
+                    Ok(advanced.started)
+                })
+                .await
+                .expect("debt_turn served")
+                .expect("debt_turn ok")
+        });
+        turns.recv().await.unwrap().serve(&mut client).await;
+        debt_task.await.unwrap()
+    };
+
+    assert!(
+        COMMIT_FIRED.load(Ordering::SeqCst),
+        "sibling commit hook must fire after try_queue_epoch_gap_handoffs scans"
+    );
+    assert!(
+        !started_first,
+        "future-retry gap must not start a visit on the first turn"
+    );
+    assert!(
+        ledger
+            .recovery_epoch_gap(group.as_slice())
+            .unwrap()
+            .is_some(),
+        "sibling-committed gap must still be present after the first turn"
+    );
+    assert!(
+        host.last_housekeeping.lock().unwrap().is_none(),
+        "prepare_debt_housekeeping must discard its cache entry when data_version changes during housekeeping"
+    );
+
+    // Advance the clock until the resolved gap's retry is due, with no further
+    // DB writes (`data_version` unchanged). The next turn must re-run
+    // housekeeping and settle the resolved gap before `epoch_gap::advance` can
+    // spend a visit or uncover coverage.
+    clock.advance_secs(60);
+    let host_second = host.clone();
+    let debt_task = tokio::spawn(async move {
+        host_second
+            .debt_turn(None, move |turn, admission| {
+                let advanced = super::super::epoch_gap::advance(
+                    turn,
+                    &policy,
+                    &super::super::admission::Stalled::default(),
+                    admission,
+                )?;
+                Ok(advanced.started)
+            })
+            .await
+            .expect("second debt_turn served")
+            .expect("second debt_turn ok")
+    });
+    turns.recv().await.unwrap().serve(&mut client).await;
+    let started_second = debt_task.await.unwrap();
+
+    assert!(
+        !started_second,
+        "next turn must settle the sibling-committed resolved gap before epoch_gap::advance can start a visit"
+    );
+    assert!(
+        ledger
+            .recovery_epoch_gap(group.as_slice())
+            .unwrap()
+            .is_none(),
+        "resolved epoch gap committed between scan and stamp must be cleared on the next turn"
+    );
+    assert!(
+        ledger
+            .recovery_unit_debt(&route, &canonical_relay, t0)
+            .unwrap()
+            .is_empty(),
+        "existing coverage must survive untouched when the resolved gap settles on the next turn"
+    );
+}
+
+/// Changing the adapter's replay generation must invalidate `LastFencedState`
+/// and re-push `fence_live_frames` even when `fence_ticket` and every other
+/// cached input collide:
+/// 1. Delayed activation (`None -> activate`, durable fence with `ticket 0 == 0`).
+/// 2. Reactivation (`v1 -> v2`, empty carried frames with durable fence and
+///    `ticket 0 == 0`) through the paused scoped refresh guard.
+/// 3. Reactivation (`v3 -> v4`, empty carried frames) when a non-zero
+///    `fence_ticket` collides across generations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_activation_and_reactivation_repush_live_fences_when_ticket_collides() {
+    use crate::client::history_recovery::recovery_coverage::scenario_tests::{
+        fixture_on_with_clock, reactivate_client,
+    };
+
+    let clock = crate::ManualSessionClock::from_system_now();
+    let t0 = clock.wall_secs();
+    let Fixture {
+        _dir,
+        relay,
+        client,
+        storage,
+        group: _,
+    } = fixture_on_with_clock(vec!["wss://a.example".into()], None, None, clock).await;
+    let ledger = storage.app_storage();
+    let route = group_routes(&client).pop().unwrap();
+    let relay_a = transport_nostr::canonical_relay("wss://a.example");
+    let app = client.app.clone();
+    let retention_floor =
+        t0.saturating_sub(storage_sqlite::TRANSPORT_RECONCILIATION_RETENTION_SECS);
+    let capture = storage_sqlite::RecoveryCoverageRange {
+        since_seconds: t0 - 600,
+        until_seconds: t0 - 300,
+    };
+    ledger
+        .widen_recovery_coverage_goals(
+            &[route.clone(), TransportReconciliationRoute::Inbox],
+            retention_floor,
+            storage_sqlite::CopyFloorReason::Clamp,
+        )
+        .unwrap();
+    ledger
+        .set_recovery_unit_fences(&route, &relay_a, &[capture])
+        .unwrap();
+    cover_inbox(&client, &ledger);
+
+    // 1. Delayed activation (`None -> activate`, durable fence `ticket 0 == 0`):
+    //    seed `last_fenced` while no replay coverage is active, then activate
+    //    before EOSE arrives (`ticket` stays `0`, `replay_generation` moves `0 -> v1`).
+    relay.hold_replies(Some(|_, _| true));
+    app.inner
+        .relay_plane
+        .deactivate_account_context(client.adapter.account_id())
+        .await
+        .unwrap();
+    drop(client);
+    let mut client = app
+        .local_client_with_relay_plane("alice", &app.inner.relay_plane, None)
+        .await
+        .unwrap();
+    let before_activate = client.recovery_runner_live_counts().await;
+    assert_eq!(before_activate.replay_generation, 0);
+    assert!(before_activate.held.is_empty());
+    let zero_ticket = before_activate.ticket;
+
+    let AccountRunner {
+        runner, mut turns, ..
+    } = client.build_recovery_runner().await;
+    let host = runner.host.clone();
+
+    serve_debt_turn(&host, &mut turns, &mut client).await;
+    let after_inactive = host
+        .last_fenced
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("inactive debt_turn must populate last_fenced");
+    assert_eq!(after_inactive.full_state.replay_generation, 0);
+    assert_eq!(after_inactive.full_state.ticket, zero_ticket);
+    assert!(
+        after_inactive.snapshot.fences.iter().any(|fence| {
+            fence.routes.contains(&route) && fence.release_before == capture.since_seconds
+        }),
+        "durable capture debt must compute a live fence before activation"
+    );
+    assert!(
+        client.recovery_runner_live_counts().await.held.is_empty(),
+        "no adapter coverage exists before activation"
+    );
+
+    client.prepare_transport().await.unwrap();
+    let v1_obs = client.recovery_runner_live_counts().await;
+    assert!(
+        v1_obs.replay_generation > 0,
+        "activation must advance replay_generation from 0"
+    );
+    assert_eq!(
+        v1_obs.ticket, zero_ticket,
+        "pre-EOSE activation must keep fence_ticket at 0"
+    );
+    assert!(
+        v1_obs.held.is_empty(),
+        "fresh activation has no owner fence until fence_live_frames is pushed"
+    );
+
+    serve_debt_turn(&host, &mut turns, &mut client).await;
+    let after_v1 = host.last_fenced.lock().unwrap().clone().unwrap();
+    assert!(!Arc::ptr_eq(&after_inactive, &after_v1));
+    assert!(
+        super::LastFencedState {
+            replay_generation: after_v1.full_state.replay_generation,
+            ..after_inactive.full_state
+        } == after_v1.full_state,
+        "delayed activation must differ only in replay_generation"
+    );
+    assert_eq!(
+        after_v1.full_state.replay_generation,
+        v1_obs.replay_generation
+    );
+    assert!(
+        client
+            .recovery_runner_live_counts()
+            .await
+            .held
+            .contains(&route),
+        "fence_live_frames must be pushed after delayed activation even when ticket 0 == 0"
+    );
+
+    // 2. Reactivation (`v1 -> v2`, empty carried frames, durable fence `0 == 0`):
+    //    even a paused scoped `debt_turn` with an empty scope must reject stale
+    //    `replay_generation` and re-push `fence_live_frames`.
+    client.prepare_transport().await.unwrap();
+    let v2_obs = client.recovery_runner_live_counts().await;
+    assert!(
+        v2_obs.replay_generation > v1_obs.replay_generation,
+        "reactivation must advance replay_generation"
+    );
+    assert_eq!(v2_obs.ticket, zero_ticket);
+    assert!(
+        v2_obs.held.is_empty(),
+        "reactivation with empty carried frames drops the prior coverage's owner fence"
+    );
+
+    let host_paused = host.clone();
+    let paused_task = tokio::spawn(async move {
+        host_paused
+            .debt_turn(None, |_, admission| {
+                admission.set_paused_refresh_scope(std::collections::BTreeSet::new());
+                Ok(())
+            })
+            .await
+            .expect("paused debt_turn served")
+            .expect("paused debt_turn ok");
+    });
+    turns.recv().await.unwrap().serve(&mut client).await;
+    paused_task.await.unwrap();
+
+    let after_v2 = host.last_fenced.lock().unwrap().clone().unwrap();
+    assert!(!Arc::ptr_eq(&after_v1, &after_v2));
+    assert!(
+        super::LastFencedState {
+            replay_generation: after_v2.full_state.replay_generation,
+            ..after_v1.full_state
+        } == after_v2.full_state,
+        "reactivation with empty carried frames must differ only in replay_generation"
+    );
+    assert_eq!(
+        after_v2.full_state.replay_generation,
+        v2_obs.replay_generation
+    );
+    assert!(
+        client
+            .recovery_runner_live_counts()
+            .await
+            .held
+            .contains(&route),
+        "paused scoped debt_turn must re-push fence_live_frames after reactivation"
+    );
+
+    // 3. Reactivation (`v3 -> v4`, empty carried frames) when a non-zero
+    //    `fence_ticket` collides across generations: `fence_live_frames` must
+    //    still be pushed to answer and release the newly armed fence.
+    relay.hold_replies(None);
+    *relay.stored_before_eose.lock().unwrap() = Some(t0 - 30);
+    ledger
+        .set_recovery_unit_fences(&route, &relay_a, &[])
+        .unwrap();
+    ledger
+        .record_recovery_coverage(
+            &[RecoveryCoverageSlice {
+                route: &route,
+                relay: &relay_a,
+                since_seconds: 0,
+                until_seconds: t0,
+                proof: RecoveryCoverageProof::SweepSlice,
+            }],
+            t0,
+        )
+        .unwrap();
+
+    reactivate_client(&mut client).await;
+    serve_debt_turn(&host, &mut turns, &mut client).await;
+    let after_v3 = host.last_fenced.lock().unwrap().clone().unwrap();
+    assert_ne!(after_v3.full_state.ticket, zero_ticket);
+    assert!(
+        client.recovery_runner_live_counts().await.held.is_empty(),
+        "v3 debt_turn must answer and release the counted live REQ fence"
+    );
+
+    reactivate_client(&mut client).await;
+    client.record_native_coverage(&ledger).await;
+    let v4_obs = client.recovery_runner_live_counts().await;
+    assert!(v4_obs.replay_generation > after_v3.full_state.replay_generation);
+    assert_ne!(v4_obs.ticket, zero_ticket);
+    assert!(
+        v4_obs.held.contains(&route),
+        "v4 counted live REQ must hold route until fence_live_frames answers it"
+    );
+
+    // Collide `last_fenced`'s non-zero ticket (and post-native-coverage DB
+    // revisions) with `v4` while keeping `v3`'s older `replay_generation`.
+    let pre_v4_rev = ledger.recovery_fence_revision();
+    let pre_v4_non_uncover_rev = ledger.recovery_non_uncover_fence_revision();
+    {
+        let mut guard = host.last_fenced.lock().unwrap();
+        let cached = Arc::make_mut(guard.as_mut().expect("last_fenced seeded"));
+        cached.full_state.ticket = v4_obs.ticket;
+        cached.last_state.ticket = v4_obs.ticket;
+        cached.full_state.fence_revision = pre_v4_rev;
+        cached.last_state.fence_revision = pre_v4_rev;
+        cached.full_state.non_uncover_fence_revision = pre_v4_non_uncover_rev;
+        cached.last_state.non_uncover_fence_revision = pre_v4_non_uncover_rev;
+    }
+    let before_v4 = host.last_fenced.lock().unwrap().clone().unwrap();
+
+    serve_debt_turn(&host, &mut turns, &mut client).await;
+    let after_v4 = host.last_fenced.lock().unwrap().clone().unwrap();
+    assert!(!Arc::ptr_eq(&before_v4, &after_v4));
+    assert!(
+        super::LastFencedState {
+            replay_generation: after_v4.full_state.replay_generation,
+            ..before_v4.full_state
+        } == after_v4.full_state,
+        "colliding non-zero fence_ticket reactivation must differ only in replay_generation"
+    );
+    assert_eq!(
+        after_v4.full_state.replay_generation,
+        v4_obs.replay_generation
+    );
+    assert!(
+        client.recovery_runner_live_counts().await.held.is_empty(),
+        "fence_live_frames must be pushed when a non-zero fence_ticket collides"
+    );
+}
+
+/// A transient SQLite read error on `cgka_groups` during
+/// `try_queue_epoch_gap_handoffs` must keep `last_housekeeping` retryable
+/// (`ran_epoch_gap_handoffs == false`) for both durable epoch-gap intents and
+/// buffered `pending_recovery_arm_writes` candidates, and once the read fault
+/// clears with no other state change the next unchanged full `Debt` turn must
+/// retry using a single `cgka_groups` lookup per candidate and retire the
+/// terminal group's recovery state (mdk#5328).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_terminal_group_read_keeps_epoch_gap_handoffs_retryable_on_next_unchanged_debt_turn()
+{
+    use cgka_traits::storage::GroupStorage as _;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static GROUP_RECORD_READS: AtomicUsize = AtomicUsize::new(0);
+
+    struct TraceCleanup<'a> {
+        storage: &'a storage_sqlite::SqliteAccountStorage,
+    }
+    impl Drop for TraceCleanup<'_> {
+        fn drop(&mut self) {
+            let _ = self
+                .storage
+                .trace_queries_for_test(TraceEventCodes::empty(), None);
+        }
+    }
+
+    fn count_group_record_reads(event: TraceEvent<'_>) {
+        let TraceEvent::Stmt(_, sql) = event else {
+            return;
+        };
+        let trimmed = sql.trim_start();
+        if trimmed.starts_with("SELECT") && trimmed.contains("FROM cgka_groups") {
+            GROUP_RECORD_READS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let mut fixture = single_relay_fixture().await;
+    let engine_storage = fixture.client.engine_storage.clone();
+    let ledger = fixture.storage.app_storage();
+
+    // Mark the group terminal and prune its routes so `settle_recovery_rejoins`
+    // and `recovery_runner_routes_at` do not read `cgka_groups` for it.
+    let mut record = engine_storage.get_group(&fixture.group).unwrap();
+    let stalled_epoch = record.epoch.0;
+    record.removed = true;
+    engine_storage.put_group(&record).unwrap();
+    fixture.client.refresh_routing().unwrap();
+
+    let AccountRunner {
+        runner, mut turns, ..
+    } = fixture.client.build_recovery_runner().await;
+    let host = runner.host.clone();
+
+    // Warm housekeeping once so dropped-route settlement and any other routed
+    // group's copy metadata are cached before injecting the read fault.
+    serve_debt_turn(&host, &mut turns, &mut fixture.client).await;
+    assert!(
+        host.last_housekeeping
+            .lock()
+            .unwrap()
+            .is_some_and(|hk| hk.ran_epoch_gap_handoffs),
+        "initial warm full Debt turn must settle housekeeping"
+    );
+
+    // Part 1: durable epoch-gap intent for the terminal group.
+    let nw_before_arm = engine_storage.recovery_notice_write_count();
+    let intent = StoredEpochBackfillIntent {
+        group_id_hex: hex::encode(fixture.group.as_slice()),
+        stalled_epoch,
+    };
+    ledger
+        .arm_epoch_backfill_intents(std::slice::from_ref(&intent))
+        .unwrap();
+    assert!(
+        engine_storage.recovery_notice_write_count() > nw_before_arm,
+        "arming durable epoch-gap intent must bump recovery_notice_write_count"
+    );
+    assert_eq!(ledger.pending_epoch_backfill_intents().unwrap().len(), 1);
+
+    // Shadow `cgka_groups` with a malformed TEMP table so `runtime.group_record`
+    // fails with a SQLite read error during `try_queue_epoch_gap_handoffs`.
+    engine_storage
+        .execute_batch_for_test("CREATE TEMP TABLE cgka_groups (unread);")
+        .unwrap();
+
+    serve_debt_turn(&host, &mut turns, &mut fixture.client).await;
+    let failed_hk =
+        host.last_housekeeping.lock().unwrap().expect(
+            "full Debt turn with failed cgka_groups read still populates base housekeeping",
+        );
+    assert!(
+        !failed_hk.ran_epoch_gap_handoffs,
+        "failed cgka_groups read during durable epoch-gap scan must leave ran_epoch_gap_handoffs = false"
+    );
+    assert_eq!(
+        ledger.pending_epoch_backfill_intents().unwrap().len(),
+        1,
+        "durable epoch-gap row must remain pending until the terminal read succeeds"
+    );
+
+    // Clear the transient read fault without bumping any housekeeping input.
+    let dv_before = ledger.data_version().unwrap();
+    let ew_before = engine_storage.write_count();
+    let nw_before = engine_storage.recovery_notice_write_count();
+    let rv_before = fixture.client.routing.version();
+    engine_storage
+        .execute_batch_for_test("DROP TABLE temp.cgka_groups;")
+        .unwrap();
+    assert_eq!(ledger.data_version().unwrap(), dv_before);
+    assert_eq!(engine_storage.write_count(), ew_before);
+    assert_eq!(engine_storage.recovery_notice_write_count(), nw_before);
+    assert_eq!(fixture.client.routing.version(), rv_before);
+
+    // The very next unchanged full Debt turn must retry the scan, read
+    // `cgka_groups` only once for the candidate (combined epoch + terminal
+    // lookup), retire the terminal group's durable row, and stamp settled.
+    {
+        let _cleanup = TraceCleanup {
+            storage: &engine_storage,
+        };
+        GROUP_RECORD_READS.store(0, Ordering::SeqCst);
+        engine_storage
+            .trace_queries_for_test(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(count_group_record_reads),
+            )
+            .unwrap();
+        serve_debt_turn(&host, &mut turns, &mut fixture.client).await;
+    }
+    assert_eq!(
+        GROUP_RECORD_READS.load(Ordering::SeqCst),
+        1,
+        "try_queue_epoch_gap_handoffs must inspect epoch and terminal state in one group_record lookup"
+    );
+    assert!(
+        ledger.pending_epoch_backfill_intents().unwrap().is_empty(),
+        "next unchanged full Debt turn must retry and retire the terminal group's epoch-gap row"
+    );
+    assert!(
+        host.last_housekeeping
+            .lock()
+            .unwrap()
+            .is_some_and(|hk| hk.ran_epoch_gap_handoffs),
+        "successful retry must stamp ran_epoch_gap_handoffs"
+    );
+
+    // Part 2: buffered `pending_recovery_arm_writes` candidate (no durable row
+    // in `account_recovery_epoch_gaps`). Previously, `group_is_terminal`
+    // swallowed the SQLite read error as `false` and stamped
+    // `ran_epoch_gap_handoffs = true`.
+    fixture
+        .client
+        .history_recovery
+        .state
+        .pending_recovery_arm_writes
+        .insert(fixture.group.clone(), stalled_epoch);
+    engine_storage
+        .execute_batch_for_test("CREATE TEMP TABLE cgka_groups (unread);")
+        .unwrap();
+
+    serve_debt_turn(&host, &mut turns, &mut fixture.client).await;
+    let failed_buffered_hk =
+        host.last_housekeeping.lock().unwrap().expect(
+            "full Debt turn with failed buffered-arm read still populates base housekeeping",
+        );
+    assert!(
+        !failed_buffered_hk.ran_epoch_gap_handoffs,
+        "failed cgka_groups read for buffered arm candidate must leave ran_epoch_gap_handoffs = false"
+    );
+    assert!(
+        fixture
+            .client
+            .history_recovery
+            .state
+            .pending_recovery_arm_writes
+            .contains_key(&fixture.group),
+        "buffered arm for unreadable terminal group must remain pending until retry"
+    );
+
+    let dv_before = ledger.data_version().unwrap();
+    let ew_before = engine_storage.write_count();
+    let nw_before = engine_storage.recovery_notice_write_count();
+    let rv_before = fixture.client.routing.version();
+    engine_storage
+        .execute_batch_for_test("DROP TABLE temp.cgka_groups;")
+        .unwrap();
+    assert_eq!(ledger.data_version().unwrap(), dv_before);
+    assert_eq!(engine_storage.write_count(), ew_before);
+    assert_eq!(engine_storage.recovery_notice_write_count(), nw_before);
+    assert_eq!(fixture.client.routing.version(), rv_before);
+
+    {
+        let _cleanup = TraceCleanup {
+            storage: &engine_storage,
+        };
+        GROUP_RECORD_READS.store(0, Ordering::SeqCst);
+        engine_storage
+            .trace_queries_for_test(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(count_group_record_reads),
+            )
+            .unwrap();
+        serve_debt_turn(&host, &mut turns, &mut fixture.client).await;
+    }
+    assert_eq!(
+        GROUP_RECORD_READS.load(Ordering::SeqCst),
+        1,
+        "retrying buffered arm candidate must perform one group_record lookup"
+    );
+    assert!(
+        fixture
+            .client
+            .history_recovery
+            .state
+            .pending_recovery_arm_writes
+            .is_empty(),
+        "next unchanged full Debt turn must retry and retire the buffered terminal arm"
+    );
+    assert!(
+        host.last_housekeeping
+            .lock()
+            .unwrap()
+            .is_some_and(|hk| hk.ran_epoch_gap_handoffs),
+        "successful retry of buffered terminal arm must stamp ran_epoch_gap_handoffs"
+    );
+}
+
 mod rejoin;

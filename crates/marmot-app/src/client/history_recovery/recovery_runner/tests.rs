@@ -9982,9 +9982,11 @@ async fn paused_blocked_staging_sleeps_until_a_covered_relay_next_owes() {
 }
 
 /// A relay that stopped answering still serves its group while it owes
-/// nothing, so what the group may release can change once it owes again. The
-/// cached fences last until that second, past what the relay already covers
-/// (mdk#4625).
+/// nothing, so what the group may release can change once it owes again when
+/// a sibling still owes capture debt. The cached fences last until that
+/// second, past what the relay already covers (mdk#4625); once every capture
+/// is covered, a caught-up group with a `left` tail-less relay arms no 1 Hz
+/// fence expiration (mdk#5328).
 // Single-thread runtime is sufficient: drives an in-memory `TestHost` and fake `Clock`.
 #[tokio::test]
 async fn paused_fences_last_until_an_unreachable_relay_next_owes() {
@@ -9992,26 +9994,58 @@ async fn paused_fences_last_until_an_unreachable_relay_next_owes() {
     let route = group(77);
     let policy = test_policy();
     account.goal(&route, t0 - HOUR);
+    account
+        .app
+        .set_recovery_unit_fences(&route, OTHER_RELAY, &[range(t0 - 60, t0)])
+        .unwrap();
+    account
+        .app
+        .begin_recovery_unit_attempt(&route, OTHER_RELAY, None, t0)
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(&route, OTHER_RELAY, Outcome::NoProgress, &policy.unit, t0)
+        .unwrap();
     account.swept(&route, RELAY, &[], t0 - HOUR, t0 + 600);
     account
         .app
         .settle_recovery_unit(&route, RELAY, Outcome::Unreachable, &policy.unit, t0)
         .unwrap();
     let relay = ModelRelay::new(RELAY, caps(500, true)).build();
-    let host = account.single_host(&clock, &route, &relay);
+    let other = ModelRelay::new(OTHER_RELAY, caps(500, true)).build();
+    let host = account.paired_host(&clock, &route, &relay, &other);
     host.track_live_fences.store(true, Ordering::SeqCst);
+    let (mut runner, handle) = runner(&host, policy);
+    handle.set_paused(true);
+
+    idle(runner.step().await);
+    assert!(host.pushed_fences.lock().unwrap().is_empty());
+    assert_eq!(host.next_fence_expiration(), Some(t0 + 601));
+
+    clock.advance_to(t0 + 601);
+    idle(runner.step().await);
+    assert_eq!(host.pushed_fences.lock().unwrap().len(), 1);
+    assert_eq!(host.next_fence_expiration(), None);
+
+    // Once the capture is covered too, a caught-up group with an unreachable
+    // tail-less relay and a covered LiveCount capture must not arm `now + 1`.
+    let now = clock.now();
+    account.swept(&route, OTHER_RELAY, &[], t0 - HOUR, now);
+    account.swept(&route, RELAY, &[], t0 - HOUR, now);
     host.set_counts(vec![LiveCount {
         routes: vec![route.clone()],
         relay: RELAY.to_owned(),
         since: t0,
         oldest_seen: Some(t0 + 300),
     }]);
-    let (mut runner, handle) = runner(&host, policy);
-    handle.set_paused(true);
-
     idle(runner.step().await);
-    assert_eq!(host.next_fence_expiration(), Some(t0 + 601));
-    assert_eq!(relay.requests(), 0, "a paused runner fetches nothing");
+    assert!(host.pushed_fences.lock().unwrap().is_empty());
+    assert_eq!(host.next_fence_expiration(), None);
+    assert_eq!(
+        relay.requests() + other.requests(),
+        0,
+        "a paused runner fetches nothing"
+    );
 }
 
 /// An account can start or reconnect paused before it has any route. Its

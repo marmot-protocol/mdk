@@ -1360,3 +1360,681 @@ async fn explicit_download_returns_bytes_before_an_unrelated_chat_hydrates() {
     runtime.shutdown_and_close().await.unwrap();
     assert!(acquired.expect("explicit download waited for relay activation") > 0);
 }
+
+/// `serve_runner_turn` leaves `maintenance_due_dirty` untouched on
+/// `Bookkeeping`, `Begin`, and unchanged `Debt` turns (which write only runner
+/// ledger tables), while marking `maintenance_due_dirty = true` on `Admit`
+/// turns and on `Debt` turns that mutate recovery obligations or copies
+/// (mdk#5328).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_runner_turn_dirties_maintenance_due_only_on_admit_or_obligation_change() {
+    let relay = crate::tests::limited_relay::app_relay().await;
+    let url = relay.url().await.to_string();
+    let canonical_url = transport_nostr::canonical_relay(&url);
+    let clock = crate::ManualSessionClock::from_system_now();
+    let dir = tempfile::tempdir().unwrap();
+    let account = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let config = crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    let app = MarmotApp::with_relay_and_config(dir.path(), url.clone(), config)
+        .with_unvouched_relay_replies_for_test()
+        .with_session_clock_for_test(clock.clone());
+    let mut client = app.client(&account.label).await.unwrap();
+    let group = client
+        .create_group_with_options(
+            "runner-maintenance-due",
+            &[],
+            AppCreateGroupOptions {
+                relays: Some(vec![url]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    client.sync().await.unwrap();
+    let route = client
+        .recovery_runner_routes()
+        .into_iter()
+        .find(|entry| entry.group_id.as_deref() == Some(group.as_slice()))
+        .expect("group route")
+        .route;
+    let account_storage = app.account_storage(&account.label).unwrap();
+    let ledger = account_storage.app_storage();
+    let (events, _rx) = RuntimeEventSender::channel(16);
+    let (mut runner, mut turns) = client.build_recovery_runner_for_test().await;
+
+    async fn drive_pass(
+        runner: &mut crate::client::history_recovery::recovery_runner::RecoveryRunner<
+            crate::client::history_recovery::recovery_runner::host::AccountRunnerHost,
+        >,
+        turns: &mut tokio::sync::mpsc::Receiver<RunnerTurn>,
+        client: &mut AppClient,
+        events: &RuntimeEventSender,
+        account_id_hex: &str,
+        account_label: &str,
+        mut on_turn: impl FnMut(RunnerTurnKind, bool),
+    ) -> crate::client::history_recovery::recovery_runner::PassReport {
+        let pass = runner.run_pass(Duration::from_secs(10));
+        tokio::pin!(pass);
+        loop {
+            tokio::select! {
+                biased;
+                report = &mut pass => break report,
+                Some(turn) = turns.recv() => {
+                    let kind = turn.kind();
+                    let mut dirty = false;
+                    serve_runner_turn(
+                        turn,
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                        &mut dirty,
+                    )
+                    .await;
+                    on_turn(kind, dirty);
+                }
+            }
+        }
+    }
+
+    // Settle initial first-copy bookkeeping before asserting steady-state turns.
+    let _ = drive_pass(
+        &mut runner,
+        &mut turns,
+        &mut client,
+        &events,
+        &account.account_id_hex,
+        &account.label,
+        |_, _| {},
+    )
+    .await;
+
+    // 1. Empty-window sweep exercises `Debt`, `Begin`, and `Bookkeeping` turns
+    //    without touching session maintenance inputs: none may dirty
+    //    `maintenance_due_dirty`.
+    ledger
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&route),
+            clock.wall_secs().saturating_sub(HOUR),
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    let mut seen = Vec::new();
+    let report = drive_pass(
+        &mut runner,
+        &mut turns,
+        &mut client,
+        &events,
+        &account.account_id_hex,
+        &account.label,
+        |kind, dirty| {
+            assert!(
+                !dirty,
+                "ledger-only {kind:?} turn must not dirty maintenance_due_dirty"
+            );
+            seen.push(kind);
+        },
+    )
+    .await;
+    assert!(
+        report.quanta >= 1,
+        "pass must run at least one sweep quantum"
+    );
+    assert!(seen.contains(&RunnerTurnKind::Debt));
+    assert!(seen.contains(&RunnerTurnKind::Begin));
+    assert!(seen.contains(&RunnerTurnKind::Bookkeeping));
+    assert!(!seen.contains(&RunnerTurnKind::Admit));
+
+    // 2. Sweeping a window carrying an unseen event stages (`Bookkeeping`: clean)
+    //    and admits (`Admit`: dirties `maintenance_due_dirty`).
+    client.send(&group, b"hello").await.unwrap();
+    // Forget the locally-recorded seen id in both SQLite and `client`'s
+    // in-memory receipt index so the sweep stages, admits, re-persists
+    // `seen_events`, and settles the staged row without holding the group.
+    ledger
+        .execute_batch_for_test("DELETE FROM seen_events;")
+        .unwrap();
+    client.state.seen_events.clear();
+    client.seen_events_index = std::iter::empty::<String>().collect();
+    client.pending_seen_event_count = 0;
+    clock.advance_secs(5);
+    ledger
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&route),
+            clock.wall_secs().saturating_sub(60),
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    let mut saw_admit = false;
+    let _ = drive_pass(
+        &mut runner,
+        &mut turns,
+        &mut client,
+        &events,
+        &account.account_id_hex,
+        &account.label,
+        |kind, dirty| match kind {
+            RunnerTurnKind::Admit => {
+                assert!(dirty, "Admit turn must dirty maintenance_due_dirty");
+                saw_admit = true;
+            }
+            RunnerTurnKind::Bookkeeping | RunnerTurnKind::Begin | RunnerTurnKind::Debt => {
+                assert!(
+                    !dirty,
+                    "non-Admit {kind:?} turn without notice/copy mutation must stay clean"
+                );
+            }
+        },
+    )
+    .await;
+    assert!(
+        saw_admit,
+        "sweep of published message must execute an Admit turn"
+    );
+    assert_eq!(
+        ledger.staged_recovery_total().unwrap().events,
+        0,
+        "admitted event must settle out of staging cleanly"
+    );
+
+    // 3. A `Debt` turn that parks an epoch gap in `account_recovery_epoch_gaps`
+    //    bumps `recovery_notice_write_count` and dirties `maintenance_due_dirty`.
+    let epoch = account_storage.get_group(&group).unwrap().epoch.0;
+    let visit_until = clock.wall_secs();
+    ledger
+        .record_recovery_coverage(
+            &[storage_sqlite::RecoveryCoverageSlice {
+                route: &route,
+                relay: &canonical_url,
+                since_seconds: 0,
+                until_seconds: visit_until,
+                proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+            }],
+            visit_until,
+        )
+        .unwrap();
+    ledger
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group.as_slice()),
+            stalled_epoch: epoch,
+        }])
+        .unwrap();
+    let break_after =
+        crate::client::history_recovery::recovery_runner::RecoveryRunnerPolicy::default()
+            .unit
+            .break_after_no_progress;
+    ledger
+        .execute_batch_for_test(&format!(
+            "UPDATE account_recovery_epoch_gaps
+             SET in_progress = 1, visits = {break_after}, visit_until_seconds = {visit_until},
+                 next_retry_at_seconds = 0, exhausted = 0, parked_at_ms = NULL;"
+        ))
+        .unwrap();
+    let mut debt_dirtied = false;
+    let _ = drive_pass(
+        &mut runner,
+        &mut turns,
+        &mut client,
+        &events,
+        &account.account_id_hex,
+        &account.label,
+        |kind, dirty| {
+            if kind == RunnerTurnKind::Debt && dirty {
+                debt_dirtied = true;
+            }
+        },
+    )
+    .await;
+    assert!(
+        debt_dirtied,
+        "Debt turn parking an epoch gap must dirty maintenance_due_dirty"
+    );
+    assert!(
+        !ledger.recovery_given_up_epoch_gaps().unwrap().is_empty(),
+        "epoch gap must be parked after final visit settles"
+    );
+}
+
+/// A `Debt` turn on a managed worker can queue an epoch-gap handoff without
+/// writing a recovery notice, leaving `maintenance_due_dirty` clean when
+/// `serve_runner_turn` finishes. When convergence scheduling then completes
+/// that handoff and writes a replacement epoch gap, the client must signal the
+/// worker so `adopt_schedule_signals` dirties `maintenance_due_dirty` and the
+/// worker recalculates a previously clean maintenance schedule instead of
+/// keeping the stale earlier deadline (mdk#5328).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_epoch_handoff_from_debt_turn_signals_maintenance_due_recalculation() {
+    use cgka_traits::engine::SendIntent;
+    use cgka_traits::ingest::{DeferralLineage, IngestOutcome};
+    use cgka_traits::storage::MaintenanceStorage as _;
+    use cgka_traits::{
+        MaintenanceObligation, MaintenancePhase, MaintenanceTrigger, MessageId, Timestamp,
+        TransportDelivery, TransportDeliveryPlane, TransportDeliverySource,
+    };
+    use transport_nostr_peeler::{KIND_MARMOT_GROUP_MESSAGE, NostrTransportEvent};
+
+    fn delivery_for(
+        client: &AppClient,
+        event: &NostrTransportEvent,
+        plane: TransportDeliveryPlane,
+    ) -> TransportDelivery {
+        TransportDelivery {
+            account_id: client.runtime.session().self_id(),
+            group_id_hint: None,
+            message: event.to_transport_message().unwrap(),
+            received_at: Timestamp(client.wall_now_seconds()),
+            source: TransportDeliverySource {
+                transport: cgka_traits::transport::TransportSource("nostr".into()),
+                plane,
+                endpoint: None,
+                subscription_id: None,
+                wire: None,
+            },
+        }
+    }
+
+    let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice_account = home.create_account("alice").unwrap();
+    let bob_account = home.create_account("bob").unwrap();
+    let clock = crate::ManualSessionClock::from_system_now();
+    let config = crate::MarmotAppConfig::white_noise()
+        .with_device_groups(false)
+        .with_dev_settlement_quiescence_ms(0)
+        .with_dev_scheduled_convergence_delay_ms(0);
+    let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
+        .with_test_relay_client(relay.clone())
+        .with_session_clock_for_test(clock.clone());
+    crate::tests::remember_test_member_inbox(
+        &app,
+        &bob_account.account_id_hex,
+        "wss://relay.example",
+    );
+
+    let mut bob = app.client("bob").await.unwrap();
+    bob.publish_key_package().await.unwrap();
+    let mut alice = app.client("alice").await.unwrap();
+    let group = alice
+        .create_group("deferred-handoff-due", &[&bob_account.account_id_hex])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let welcome = relay
+        .attempted_events()
+        .into_iter()
+        .find(|event| {
+            event.kind == 1059
+                && event.tags.iter().any(|tag| {
+                    tag.first().is_some_and(|value| value == "p")
+                        && tag.get(1) == Some(&bob_account.account_id_hex)
+                })
+        })
+        .expect("Bob's founding Welcome");
+    bob.ingest_received_delivery(delivery_for(
+        &bob,
+        &welcome,
+        TransportDeliveryPlane::AccountInbox,
+    ))
+    .await
+    .unwrap();
+    bob.sync().await.unwrap();
+    bob.accept_group_invite(&group).unwrap();
+    // Settle initial account maintenance (such as relay-list replication) so
+    // only our synthetic Retry obligation and epoch-gap hold drive `try_maintenance_due`.
+    alice.run_due_maintenance().await.unwrap();
+
+    // Managed-worker mode: reopen Alice via `local_client_with_relay_plane`
+    // (the exact constructor used by account workers, leaving `RunnerSeat::Absent`)
+    // so her `Debt` turn queues the handoff without running `check_direct_epoch_handoffs`.
+    drop(alice);
+    let mut alice = app
+        .local_client_with_relay_plane("alice", &app.inner.relay_plane, None)
+        .await
+        .unwrap();
+    alice.prepare_transport().await.unwrap();
+    assert!(
+        !alice.has_in_place_recovery_runner(),
+        "test must exercise the managed-worker path without an in-place runner"
+    );
+
+    let account_storage = app.account_storage("alice").unwrap();
+    let ledger = account_storage.app_storage();
+    let canonical_relay = transport_nostr::canonical_relay("wss://relay.example");
+    let route = alice
+        .recovery_runner_routes()
+        .into_iter()
+        .find(|entry| entry.group_id.as_deref() == Some(group.as_slice()))
+        .expect("group route")
+        .route;
+    let now_wall = alice.wall_now_seconds();
+    for covered in [&route, &TransportReconciliationRoute::Inbox] {
+        ledger
+            .record_recovery_coverage(
+                &[storage_sqlite::RecoveryCoverageSlice {
+                    route: covered,
+                    relay: &canonical_relay,
+                    since_seconds: 0,
+                    until_seconds: now_wall,
+                    proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+                }],
+                now_wall,
+            )
+            .unwrap();
+    }
+
+    let (events, _rx) = RuntimeEventSender::channel(16);
+    let (mut runner, mut turns) = alice.build_recovery_runner_for_test().await;
+
+    async fn run_one_step(
+        runner: &mut crate::client::history_recovery::recovery_runner::RecoveryRunner<
+            crate::client::history_recovery::recovery_runner::host::AccountRunnerHost,
+        >,
+        turns: &mut tokio::sync::mpsc::Receiver<RunnerTurn>,
+        client: &mut AppClient,
+        events: &RuntimeEventSender,
+        account_id_hex: &str,
+        account_label: &str,
+        maintenance_due_dirty: &mut bool,
+    ) -> Vec<RunnerTurnKind> {
+        let mut kinds = Vec::new();
+        let step = runner.step();
+        tokio::pin!(step);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut step => break kinds,
+                Some(turn) = turns.recv() => {
+                    kinds.push(turn.kind());
+                    serve_runner_turn(
+                        turn,
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                        maintenance_due_dirty,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    // Warm up initial first-copy settlement so the later `Debt` turn writes
+    // nothing to `account_recovery_copies`.
+    let mut warmup_dirty = false;
+    let _ = run_one_step(
+        &mut runner,
+        &mut turns,
+        &mut alice,
+        &events,
+        &alice_account.account_id_hex,
+        &alice_account.label,
+        &mut warmup_dirty,
+    )
+    .await;
+
+    // Bob advances twice (commit1: old -> old+1, commit2: old+1 -> old+2) and
+    // speaks at old+2. Alice retains those old+2 messages while at `old_epoch`,
+    // then advances partially to `old_epoch + 1` via `commit1`.
+    let old_epoch = alice.runtime.group_record(&group).unwrap().epoch.0;
+    let c1_cursor = relay.attempted_events().len();
+    bob.runtime
+        .send(SendIntent::SelfUpdate {
+            group_id: group.clone(),
+        })
+        .await
+        .unwrap();
+    let commit1 = relay
+        .attempted_events()
+        .into_iter()
+        .skip(c1_cursor)
+        .find(|event| event.kind == KIND_MARMOT_GROUP_MESSAGE)
+        .expect("Bob's commit1");
+
+    bob.runtime
+        .send(SendIntent::SelfUpdate {
+            group_id: group.clone(),
+        })
+        .await
+        .unwrap();
+    let msg_cursor = relay.attempted_events().len();
+    let threshold = alice.history_recovery.test_state().epoch_stall.threshold();
+    for index in 0..threshold {
+        bob.send(&group, format!("deferred-{index}").as_bytes())
+            .await
+            .unwrap();
+    }
+    for event in relay
+        .attempted_events()
+        .into_iter()
+        .skip(msg_cursor)
+        .filter(|event| event.kind == KIND_MARMOT_GROUP_MESSAGE)
+    {
+        let delivery = delivery_for(&alice, &event, TransportDeliveryPlane::Group);
+        assert!(matches!(
+            alice
+                .runtime
+                .ingest_delivery(&delivery)
+                .await
+                .unwrap()
+                .outcome,
+            IngestOutcome::TransportDeferred { .. }
+        ));
+    }
+    let evidence = alice
+        .runtime
+        .deferred_stall_evidence(&group, threshold)
+        .unwrap();
+    assert_eq!(evidence.rows.len(), threshold);
+    assert_eq!(evidence.lineage, DeferralLineage::Uncontested);
+
+    let commit1_delivery = delivery_for(&alice, &commit1, TransportDeliveryPlane::Group);
+    let _ = alice
+        .runtime
+        .ingest_delivery(&commit1_delivery)
+        .await
+        .unwrap();
+    alice.runtime.advance_convergence(&group).await.unwrap();
+    while alice.runtime.deferred_peel_cutoff_delay_ms(&group).unwrap() == Some(0) {
+        alice.runtime.advance_convergence(&group).await.unwrap();
+    }
+    let advanced_epoch = alice.runtime.group_record(&group).unwrap().epoch.0;
+    assert_eq!(advanced_epoch, old_epoch + 1);
+    assert_eq!(
+        alice
+            .runtime
+            .deferred_stall_evidence_since(&group, EpochId(old_epoch), threshold)
+            .unwrap()
+            .rows
+            .len(),
+        threshold,
+        "deferred old+2 rows must remain retained after peeling at advanced_epoch"
+    );
+
+    // Settle baseline startup maintenance checks (component migration,
+    // KeyPackage lifecycle) so only the obligation we add below drives
+    // `retry_while_owed`.
+    alice.run_due_maintenance().await.unwrap();
+    assert!(
+        !alice.try_maintenance_due().unwrap().retry_while_owed,
+        "baseline maintenance must be quiescent before inserting the self-update obligation"
+    );
+
+    // Seed the superseded epoch gap at `old_epoch` with a future retry so the
+    // `Debt` turn queues the handoff without running an epoch-gap visit or
+    // writing to `account_recovery_epoch_gaps`. Because `old_epoch < advanced_epoch`,
+    // `epoch_gap_hold_ends()` does NOT hold the group yet.
+    ledger
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group.as_slice()),
+            stalled_epoch: old_epoch,
+        }])
+        .unwrap();
+    ledger
+        .execute_batch_for_test(&format!(
+            "UPDATE account_recovery_epoch_gaps SET next_retry_at_seconds = {};",
+            now_wall + HOUR
+        ))
+        .unwrap();
+
+    // Persist an open `Retry`-phase self-update obligation on `group`. Without
+    // a matching-epoch gap hold, `try_maintenance_due()` marks maintenance owed
+    // every 15 s (`retry_while_owed == true`).
+    account_storage
+        .put_maintenance_obligation(&MaintenanceObligation {
+            id: MessageId::new([0x5a_u8; 32]),
+            group_id: group.clone(),
+            trigger: MaintenanceTrigger::Periodic,
+            phase: MaintenancePhase::Retry,
+            created_at: Timestamp(now_wall),
+            operational_target_at: None,
+            overdue: false,
+            eose_deadline_at: None,
+            grace_until: None,
+            quiet_since: None,
+            own_leaf_baseline_hash: None,
+            sampled_jitter_ms: 0,
+            not_before: None,
+            attempt_count: 1,
+            semantic_rearm_count: 0,
+            last_failure_code: None,
+        })
+        .unwrap();
+
+    alice.maintenance_due_dirty_from_client = false;
+    let _ = alice.take_pending_convergence_groups();
+    assert!(
+        alice.epoch_gap_hold_ends().unwrap().held.is_empty(),
+        "superseded old_epoch gap must not hold maintenance at advanced_epoch"
+    );
+
+    // Establish a previously clean maintenance schedule aiming at the earlier
+    // 15 s retry deadline.
+    let now_instant = TokioInstant::now();
+    let maintenance_last_run = Some(MaintenanceRun {
+        wall: now_wall,
+        at: now_instant,
+    });
+    let due_before = alice.try_maintenance_due().unwrap();
+    assert!(
+        due_before.retry_while_owed,
+        "unheld Retry obligation must make maintenance owed at the earlier 15 s deadline"
+    );
+    let plan_before = maintenance_plan(due_before, maintenance_last_run, now_wall, now_instant);
+    let mut sched = schedule::Schedule::opened();
+    sched.ran(schedule::Job::SessionMaintenance, false, now_instant);
+    sched.reschedule(
+        schedule::Job::SessionMaintenance,
+        plan_before.at,
+        plan_before.wall,
+    );
+    let before_next_at = sched
+        .next_for_job_at(schedule::Job::SessionMaintenance, now_instant, now_wall)
+        .expect("initial clean schedule must arm SessionMaintenance");
+    let mut maintenance_due_dirty = false;
+
+    // 1. Run a `Debt` turn through `serve_runner_turn`: it queues the epoch-gap
+    //    handoff without writing a notice, leaving `maintenance_due_dirty` clean.
+    let kinds = run_one_step(
+        &mut runner,
+        &mut turns,
+        &mut alice,
+        &events,
+        &alice_account.account_id_hex,
+        &alice_account.label,
+        &mut maintenance_due_dirty,
+    )
+    .await;
+    assert!(
+        kinds.contains(&RunnerTurnKind::Debt),
+        "runner step must execute a Debt turn"
+    );
+    assert!(
+        !maintenance_due_dirty,
+        "Debt turn that only queues a handoff without writing a notice leaves maintenance_due_dirty clean"
+    );
+    assert!(
+        alice
+            .history_recovery
+            .test_state()
+            .pending_epoch_handoffs
+            .contains_key(&group),
+        "Debt turn must queue the deferred epoch-gap handoff"
+    );
+
+    // 2. Convergence scheduling finishes the handoff, writes the replacement
+    //    epoch gap at `advanced_epoch`, and signals `maintenance_due_dirty_from_client`.
+    let mut scheduled_convergence = ScheduledConvergence::new(Duration::ZERO);
+    schedule_pending_convergence_groups(&mut scheduled_convergence, &mut alice);
+    assert!(
+        !alice
+            .history_recovery
+            .test_state()
+            .pending_epoch_handoffs
+            .contains_key(&group),
+        "convergence scheduling must finish the queued epoch-gap handoff"
+    );
+    let replacement = ledger
+        .recovery_epoch_gap(group.as_slice())
+        .unwrap()
+        .expect("replacement epoch gap must be written");
+    assert_eq!(
+        replacement.stalled_epoch, advanced_epoch,
+        "replacement gap must be armed at advanced_epoch"
+    );
+    assert!(
+        alice.maintenance_due_dirty_from_client,
+        "writing the replacement gap must signal the worker via maintenance_due_dirty_from_client"
+    );
+
+    // 3. `adopt_schedule_signals` turns the previously clean schedule dirty,
+    //    and recalculating `try_maintenance_due` replaces the stale earlier
+    //    15 s deadline with the held deadline.
+    adopt_schedule_signals(
+        &mut sched,
+        &mut alice,
+        &mut maintenance_due_dirty,
+        now_instant,
+    );
+    assert!(
+        maintenance_due_dirty,
+        "adopt_schedule_signals must dirty the previously clean maintenance schedule"
+    );
+    assert!(!alice.maintenance_due_dirty_from_client);
+
+    let held_after = alice.epoch_gap_hold_ends().unwrap().held;
+    assert!(
+        held_after.iter().any(|(gid, _)| gid == &group),
+        "replacement gap at advanced_epoch must now hold the group's self-update"
+    );
+    let due_after = alice.try_maintenance_due().unwrap();
+    assert!(
+        !due_after.retry_while_owed,
+        "held Retry obligation must no longer retry every 15 s"
+    );
+    let plan_after = maintenance_plan(due_after, maintenance_last_run, now_wall, now_instant);
+    sched.reschedule(
+        schedule::Job::SessionMaintenance,
+        plan_after.at,
+        plan_after.wall,
+    );
+    let after_next_at = sched
+        .next_for_job_at(schedule::Job::SessionMaintenance, now_instant, now_wall)
+        .expect("recalculated schedule must arm SessionMaintenance");
+    assert!(
+        after_next_at > before_next_at,
+        "recalculated schedule must move off the stale earlier deadline ({after_next_at:?} vs {before_next_at:?})"
+    );
+    assert!(
+        plan_after.planned_wall.unwrap() > plan_before.planned_wall.unwrap(),
+        "recalculated planned_wall must move later than the stale earlier deadline ({:?} vs {:?})",
+        plan_after.planned_wall,
+        plan_before.planned_wall
+    );
+}

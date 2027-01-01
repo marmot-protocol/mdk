@@ -10427,14 +10427,25 @@ fn publish_settled_invitations(
     }
 }
 
-/// Serve one recovery runner turn and apply the narrowest `ReadState` dirty
-/// mark that covers what the turn can write (mdk#3941):
-/// - `Bookkeeping` / `Begin`: touch only runner ledger tables, never `ReadState`.
+fn recovery_notice_writes(client: &AppClient) -> Option<u64> {
+    (!client.engine_storage.is_closed())
+        .then(|| client.engine_storage.recovery_notice_write_count())
+}
+
+/// Serve one recovery runner turn and apply the narrowest `ReadState` and
+/// `maintenance_due_dirty` marks that cover what the turn can write
+/// (mdk#3941, mdk#5328):
+/// - `Bookkeeping` / `Begin`: touch only runner ledger tables, never `ReadState`
+///   or session maintenance inputs.
 /// - `Debt`: may touch `account_recovery_epoch_gaps` or `account_recovery_copies`,
-///   so mark recovery inputs and announce any settled rejoin copies.
+///   so mark recovery inputs, announce any settled rejoin copies, and dirty
+///   `maintenance_due_dirty` only when recovery notice/copy inputs moved (or
+///   could not be read).
 /// - `Admit`: ingests deliveries through `note_effects_for_read_state` (opening
 ///   a full unit on non-plain/structural effects or errors), with a group
-///   recheck covering the rest, matching native admission.
+///   recheck covering the rest, matching native admission, and dirties
+///   `maintenance_due_dirty` because admitted frames can open or settle
+///   session obligations.
 async fn serve_runner_turn(
     turn: RunnerTurn,
     client: &mut AppClient,
@@ -10443,20 +10454,29 @@ async fn serve_runner_turn(
     account_label: &str,
     maintenance_due_dirty: &mut bool,
 ) {
-    // A recovery turn can change what session maintenance owes.
-    *maintenance_due_dirty = true;
     let kind = turn.kind();
+    let notice_writes_before = (kind == RunnerTurnKind::Debt)
+        .then(|| recovery_notice_writes(client))
+        .flatten();
     turn.serve(client).await;
     match kind {
         RunnerTurnKind::Bookkeeping | RunnerTurnKind::Begin => {}
         RunnerTurnKind::Debt => {
             client.mark_read_state_recovery();
-            publish_settled_recovery_copies(
+            let settled_copy = publish_settled_recovery_copies(
                 client,
                 WorkerEvents::new(events, account_id_hex, account_label),
             );
+            let notice_writes_after = recovery_notice_writes(client);
+            if settled_copy
+                || notice_writes_before.is_none()
+                || notice_writes_after != notice_writes_before
+            {
+                *maintenance_due_dirty = true;
+            }
         }
         RunnerTurnKind::Admit => {
+            *maintenance_due_dirty = true;
             client.mark_read_state_recheck();
         }
     }
@@ -10467,9 +10487,12 @@ async fn serve_runner_turn(
 /// 11), so it publishes account-level changes even when what is catching up
 /// stayed the same. A notice change announces `HistoryNoticesChanged` and
 /// `RecoveryStatusChanged`; an unchanged one announces nothing.
-fn publish_settled_recovery_copies(client: &mut AppClient, publish: WorkerEvents<'_>) {
+fn publish_settled_recovery_copies(client: &mut AppClient, publish: WorkerEvents<'_>) -> bool {
     if client.history_recovery.take_recovery_copy_settled() {
         publish.account_changes(client);
+        true
+    } else {
+        false
     }
 }
 
