@@ -20,7 +20,7 @@ use super::*;
 use cgka_engine::ManualConvergenceClock;
 use cgka_traits::app_components::{
     AccountEntryV1, DEVICE_ROSTER_COMPONENT_ID, DeviceEntryV1, DeviceRosterOperationV1,
-    DeviceRosterUpdateV1, DeviceRosterV1, DeviceSlotId, DeviceStatusV1, NOSTR_ROUTING_COMPONENT_ID,
+    DeviceRosterUpdateV1, DeviceRosterV1, DeviceSlotId, NOSTR_ROUTING_COMPONENT_ID,
     RejectedSlotReasonV1, RejectedSlotV1, decode_device_roster_v1, encode_device_roster_update_v1,
     encode_device_roster_v1,
 };
@@ -1171,6 +1171,56 @@ fn roster_bytes_are_unknown_data_in_other_groups() {
     );
 }
 
+/// device-roster-v1.md reserves `moved`: a sender neither changes an entry to
+/// it nor adds one with it, whichever send carries the roster.
+#[test]
+fn no_send_sets_a_device_to_moved() {
+    use cgka_traits::app_components::DeviceStatusV1;
+    let mut phone = roster_device(b"alice");
+    let mut laptop = roster_device(b"alice");
+    let gid = found_device_group(
+        &mut phone,
+        &roster(&[(1, "Phone"), (2, "Laptop")]),
+        &mut [&mut laptop],
+    );
+    let before = roster_of(&phone, &gid);
+    let expected = before.devices[&slot(1)].clone();
+    let moved = DeviceEntryV1 {
+        status: DeviceStatusV1::Moved,
+        ..expected.clone()
+    };
+    for intent in [
+        SendIntent::ReplaceDeviceEntry {
+            group_id: gid.clone(),
+            slot: slot(1),
+            expected: Box::new(expected),
+            entry: Box::new(moved.clone()),
+        },
+        roster_update(
+            &gid,
+            vec![DeviceRosterOperationV1::SetDevice(slot(1), moved.clone())],
+        ),
+        roster_update(
+            &gid,
+            vec![DeviceRosterOperationV1::SetDevice(
+                slot(3),
+                DeviceEntryV1 {
+                    tag_signature_key: None,
+                    ..moved
+                },
+            )],
+        ),
+    ] {
+        let error = phone.engine.send(intent).expect_err("moved is never sent");
+        assert!(error.to_string().contains("never set to moved"), "{error}");
+        assert_eq!(roster_of(&phone, &gid), before);
+    }
+    // Nothing stays staged: the next change goes out.
+    let rename = replace(&phone, &gid, 1, "Renamed");
+    let commit = send_commit(&mut phone, rename, &gid);
+    assert_accepted(&mut laptop, &commit, &gid);
+}
+
 /// `device` renames the entry of slot `n` to `label`, computed from the entry
 /// it reads now.
 fn replace(device: &Device, gid: &GroupId, n: u8, label: &str) -> SendIntent {
@@ -1402,59 +1452,6 @@ fn a_superseded_device_entry_replacement_is_reissued_when_the_winner_left_its_en
     let devices = roster_of(&loser, &gid).devices;
     assert_eq!(devices[&slot(1)].label, "By phone");
     assert_eq!(devices[&slot(2)].label, "By laptop");
-}
-
-/// A moved-status Commit retains and reissues its full-entry CAS through
-/// the same native supersession owner as other roster replacements.
-#[test]
-fn a_superseded_moved_status_is_reissued_when_its_old_entry_is_unchanged() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop();
-    super::device_tag::hold_slot(&phone, slot(1));
-    super::device_tag::hold_slot(&laptop, slot(2));
-    phone
-        .engine
-        .set_device_tag_group(Some(gid.clone()))
-        .unwrap();
-    laptop
-        .engine
-        .set_device_tag_group(Some(gid.clone()))
-        .unwrap();
-    super::device_tag::set_own_key(&mut phone, slot(1), &gid, &mut [&mut laptop]);
-    super::device_tag::set_own_key(&mut laptop, slot(2), &gid, &mut [&mut phone]);
-    let before = roster_of(&phone, &gid);
-    assert_eq!(before, roster_of(&laptop, &gid));
-    for (device, own_slot) in [(&phone, slot(1)), (&laptop, slot(2))] {
-        assert_eq!(
-            before.devices[&own_slot].tag_signature_key,
-            Some(device.engine.own_signature_key()),
-            "the real moved-status send has its own authenticated roster key"
-        );
-    }
-    let moved = |device: &Device, group_id: &GroupId, own_slot| SendIntent::MarkDeviceGroupMoved {
-        group_id: group_id.clone(),
-        slot: own_slot,
-        expected: Box::new(roster_of(device, group_id).devices[&own_slot].clone()),
-    };
-    let (mut loser, _winner, gid, report) = race_prepared_roster_commits(
-        phone,
-        laptop,
-        gid,
-        |device, group_id| moved(device, group_id, slot(1)),
-        |device, group_id| moved(device, group_id, slot(2)),
-    );
-    assert_eq!(report.kind, SupersededIntentKind::AppComponents);
-    assert_eq!(report.outcome, SupersededIntentOutcome::Reissued);
-    let queued = queued_intents(&loser, &gid);
-    let [intent] = queued.as_slice() else {
-        panic!("the lost status is queued exactly once: {queued:?}")
-    };
-    assert!(matches!(intent, SendIntent::MarkDeviceGroupMoved { .. }));
-    publish_reissued(&mut loser, &gid, "the reissued moved status is prepared");
-    let mut expected = before;
-    for entry in expected.devices.values_mut() {
-        entry.status = DeviceStatusV1::Moved;
-    }
-    assert_eq!(roster_of(&loser, &gid), expected);
 }
 
 /// A superseded replacement whose entry the winning branch changed is a

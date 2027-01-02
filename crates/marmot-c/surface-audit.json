@@ -74,7 +74,7 @@
     "crates/marmot-uniffi/src/conversions/group.rs": "97c53d4d8556b4f471f0caf63f87c7b1fcdd110655a4449247a74ef87e6e19e7",
     "crates/marmot-uniffi/src/conversions/history_import.rs": "1289ed91e06dbd5046d08e006863da60fbd47477008b6544106de66117ce7e2c",
     "crates/marmot-uniffi/src/conversions/history_notice.rs": "c78dd0b65bb2e30c6fef689b7cd682a00cc925107e9f8f2fa0c96971dbb74574",
-    "crates/marmot-uniffi/src/conversions/linked_device.rs": "a29adfd37254eb82d2f3a48bf9bdcb615b026046229179d55ebf44174e849640",
+    "crates/marmot-uniffi/src/conversions/linked_device.rs": "f39f6687ef3bdf5441ec107d1b791bf7d92bcecf35ccaa49e1cbecf20db6a1a8",
     "crates/marmot-uniffi/src/conversions/maintenance.rs": "b343af57d02971dad4675a7f6a5069b2131e0cba1d3462201629ed8b49ff821a",
     "crates/marmot-uniffi/src/conversions/media.rs": "6aeb29845b16eb6a7e106eb7d9db5f8a8f5e5d1abc2755bb6f6b563cd7b462c0",
     "crates/marmot-uniffi/src/conversions/message.rs": "d6dd31d6c363a2fa7244b65285555c27ad3938a6a3c5be5f64ea23de4266f9a5",

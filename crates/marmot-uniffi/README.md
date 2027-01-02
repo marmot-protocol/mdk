@@ -2202,10 +2202,18 @@ not remove or link a device. A later confirmed link or selected departure ends t
 `overridden_rejection_slots` were already devices in the destination, so that destination entry took precedence over
 an old rejection. Moves carry rejected slots with their original ages, never rejected KeyPackages.
 
-`LinkedDeviceStatusFfi::Moved` is the old group's own status for a moving device; its cleanup leaves the device's
-ordinary chats alone. Already admitted old-group traffic may finish through normal delivery rules before local old-group
-storage is forgotten; there is no immediate-quiet deadline or cancellation promise. Several old siblings can race
-cleanup, costing extra Commits and convergence passes under normal branch selection. A known failed link before Made
+After `Made` the device sends nothing to the group it left. Traffic already admitted there gets up to an hour to go
+out before this device forgets its copy. The old group's devices are not told: they keep listing the device, as
+`Inactive` after 30 days without hearing from it, and remove it after 90 unless it is kept while inactive. Until then
+they can still add it to a few new chats, which it cannot open. Either removal there, automatic or by hand, can also
+take the device out of chats where its membership still carries the old group's tag; while the device is online it
+renews that tag in each chat, usually within half an hour of the move. One by hand also deletes the KeyPackages it
+published. Tell the user that the other devices keep listing this one for a while and that there is no
+need to remove it there.
+
+`LinkedDeviceStatusFfi::Moved` appears only for a device that moved with an older version. The old group's devices
+remove that entry by themselves and leave the device's ordinary chats alone. Several of them can race that cleanup,
+costing extra Commits and convergence passes under normal branch selection. A known failed link before Made
 forgets only the destination and keeps old trust. An unrecoverable destination keeps that trust while ordinary repair
 applies; it may stay pending indefinitely and need manual local recovery. While pending, this device cannot confirm
 another move or answer new pairing Requests. Corrupt or unreadable local move facts can

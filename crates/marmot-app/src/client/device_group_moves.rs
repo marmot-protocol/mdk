@@ -4,14 +4,12 @@
 use super::AppClient;
 use super::device_pairing::{DeviceGroupMoveSibling, DeviceGroupMoveState, DeviceGroupMoveView};
 use crate::AppError;
-use cgka_traits::app_components::{
-    DEVICE_ROSTER_COMPONENT_ID, DeviceStatusV1, decode_device_roster_v1,
-};
+use cgka_traits::SendIntent;
 use cgka_traits::storage::GroupStorage as _;
-use cgka_traits::{EpochState, SendIntent};
 use storage_sqlite::{DeviceGroupMovePhase, DeviceGroupMoveRecord};
 
-const TRACE_TARGET: &str = "marmot_app::client::device_group_moves";
+/// How long after Made unsent old-group work may hold the old copy.
+const OLD_GROUP_SETTLE_SECS: u64 = 60 * 60;
 
 impl AppClient {
     pub(super) fn device_group_move_views(&self) -> Result<Vec<DeviceGroupMoveView>, AppError> {
@@ -179,7 +177,7 @@ impl AppClient {
                 if movement.rejected_slots.is_some() =>
             {
                 // Destination bookkeeping must retry without blocking the
-                // independent old-group status/settlement owner. Report the
+                // independent old-group settlement. Report the
                 // first error only after each existing obligation got its turn.
                 let mut first_error = self.end_joined_move_sibling_guidance(movement).err();
                 if let Err(error) = self.carry_move_rejections(movement).await {
@@ -189,14 +187,7 @@ impl AppClient {
                     if movement.phase == DeviceGroupMovePhase::Made {
                         if account.is_group_forgotten(&movement.original_id)? {
                             storage.complete_device_group_move(movement.move_id)?;
-                        } else if self.finish_old_moved_status(movement).await?
-                            && !self
-                                .runtime
-                                .has_pending_outbound_fanouts(&movement.original_id)?
-                            && !self
-                                .runtime
-                                .has_queued_outbound_intents(&movement.original_id)?
-                        {
+                        } else if self.old_group_settled(movement, now)? {
                             self.forget_group_local(&movement.original_id).await?;
                             storage.complete_device_group_move(movement.move_id)?;
                             self.device_link_changed = true;
@@ -341,63 +332,35 @@ impl AppClient {
             .await
     }
 
-    async fn finish_old_moved_status(
+    /// Whether this device can drop its old device group now. Leaving is a
+    /// local reset: it sends nothing there, so the old group's devices keep
+    /// listing this one until they remove it. Work already admitted to the
+    /// old group gets [`OLD_GROUP_SETTLE_SECS`] from Made to go out.
+    fn old_group_settled(
         &mut self,
-        movement: &storage_sqlite::DeviceGroupMoveRecord,
+        movement: &DeviceGroupMoveRecord,
+        now: u64,
     ) -> Result<bool, AppError> {
-        if !self.runtime.ensure_group_hydrated(&movement.original_id)? {
-            return Ok(false);
-        }
-        if !matches!(
-            self.runtime.epoch_state(&movement.original_id),
-            Some(EpochState::Stable { .. })
-        ) || self
-            .runtime
-            .has_pending_convergence_inputs(&movement.original_id)?
-        {
-            return Ok(false);
-        }
-        let group = self.runtime.group_record(&movement.original_id)?;
-        if group.unrecoverable {
-            return Ok(false);
-        }
-        if !self
-            .runtime
-            .canonical_group_membership(&movement.original_id)?
-            .local_leaf_active
-        {
-            return Ok(group.removed);
-        }
-        if !self
-            .runtime
-            .device_group_takes_commit(&movement.original_id, &[])?
-        {
-            return Ok(false);
-        }
-        let Some(roster) = self
-            .runtime
-            .app_component(&movement.original_id, DEVICE_ROSTER_COMPONENT_ID)?
-            .and_then(|bytes| decode_device_roster_v1(&bytes).ok())
-        else {
-            return Ok(false);
-        };
-        let Some(entry) = roster.devices.get(&movement.own_slot) else {
-            return Ok(false);
-        };
-        if entry.status == DeviceStatusV1::Moved {
+        let made_at = self
+            .app
+            .account_storage(&self.state.label)?
+            .app_storage()
+            .device_group(&hex::encode(movement.destination_id.as_slice()))?
+            .map(|destination| destination.recorded_at);
+        // Checked before the old group is read, so a copy that cannot be
+        // opened never holds the move open. A clock set back ends it too.
+        let waiting = made_at
+            .and_then(|made_at| now.checked_sub(made_at))
+            .is_some_and(|age| age < OLD_GROUP_SETTLE_SECS);
+        if !waiting {
             return Ok(true);
         }
-        let effects = self
-            .runtime
-            .send(SendIntent::MarkDeviceGroupMoved {
-                group_id: movement.original_id.clone(),
-                slot: movement.own_slot,
-                expected: Box::new(entry.clone()),
-            })
-            .await?;
-        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-            .await?;
-        tracing::debug!(target: TRACE_TARGET, method = "finish_old_moved_status", "old moved-status work advanced");
-        Ok(false)
+        Ok(self.runtime.ensure_group_hydrated(&movement.original_id)?
+            && !self
+                .runtime
+                .has_pending_outbound_fanouts(&movement.original_id)?
+            && !self
+                .runtime
+                .has_queued_outbound_intents(&movement.original_id)?)
     }
 }

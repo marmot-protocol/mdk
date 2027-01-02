@@ -43,29 +43,14 @@ use openmls_traits::types::Ciphersuite;
 
 /// Replacement extensions for this device's own leaf when it advertises fewer
 /// component ids than the device supports, needs a fresh `device_tag`, carries
-/// an Epoch-1 `0x8010` ReInit proof, or needs a fresh `leaf_instance`
-/// (`0x8013`), or `None` when none holds.
+/// an Epoch-1 `0x8010` ReInit proof, needs a fresh `leaf_instance` (`0x8013`),
+/// misses `account_identity_proof_v3` (`0x8011`) or carries another one, or
+/// holds `0x8009` data that `omit_v2_proof_data` drops in a `{0x8011}`-only
+/// group; `None` when none holds.
 ///
-/// Every extension and every other dictionary entry, including the account
-/// identity proof and any existing valid `0x8013` instance id when
-/// `leaf_instance` is `None`, is copied unchanged; only the `app_components`
-/// support list grows, `0x800f` becomes `device_tag` when given, and `0x8013`
-/// becomes `leaf_instance` when given.
+/// Every other extension and dictionary entry is copied unchanged, including
+/// a valid `0x8013` instance id when `leaf_instance` is `None`.
 pub(crate) fn own_leaf_refresh_extensions(
-    leaf: &LeafNode,
-    supported: &AppComponentSet,
-    device_tag: Option<Vec<u8>>,
-    leaf_instance: Option<LeafInstanceV1>,
-) -> Result<Option<Extensions<LeafNode>>, EngineError> {
-    own_leaf_refresh_extensions_with_proofs(leaf, supported, device_tag, leaf_instance, None, false)
-}
-
-/// Replacement extensions for `leaf`, adding supported components, optional
-/// `device_tag`, optional `0x8013` (`leaf_instance`), and optional `0x8011`
-/// (`account_identity_proof_v3`) data when missing or changed, or removing
-/// `0x8009` data when `omit_v2_proof_data` is requested in a `{0x8011}`-only
-/// group.
-pub(crate) fn own_leaf_refresh_extensions_with_proofs(
     leaf: &LeafNode,
     supported: &AppComponentSet,
     device_tag: Option<Vec<u8>>,
@@ -308,7 +293,7 @@ impl<S: StorageProvider> Engine<S> {
         // Intentionally omit `0x8009` stripping here: obsolete `0x8009` payload
         // removal in `{0x8011}`-only groups is opportunistic during the next
         // replacement leaf rather than scheduled as a maintenance `SelfUpdate`.
-        if own_leaf_refresh_extensions_with_proofs(
+        if own_leaf_refresh_extensions(
             leaf,
             &effective_supported,
             tag_due.then(Vec::new),
@@ -609,7 +594,7 @@ impl<S: StorageProvider> Engine<S> {
             ),
             cgka_traits::group::ProtocolProfile::Legacy => (None, false),
         };
-        own_leaf_refresh_extensions_with_proofs(
+        own_leaf_refresh_extensions(
             leaf,
             &effective_supported,
             device_tag,
@@ -706,6 +691,8 @@ mod tests {
             &AppComponentSet::new([new]),
             Some(tag.clone()),
             None,
+            None,
+            false,
         )
         .unwrap()
         .unwrap();
@@ -740,6 +727,8 @@ mod tests {
                 &AppComponentSet::new([new]),
                 Some(tag),
                 None,
+                None,
+                false,
             )
             .unwrap()
             .is_none()

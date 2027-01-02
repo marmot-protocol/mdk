@@ -170,6 +170,7 @@ async fn a_device_whose_only_sibling_is_leaving_signs_out_on_its_own() {
 
         if status == DeviceStatusV1::Moved {
             let phone_slot = slot_of(&phone);
+            phone.runtime.session().write_moved_status_for_tests();
             let edit = phone
                 .runtime
                 .edit_device_roster_entry(&group, &phone_slot, &[], |entry| {

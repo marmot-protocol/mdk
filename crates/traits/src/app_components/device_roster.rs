@@ -151,7 +151,8 @@ pub enum DeviceStatusV1 {
     Inactive,
     /// Recorded that it is signing out.
     Leaving,
-    /// Moved to another device group; old cleanup leaves chats intact.
+    /// Moved to another device group. Only older versions set it: read it,
+    /// never write it. The cleanup leaves chats intact.
     Moved,
 }
 

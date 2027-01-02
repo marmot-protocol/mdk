@@ -2140,6 +2140,7 @@ async fn a_moved_devices_chat_leaf_stays() {
     } = devices;
     let laptop_slot = slot_of(&laptop);
     let entry = roster(&phone, &group).devices[&laptop_slot].clone();
+    phone.runtime.session().write_moved_status_for_tests();
     commit_roster(
         &mut phone,
         &group,

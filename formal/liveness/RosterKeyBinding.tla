@@ -24,7 +24,7 @@ VARIABLES
     leaf2, roster2, bound2, rejected2Reason, rejected2Key, everAdded2,
     \* Device-Group Move state from "orig" to "dest".
     movePhase, trustedGroup, destFirstCommit, destCarriedRejected,
-    destCarriedKey, origMarkedMoved,
+    destCarriedKey,
     \* Durable unlink state and volatile UnlinkedPublishGate state.
     \* Note: failed-link undo vs. real unlink is derived from roster & move
     \* provenance (trustedGroup = "orig" /\ rejected2Reason = "none"), matching
@@ -42,7 +42,7 @@ VARIABLES
 
 rosterVars == <<leaf2, roster2, bound2, rejected2Reason, rejected2Key, everAdded2>>
 moveVars == <<movePhase, trustedGroup, destFirstCommit, destCarriedRejected,
-              destCarriedKey, origMarkedMoved>>
+              destCarriedKey>>
 gateVars == <<storedRemoved, accountUnlinked,
               gateChecked, gateExplicitStop, gateStop, gatePendingRecheck,
               signOutStepActive>>
@@ -82,7 +82,6 @@ Init ==
     /\ destFirstCommit = FALSE
     /\ destCarriedRejected = FALSE
     /\ destCarriedKey = 0
-    /\ origMarkedMoved = FALSE
     /\ storedRemoved = FALSE
     /\ accountUnlinked = FALSE
     /\ gateChecked = FALSE
@@ -249,7 +248,7 @@ StartMove ==
     /\ movePhase = "none"
     /\ movePhase' = "waiting"
     /\ UNCHANGED <<rosterVars, trustedGroup, destFirstCommit, destCarriedRejected,
-                   destCarriedKey, origMarkedMoved, gateVars, faultMonitorVars>>
+                   destCarriedKey, gateVars, faultMonitorVars>>
 
 (* Joining the destination Welcome transitions Waiting -> Joined WITHOUT
    cutting trust away from "orig" (accept_welcome in cross/device_group_moves.rs). *)
@@ -260,7 +259,7 @@ JoinDestMove ==
     /\ movePhase' = "joined"
     /\ trustedGroup' = trustedGroup
     /\ UNCHANGED <<rosterVars, destFirstCommit, destCarriedRejected,
-                   destCarriedKey, origMarkedMoved, gateVars, faultMonitorVars>>
+                   destCarriedKey, gateVars, faultMonitorVars>>
 
 (* Device's first own Commit lands on the selected destination branch. *)
 DestFirstCommit ==
@@ -270,7 +269,7 @@ DestFirstCommit ==
     /\ ~destFirstCommit
     /\ destFirstCommit' = TRUE
     /\ UNCHANGED <<rosterVars, movePhase, trustedGroup, destCarriedRejected,
-                   destCarriedKey, origMarkedMoved, gateVars, faultMonitorVars>>
+                   destCarriedKey, gateVars, faultMonitorVars>>
 
 (* Atomic local Made cutover (commit_device_group_move_made): requires selected
    first-own destination Commit, cuts trust to "dest", and advances Joined -> Made. *)
@@ -283,7 +282,7 @@ CommitMoveMade ==
     /\ trustedGroup' = "dest"
     /\ destCarriedKey' = 0
     /\ UNCHANGED <<rosterVars, destFirstCommit, destCarriedRejected,
-                   origMarkedMoved, gateVars, faultMonitorVars>>
+                   gateVars, faultMonitorVars>>
 
 (* carry_move_rejections carries an existing keyed "orig" rejection
    (OrigRemovedKey = 1) into "dest" while stripping tag_signature_key = None
@@ -298,30 +297,19 @@ CarryRejectionToDest ==
     /\ destCarriedRejected' = TRUE
     /\ destCarriedKey' = 0
     /\ UNCHANGED <<rosterVars, movePhase, trustedGroup, destFirstCommit,
-                   origMarkedMoved, gateVars, faultMonitorVars>>
-
-(* finish_old_moved_status marks own slot Moved in "orig" after Made. *)
-MarkOrigMoved ==
-    /\ Live
-    /\ ~RealUnlinked
-    /\ movePhase = "made"
-    /\ trustedGroup = "dest"
-    /\ ~origMarkedMoved
-    /\ origMarkedMoved' = TRUE
-    /\ UNCHANGED <<rosterVars, movePhase, trustedGroup, destFirstCommit,
-                   destCarriedRejected, destCarriedKey, gateVars, faultMonitorVars>>
+                   gateVars, faultMonitorVars>>
 
 (* forget_group_local(orig) + complete_device_group_move finishes the move
-   independently of whether carry_move_rejections has settled yet. *)
+   independently of whether carry_move_rejections has settled yet. It sends
+   nothing to "orig", whose roster keeps listing slot 2. *)
 FinishMoveCleanup ==
     /\ Live
     /\ ~RealUnlinked
     /\ movePhase = "made"
     /\ trustedGroup = "dest"
-    /\ origMarkedMoved
     /\ movePhase' = "finished"
     /\ UNCHANGED <<rosterVars, trustedGroup, destFirstCommit, destCarriedRejected,
-                   destCarriedKey, origMarkedMoved, gateVars, faultMonitorVars>>
+                   destCarriedKey, gateVars, faultMonitorVars>>
 
 (* finish_move_before_made forgets only "dest" and preserves trust in "orig".
    Abstracts finite Welcome-wait expiry (WELCOME_WAIT_SECS) or destination
@@ -332,7 +320,7 @@ FailMoveBeforeMade ==
     /\ movePhase' = "failed"
     /\ destFirstCommit' = FALSE
     /\ UNCHANGED <<rosterVars, trustedGroup, destCarriedRejected, destCarriedKey,
-                   origMarkedMoved, gateVars, faultMonitorVars>>
+                   gateVars, faultMonitorVars>>
 
 (* ---------------- UnlinkedPublishGate (D67, mdk#3801) ---------------- *)
 
@@ -576,7 +564,6 @@ Next ==
     \/ DestFirstCommit
     \/ CommitMoveMade
     \/ CarryRejectionToDest
-    \/ MarkOrigMoved
     \/ FinishMoveCleanup
     \/ FailMoveBeforeMade
     \/ MarkAccountUnlinked
@@ -603,7 +590,6 @@ Fairness ==
     /\ WF_vars(FailMoveBeforeMade)
     /\ WF_vars(CommitMoveMade)
     /\ WF_vars(CarryRejectionToDest)
-    /\ WF_vars(MarkOrigMoved)
     /\ WF_vars(FinishMoveCleanup)
 
 Spec == Init /\ [][Next]_vars /\ (FairRun => Fairness)
@@ -622,7 +608,6 @@ TypeOK ==
     /\ destFirstCommit \in BOOLEAN
     /\ destCarriedRejected \in BOOLEAN
     /\ destCarriedKey \in Keys
-    /\ origMarkedMoved \in BOOLEAN
     /\ storedRemoved \in BOOLEAN
     /\ accountUnlinked \in BOOLEAN
     /\ gateChecked \in BOOLEAN
@@ -721,7 +706,7 @@ NoInlineAddAndRemove ==
     ~(sawInlineAddAndRemove /\ rejected2Reason = "removed" /\ rejected2Key = 2)
 
 NoMoveMadeAndFinished ==
-    ~(movePhase = "finished" /\ trustedGroup = "dest" /\ destCarriedRejected /\ origMarkedMoved /\ destCarriedKey = 0)
+    ~(movePhase = "finished" /\ trustedGroup = "dest" /\ destCarriedRejected /\ destCarriedKey = 0)
 
 NoFinishedWithPendingCarry ==
     ~(movePhase = "finished" /\ ~destCarriedRejected)

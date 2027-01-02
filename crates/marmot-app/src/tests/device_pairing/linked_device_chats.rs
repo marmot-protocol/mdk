@@ -120,7 +120,7 @@ fn retention_chat(phone: &mut Device, title: &str) -> impl Future<Output = Group
 
 /// Once, each of `devices` in turn reads what the relay holds and runs a
 /// maintenance pass.
-async fn pass_once(relay: &ScriptedPushRelayClient, devices: &mut [&mut Device]) {
+pub(super) async fn pass_once(relay: &ScriptedPushRelayClient, devices: &mut [&mut Device]) {
     for device in devices.iter_mut() {
         deliver_new(&mut device.client, relay, &mut device.cursor).await;
         device.client.link_chat_add_due_at = None;

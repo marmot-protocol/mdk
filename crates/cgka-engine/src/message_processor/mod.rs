@@ -6175,7 +6175,6 @@ pub(crate) fn is_fair_scheduled_intent(
         | SendIntent::UnlinkDevice { .. }
         | SendIntent::RecordRemovedSlot { .. }
         | SendIntent::ImportDeviceGroupRejections { .. }
-        | SendIntent::MarkDeviceGroupMoved { .. }
         | SendIntent::Disband { .. } => true,
         SendIntent::AddOwnAccountDevices { .. } | SendIntent::RemoveOwnAccountDevices { .. } => {
             account_devices_required

@@ -1567,6 +1567,11 @@ async fn a_sibling_takes_over_a_quiet_or_leaving_writer() {
         devices.exchange(&group, &mut cursors).await;
         assert_eq!(writer(&devices.phone), Some(laptop_slot));
 
+        devices
+            .laptop
+            .runtime
+            .session()
+            .write_moved_status_for_tests();
         let edit = devices
             .laptop
             .runtime

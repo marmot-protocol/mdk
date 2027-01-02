@@ -26,8 +26,8 @@
 use std::collections::BTreeSet;
 
 use cgka_traits::app_components::{
-    DEVICE_ROSTER_COMPONENT_ID, DeviceRosterOperationV1, DeviceRosterV1, RejectedSlotReasonV1,
-    decode_device_roster_update_v1,
+    DEVICE_ROSTER_COMPONENT_ID, DeviceRosterOperationV1, DeviceRosterV1, DeviceStatusV1,
+    RejectedSlotReasonV1, decode_device_roster_update_v1,
 };
 use cgka_traits::error::EngineError;
 use openmls::group::{MlsGroup, StagedCommit};
@@ -118,6 +118,36 @@ pub(crate) fn validate_standalone_leaf_update(
         return Ok(());
     }
     keeps_signature_key(group, sender, leaf)
+}
+
+/// Refuse to send `proposals` when one sets a device's entry in `group` to
+/// `moved`. device-roster-v1.md reserves that status: a sender never creates
+/// an entry with it or changes one to it. Only the sender side is checked
+/// here, so a Commit from an older version still applies.
+pub(crate) fn refuse_new_moved_status(
+    group: &MlsGroup,
+    proposals: &[Proposal],
+) -> Result<(), EngineError> {
+    let roster = parent_roster(group)?;
+    for proposal in proposals {
+        let Proposal::AppDataUpdate(update) = proposal else {
+            continue;
+        };
+        for operation in roster_operations(update)?.unwrap_or_default() {
+            if let DeviceRosterOperationV1::SetDevice(slot, entry) = operation
+                && entry.status == DeviceStatusV1::Moved
+                && roster
+                    .devices
+                    .get(&slot)
+                    .is_none_or(|current| current.status != DeviceStatusV1::Moved)
+            {
+                return Err(EngineError::Other(
+                    "commit is invalid: a device's status is never set to moved".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parent_roster(group: &MlsGroup) -> Result<DeviceRosterV1, EngineError> {

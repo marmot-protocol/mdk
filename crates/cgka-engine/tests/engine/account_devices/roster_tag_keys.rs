@@ -316,6 +316,7 @@ fn a_rewind_keeps_the_keys_the_dropped_branch_listed() {
 /// the bounded observed-ever tag cache. One apply batch may contain both the
 /// moved state and its RemoveDevice-only cleanup. A longer actual rival and a
 /// native snapshot restore must each restore their own departure projection.
+#[cfg(feature = "test-policy-overrides")]
 #[test]
 fn moved_departure_follows_selected_source_through_batch_rewind_and_snapshot() {
     use super::device_tag::{hold_slot, set_own_key};
@@ -357,6 +358,7 @@ fn moved_departure_follows_selected_source_through_batch_rewind_and_snapshot() {
     }
     let mut moved = source.clone();
     moved.status = DeviceStatusV1::Moved;
+    laptop.engine.write_moved_status_for_tests();
     let moved = send_commit(
         &mut laptop,
         roster_update(

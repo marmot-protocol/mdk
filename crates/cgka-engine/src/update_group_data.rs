@@ -36,7 +36,6 @@ enum AppDataCommitPurpose {
     Isolated {
         context: &'static str,
     },
-    MoveStatus(DeviceSlotId),
 }
 
 /// Whether a staged app-data Commit may consume proposals pending in the
@@ -59,7 +58,6 @@ pub(crate) struct AppDataCommit<'a> {
     pub(crate) proposals: Vec<Proposal>,
     pub(crate) pending_proposals: AppDataPendingProposals,
     pub(crate) include_ratchet_tree: bool,
-    pub(crate) preserve_leaf: Option<openmls::prelude::LeafNodeParameters>,
     pub(crate) context: &'a str,
 }
 
@@ -73,7 +71,6 @@ impl<'a> AppDataCommit<'a> {
             proposals,
             pending_proposals: AppDataPendingProposals::ConsumeWhenAllowed,
             include_ratchet_tree: true,
-            preserve_leaf: None,
             context,
         }
     }
@@ -322,44 +319,6 @@ impl<S: StorageProvider> Engine<S> {
         )
     }
 
-    pub(crate) fn do_send_mark_device_group_moved(
-        &mut self,
-        group_id: GroupId,
-        slot: DeviceSlotId,
-        expected: DeviceEntryV1,
-    ) -> Result<SendResult, EngineError> {
-        let valid = self.with_mls_group(&group_id, |group| {
-            let group_ciphersuite = group.ciphersuite();
-            if crate::device_tag::own_device_slot(self.storage.as_ref(), group_ciphersuite)?
-                != Some(slot)
-            {
-                return Ok(false);
-            }
-            let own_key = self
-                .signer_key_pair_for_ciphersuite(group_ciphersuite)?
-                .public();
-            let Some(roster) = crate::app_components::device_roster_of_group(group) else {
-                return Ok(false);
-            };
-            Ok(crate::app_components::group_requires_device_roster(group)?
-                && roster.devices.get(&slot) == Some(&expected)
-                && expected.tag_signature_key.as_deref() == Some(own_key)
-                && group
-                    .own_leaf_node()
-                    .is_some_and(|leaf| leaf.signature_key().as_slice() == own_key))
-        })?;
-        if !valid {
-            return Err(EngineError::DeviceEntryChanged { group_id });
-        }
-        let mut moved = expected;
-        moved.status = cgka_traits::app_components::DeviceStatusV1::Moved;
-        self.send_roster_operations(
-            group_id,
-            vec![DeviceRosterOperationV1::SetDevice(slot, moved)],
-            AppDataCommitPurpose::MoveStatus(slot),
-        )
-    }
-
     /// Stage a [`cgka_traits::engine::SendIntent::ReplaceDeviceEntry`]: one
     /// roster `SetDevice` of `slot`, only while the roster still holds
     /// `expected` there. A direct send, a drained queued copy and a re-issue
@@ -589,60 +548,13 @@ impl<S: StorageProvider> Engine<S> {
         let prepared_pending = self.prepare_membership_publish(&group_id, pre_commit_epoch)?;
         let (wrapped, content_id) = self.storage.with_transaction(|storage| {
             let tx_provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-            let (pending_proposals, preserve_leaf, context) = match purpose {
+            let (pending_proposals, context) = match purpose {
                 AppDataCommitPurpose::Ordinary => (
                     AppDataPendingProposals::ConsumeWhenAllowed,
-                    None,
                     "app_data_update",
                 ),
                 AppDataCommitPurpose::Isolated { context } => {
-                    (AppDataPendingProposals::ExactOnly, None, context)
-                }
-                AppDataCommitPurpose::MoveStatus(slot) => {
-                    // Only this status operation tags from the authenticated old
-                    // roster. Ordinary old queued work may have replaced its tag
-                    // after the global name changed; it must not strand cleanup.
-                    let changed = || EngineError::DeviceEntryChanged {
-                        group_id: group_id.clone(),
-                    };
-                    let roster = crate::app_components::device_roster_of_group(&mls_group)
-                        .ok_or_else(changed)?;
-                    let group_ciphersuite = mls_group.ciphersuite();
-                    let own_key = self
-                        .signer_key_pair_for_ciphersuite(group_ciphersuite)?
-                        .public();
-                    let own = crate::device_tag::OwnDeviceTag::find(
-                        roster,
-                        Some(slot),
-                        group_ciphersuite,
-                        own_key,
-                    )
-                    .ok_or_else(changed)?;
-                    let leaf = mls_group.own_leaf_node().ok_or_else(changed)?;
-                    let parameters = if own.reads_as_own(leaf) {
-                        openmls::prelude::LeafNodeParameters::default()
-                    } else {
-                        let tag =
-                            self.seal_own_device_tag_for_ciphersuite(&own, group_ciphersuite)?;
-                        // Keep the current support list and every unrelated leaf
-                        // field; this is not an ordinary capability refresh.
-                        let advertised = crate::app_components::app_components_of_leaf(leaf)?;
-                        let extensions = crate::leaf_advertisement::own_leaf_refresh_extensions(
-                            leaf,
-                            &advertised,
-                            Some(tag),
-                            None,
-                        )?
-                        .ok_or_else(changed)?;
-                        openmls::prelude::LeafNodeParameters::builder()
-                            .with_extensions(extensions)
-                            .build()
-                    };
-                    (
-                        AppDataPendingProposals::ExactOnly,
-                        Some(parameters),
-                        "move_status",
-                    )
+                    (AppDataPendingProposals::ExactOnly, context)
                 }
             };
             let (commit_out, _) = self.stage_app_data_commit(
@@ -650,7 +562,6 @@ impl<S: StorageProvider> Engine<S> {
                 &tx_provider,
                 AppDataCommit {
                     pending_proposals,
-                    preserve_leaf,
                     ..AppDataCommit::new(proposals, context)
                 },
             )?;
@@ -712,7 +623,6 @@ impl<S: StorageProvider> Engine<S> {
             proposals,
             pending_proposals,
             include_ratchet_tree,
-            preserve_leaf,
             context,
         } = commit;
         // A first own destination key must describe exactly its post-roster, and
@@ -735,13 +645,19 @@ impl<S: StorageProvider> Engine<S> {
             }),
         )?;
         let roster_required = crate::app_components::group_requires_device_roster(mls_group)?;
+        #[cfg(feature = "test-policy-overrides")]
+        let writes_moved_status = self
+            .writes_moved_status
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(feature = "test-policy-overrides"))]
+        let writes_moved_status = false;
+        if roster_required && !writes_moved_status {
+            crate::roster_key_binding::refuse_new_moved_status(mls_group, &proposals)?;
+        }
         // The roster `proposals` leave decides whether a Commit that sets this
         // device's own tag key tags its UpdatePath leaf; one another member's
         // pending proposal changes as well is not foreseen here.
-        let leaf_node_parameters = match preserve_leaf {
-            Some(parameters) => parameters,
-            None => self.own_commit_leaf_parameters(mls_group, &proposals)?,
-        };
+        let leaf_node_parameters = self.own_commit_leaf_parameters(mls_group, &proposals)?;
         let signer_kp = self.group_signer_key_pair(mls_group)?;
         let signer = signer_kp.signer(&self.crypto);
         let mut builder = mls_group
