@@ -10,7 +10,9 @@
 //! `id` does not match, and callers MUST verify `pubkey` equals the
 //! MLS-authenticated sender.
 
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -134,16 +136,8 @@ pub const GROUP_SYSTEM_DATA_NEW_CIPHERSUITE: &str = "new_ciphersuite";
 /// An unsigned Nostr event carried as the plaintext of an MLS application
 /// message. Same fields as a Nostr event except `sig`.
 ///
-/// `deny_unknown_fields` enforces the foundation decoder rule
-/// (spec/foundation/application-messages.md, "Encoding"): a payload is exactly
-/// the six members below, so a decoder MUST reject a `sig` member or any other
-/// unknown top-level member. serde additionally rejects a duplicate of any of
-/// these known fields, and `deny_unknown_fields` rejects a duplicate unknown
-/// key, covering the "duplicate object keys" rule. Without this, serde silently
-/// drops a forbidden `sig` / unknown members and keeps the last of duplicate
-/// unknown keys, so a spec-conformant peer would reject what this client accepts.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Its `Deserialize` takes only a JSON object of exactly these members.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MarmotAppEvent {
     pub id: String,
     pub pubkey: String,
@@ -151,6 +145,45 @@ pub struct MarmotAppEvent {
     pub kind: u64,
     pub tags: Vec<Vec<String>>,
     pub content: String,
+}
+
+/// The foundation decoder rule (spec/foundation/application-messages.md,
+/// "Encoding"): a payload is one JSON object with exactly these six members.
+///
+/// `deny_unknown_fields` rejects a `sig` member and any other unknown member,
+/// repeated or not, and serde rejects a repeated known one. serde's derived
+/// `Deserialize` for a struct would also take an array of the values in field
+/// order, so the impl below hands it nothing but objects. A client that
+/// accepted more than this would count messages its peers reject.
+#[derive(Deserialize)]
+#[serde(remote = "MarmotAppEvent", deny_unknown_fields)]
+struct MarmotAppEventMembers {
+    id: String,
+    pubkey: String,
+    created_at: u64,
+    kind: u64,
+    tags: Vec<Vec<String>>,
+    content: String,
+}
+
+impl<'de> Deserialize<'de> for MarmotAppEvent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor;
+
+        impl<'de> Visitor<'de> for ObjectVisitor {
+            type Value = MarmotAppEvent;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, members: A) -> Result<Self::Value, A::Error> {
+                MarmotAppEventMembers::deserialize(MapAccessDeserializer::new(members))
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor)
+    }
 }
 
 /// Coarse JSON serialization or deserialization failure category for
@@ -721,6 +754,33 @@ mod tests {
         // A duplicate object key MUST be rejected (here a second `content`).
         let with_dup = valid.replacen('{', "{\"content\":\"x\",", 1);
         assert!(MarmotAppEvent::decode(with_dup.as_bytes()).is_err());
+    }
+
+    /// The payload is a JSON object: an array of the six values in field order
+    /// is refused, on its own and inside another value, as a history bundle
+    /// holds events. Member order and whitespace do not matter.
+    #[test]
+    fn decode_accepts_any_object_layout_and_no_array() {
+        let event =
+            MarmotAppEvent::new("aa".repeat(32), 1, MARMOT_APP_EVENT_KIND_CHAT, vec![], "hi");
+        let MarmotAppEvent { id, pubkey, .. } = &event;
+
+        let reordered = format!(
+            " {{\n \"content\" : \"hi\",\t\"tags\": [ ], \"kind\": 9,\r\n \"created_at\": 1, \
+             \"pubkey\": \"{pubkey}\", \"id\": \"{id}\" }}\n"
+        );
+        assert_eq!(MarmotAppEvent::decode(reordered.as_bytes()).unwrap(), event);
+
+        let array = format!("[\"{id}\",\"{pubkey}\",1,9,[],\"hi\"]");
+        for payload in [array.clone(), format!(" \n{array}")] {
+            assert_eq!(
+                MarmotAppEvent::decode(payload.as_bytes()),
+                Err(MarmotAppEventError::Json(
+                    MarmotAppEventJsonError::TypeMismatch
+                ))
+            );
+        }
+        assert!(serde_json::from_str::<Vec<MarmotAppEvent>>(&format!("[{array}]")).is_err());
     }
 
     #[test]
