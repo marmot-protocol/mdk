@@ -5,9 +5,10 @@
 //! - Pre-publish upload (`R5`): uploads encrypted padded ciphertext via a fresh
 //!   ephemeral key per blob and short-lived BUD-02 auth, returning extensionless
 //!   canonical `blossom-v1` locators.
-//! - Off-worker maintenance (`R8`): reconciles deadlines (`available_until`),
-//!   verifies/repairs live `Released` blobs strictly before `available_until`,
-//!   and issues authenticated `DELETE`s for `Condemned` blobs without ever
+//! - Off-worker maintenance (`R8`): ends custody when the engine says so (at the
+//!   latest deadline of the released deliveries, but not while one is held),
+//!   verifies/repairs the blobs that held or released deliveries need until
+//!   then, and issues authenticated `DELETE`s for `Condemned` blobs without ever
 //!   deleting `Released` blobs early on completion evidence.
 
 use std::collections::HashSet;
@@ -104,8 +105,7 @@ fn jittered_repair_check_due_at(
     )
 }
 
-/// Earliest unix second at which a `Released` blob with an active unjoined
-/// invitee is due for a `HEAD` availability check (`marmot-protocol/mdk#4432`).
+/// Earliest unix second at which a blob that an unjoined invitee needs is due for a `HEAD` availability check (`marmot-protocol/mdk#4432`).
 ///
 /// For `interval_secs > 0`:
 /// - Before the first verification (`last_verified_at.is_none()`), when
@@ -160,14 +160,14 @@ fn repair_check_due_at(
     }
 }
 
-/// Next repair-check timestamp for a `Released` blob strictly before its
-/// `available_until` deadline, incorporating any pending retry backoff.
+/// Next repair-check timestamp for a blob strictly before its custody ends
+/// (`until`), incorporating any pending retry backoff.
 fn next_blob_repair_due_at(
     blob: &OutboundRatchetTreeBlobMetadata,
+    until: u64,
     interval_secs: u64,
     jitter_seed: &[u8],
 ) -> Option<u64> {
-    let until = blob.available_until?;
     let check_due = repair_check_due_at(blob, interval_secs, jitter_seed);
     let due = blob
         .next_retry_at
@@ -461,12 +461,47 @@ impl AppClient {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Wake the custody job if the engine ended custody of a blob whose
+    /// deletion was not tried yet: it does so while it reads what it owes, and
+    /// the job sleeps until the latest time a held delivery could have left.
+    pub(crate) fn wake_custody_for_ended_blobs(&self) {
+        let ended = self
+            .runtime
+            .ratchet_tree_custody()
+            .list_outbound_blob_metadata(None, Some(OutboundRatchetTreeBlobState::Condemned));
+        if ended.is_ok_and(|blobs| blobs.iter().any(|blob| blob.next_retry_at.is_none())) {
+            self.note_ratchet_tree_custody_changed();
+        }
+    }
+
     fn custody_jitter_seed(&self) -> Result<Vec<u8>, AppError> {
         let storage = self.app.account_storage(&self.state.label)?;
         Ok(storage
             .app_storage()
             .chat_presentation_version()?
             .store_epoch)
+    }
+
+    /// The blobs whose tree an invitee still needs: its delivery is held, or
+    /// was released and it did not join yet. Also the earliest deadline of a
+    /// released one.
+    fn needed_ratchet_tree_blobs(&self) -> Result<(HashSet<[u8; 32]>, Option<u64>), AppError> {
+        let custody = self.runtime.ratchet_tree_custody();
+        let mut needed = HashSet::new();
+        let mut first_deadline: Option<u64> = None;
+        for record in custody.list_invite_custody(None, None)? {
+            match record.state {
+                RatchetTreeInviteCustodyState::Active => {
+                    first_deadline = Some(first_deadline.map_or(record.available_until, |first| {
+                        first.min(record.available_until)
+                    }));
+                }
+                RatchetTreeInviteCustodyState::Unreleased => {}
+                _ => continue,
+            }
+            needed.insert(record.blob_sha256);
+        }
+        Ok((needed, first_deadline))
     }
 
     /// Earliest unix second at which ratchet-tree custody reconciliation,
@@ -483,27 +518,16 @@ impl AppClient {
         else {
             return Some(0);
         };
-        let Ok(active_custody) = self
-            .runtime
-            .ratchet_tree_custody()
-            .list_invite_custody(None, Some(RatchetTreeInviteCustodyState::Active))
-        else {
+        let Ok((needed_blobs, mut next)) = self.needed_ratchet_tree_blobs() else {
             return Some(0);
         };
-        let mut next: Option<u64> = None;
+        let now = self.wall_now_seconds();
         let mut consider = |ts: u64| {
             next = Some(match next {
                 Some(current) => current.min(ts),
                 None => ts,
             });
         };
-        let mut active_blobs = HashSet::new();
-        for record in active_custody {
-            if record.released_at != 0 {
-                active_blobs.insert(record.blob_sha256);
-                consider(record.available_until);
-            }
-        }
         let mut jitter_seed: Option<Vec<u8>> = None;
         for blob in blobs {
             if self
@@ -512,9 +536,19 @@ impl AppClient {
             {
                 continue;
             }
-            match blob.state {
-                OutboundRatchetTreeBlobState::PendingUpload
-                | OutboundRatchetTreeBlobState::Uploaded => {
+            if blob.state == OutboundRatchetTreeBlobState::Condemned {
+                consider(blob.next_retry_at.unwrap_or(0));
+                continue;
+            }
+            match self
+                .runtime
+                .ratchet_tree_custody()
+                .custody_ends_at(&blob, now)
+            {
+                Err(_) => return Some(0),
+                // Nothing confirmed needs it yet; only a founding upload can
+                // be left behind without a Commit to end it.
+                Ok(None) => {
                     if blob.origin_commit_id.is_none() {
                         consider(
                             blob.created_at
@@ -522,11 +556,9 @@ impl AppClient {
                         );
                     }
                 }
-                OutboundRatchetTreeBlobState::Released => {
-                    if let Some(until) = blob.available_until {
-                        consider(until);
-                    }
-                    if active_blobs.contains(&blob.blob_sha256) {
+                Ok(Some(until)) => {
+                    consider(until);
+                    if needed_blobs.contains(&blob.blob_sha256) {
                         let seed = if policy.repair_check_interval_secs == 0 {
                             &[][..]
                         } else {
@@ -538,15 +570,15 @@ impl AppClient {
                             }
                             jitter_seed.as_deref().unwrap_or(&[])
                         };
-                        if let Some(due) =
-                            next_blob_repair_due_at(&blob, policy.repair_check_interval_secs, seed)
-                        {
+                        if let Some(due) = next_blob_repair_due_at(
+                            &blob,
+                            until,
+                            policy.repair_check_interval_secs,
+                            seed,
+                        ) {
                             consider(due);
                         }
                     }
-                }
-                OutboundRatchetTreeBlobState::Condemned => {
-                    consider(blob.next_retry_at.unwrap_or(0));
                 }
             }
         }
@@ -600,17 +632,10 @@ impl AppClient {
             }));
         }
 
-        let active_blobs: HashSet<[u8; 32]> = self
-            .runtime
-            .ratchet_tree_custody()
-            .list_invite_custody(None, Some(RatchetTreeInviteCustodyState::Active))?
-            .into_iter()
-            .filter(|record| record.released_at != 0)
-            .map(|record| record.blob_sha256)
-            .collect();
+        let (needed_blobs, _) = self.needed_ratchet_tree_blobs()?;
         self.ratchet_tree_repair_failed_locators
-            .retain(|sha, _| active_blobs.contains(sha));
-        if active_blobs.is_empty() {
+            .retain(|sha, _| needed_blobs.contains(sha));
+        if needed_blobs.is_empty() {
             return Ok(None);
         }
 
@@ -624,16 +649,24 @@ impl AppClient {
         for blob in self
             .runtime
             .ratchet_tree_custody()
-            .list_outbound_blob_metadata(None, Some(OutboundRatchetTreeBlobState::Released))?
+            .list_outbound_blob_metadata(None, None)?
         {
             if self
                 .ratchet_tree_custody_in_flight
                 .contains(&blob.blob_sha256)
-                || !active_blobs.contains(&blob.blob_sha256)
-                || !blob.available_until.is_some_and(|until| now < until)
+                || blob.state == OutboundRatchetTreeBlobState::Condemned
+                || !needed_blobs.contains(&blob.blob_sha256)
             {
                 continue;
             }
+            let Some(until) = self
+                .runtime
+                .ratchet_tree_custody()
+                .custody_ends_at(&blob, now)?
+                .filter(|until| now < *until)
+            else {
+                continue;
+            };
             let seed = if interval == 0 {
                 &[][..]
             } else {
@@ -642,18 +675,17 @@ impl AppClient {
                 }
                 jitter_seed.as_deref().unwrap_or(&[])
             };
-            if next_blob_repair_due_at(&blob, interval, seed).is_some_and(|due| now >= due) {
-                selected = Some(blob);
+            if next_blob_repair_due_at(&blob, until, interval, seed).is_some_and(|due| now >= due) {
+                selected = Some((blob, until));
                 break;
             }
         }
-        if let Some(meta) = selected
+        if let Some((meta, available_until)) = selected
             && let Some(mut blob) = self
                 .runtime
                 .ratchet_tree_custody()
                 .outbound_blob(&meta.blob_sha256)?
         {
-            let available_until = blob.available_until.unwrap_or(0);
             let mut locators = std::mem::take(&mut blob.locators);
             if blob.repair_attempts > 0
                 && let Some((recorded_at, failed)) = self
@@ -973,18 +1005,16 @@ mod tests {
         let short_due = repair_check_due_at(&meta, 600, &seed_a);
         assert!(short_due >= t0 + 600 && short_due <= t0 + 1_200);
 
-        // Retry backoff cannot fire earlier than `check_due`, and checks at/past `available_until` return `None`.
+        // Retry backoff cannot fire earlier than `check_due`, and checks at/past the end of custody return `None`.
         let with_retry = sample_meta(0x5a, None, Some(due_a + 300));
         assert_eq!(
-            next_blob_repair_due_at(&with_retry, base, &seed_a),
+            next_blob_repair_due_at(&with_retry, due_a + 301, base, &seed_a),
             Some(due_a + 300)
         );
-        let near_deadline = sample_meta(
-            0x5a,
-            Some(t0 + RATCHET_TREE_CUSTODY_RETENTION_SECS - 100),
-            None,
+        assert_eq!(
+            next_blob_repair_due_at(&with_retry, due_a + 300, base, &seed_a),
+            None
         );
-        assert_eq!(next_blob_repair_due_at(&near_deadline, base, &seed_a), None);
 
         // Zero interval override runs immediately before verification, then waits 1s.
         assert_eq!(repair_check_due_at(&meta, 0, &seed_a), 0);

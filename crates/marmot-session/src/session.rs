@@ -457,6 +457,9 @@ pub struct AccountDeviceSession {
     pub(super) sealer: Arc<dyn InboxSealer>,
     founding_welcome_clock: Arc<dyn WallClock>,
     founding_welcomes_unfinished: bool,
+    /// The last sealing pass held an external-tree Welcome whose Commit is
+    /// not selected now.
+    tree_welcomes_await_commit: bool,
     hydration_cursor: HydrationCursor,
     #[cfg(feature = "test-support")]
     fail_next_founding_welcome_ref_lookup: bool,
@@ -835,6 +838,7 @@ impl AccountDeviceSession {
             sealer: config.sealer,
             founding_welcome_clock,
             founding_welcomes_unfinished: true,
+            tree_welcomes_await_commit: false,
             hydration_cursor: HydrationCursor::default(),
             #[cfg(feature = "test-support")]
             fail_next_founding_welcome_ref_lookup: false,
@@ -2806,6 +2810,15 @@ impl AccountDeviceSession {
         Ok(self.engine.owed_sibling_welcomes(now)?)
     }
 
+    /// See [`cgka_engine::Engine::owed_sibling_delivery`].
+    pub fn owed_sibling_delivery(
+        &self,
+        id: &MessageId,
+        now: Timestamp,
+    ) -> SessionResult<Option<OwedSiblingWelcome>> {
+        Ok(self.engine.owed_sibling_delivery(id, now)?)
+    }
+
     /// See [`cgka_engine::Engine::peek_owed_sibling_welcomes`].
     pub fn peek_owed_sibling_welcomes(
         &self,
@@ -2859,25 +2872,29 @@ impl AccountDeviceSession {
     /// association on the session connection, before external publication.
     pub fn reserve_sibling_welcome_carrier(
         &self,
-        id: &MessageId,
+        owed: &OwedSiblingWelcome,
         device_group: &GroupId,
         target: &cgka_traits::app_components::DeviceSlotId,
         carrier: &[u8],
         created_at: u64,
     ) -> SessionResult<bool> {
         self.storage.reserve_sibling_welcome_carrier(
-            id,
+            &owed.id,
             device_group,
             target,
             carrier,
             created_at,
-            || Ok(self.engine.carry_sibling_welcome(id, carrier)?),
+            || Ok(self.engine.carry_sibling_welcome(owed, carrier)?),
         )
     }
 
     /// See [`cgka_engine::Engine::carry_sibling_welcome`].
-    pub fn carry_sibling_welcome(&self, id: &MessageId, carrier: &[u8]) -> SessionResult<bool> {
-        Ok(self.engine.carry_sibling_welcome(id, carrier)?)
+    pub fn carry_sibling_welcome(
+        &self,
+        owed: &OwedSiblingWelcome,
+        carrier: &[u8],
+    ) -> SessionResult<bool> {
+        Ok(self.engine.carry_sibling_welcome(owed, carrier)?)
     }
 
     /// See [`cgka_engine::Engine::sibling_welcome_delivered`].
@@ -3064,7 +3081,7 @@ impl AccountDeviceSession {
     /// external publication (reusing the durable resend-tracking table).
     pub fn reserve_sibling_recovery_welcome_carrier(
         &self,
-        id: &MessageId,
+        owed: &OwedSiblingWelcome,
         device_group: &GroupId,
         target: &DeviceSlotId,
         carrier: &[u8],
@@ -3072,21 +3089,21 @@ impl AccountDeviceSession {
     ) -> SessionResult<bool> {
         self.engine.check_group_live(device_group)?;
         self.storage.reserve_sibling_welcome_carrier(
-            id,
+            &owed.id,
             device_group,
             target,
             carrier,
             created_at,
-            || Ok(self.engine.carry_sibling_recovery_welcome(id, carrier)?),
+            || Ok(self.engine.carry_sibling_recovery_welcome(owed, carrier)?),
         )
     }
 
     pub fn carry_sibling_recovery_welcome(
         &self,
-        id: &MessageId,
+        owed: &OwedSiblingWelcome,
         carrier: &[u8],
     ) -> SessionResult<bool> {
-        Ok(self.engine.carry_sibling_recovery_welcome(id, carrier)?)
+        Ok(self.engine.carry_sibling_recovery_welcome(owed, carrier)?)
     }
 
     pub fn sibling_recovery_welcome_delivered(
@@ -4160,7 +4177,7 @@ impl AccountDeviceSession {
     pub fn bind_sealed_ratchet_tree_welcomes(
         &mut self,
         sealed: &[SealedWelcome],
-        releases: &[([u8; 32], u64, u64)],
+        releases: &[(MessageId, u64, u64)],
         fanout: Option<&OutboundFanout>,
     ) -> SessionResult<()> {
         self.engine
@@ -4204,11 +4221,27 @@ impl AccountDeviceSession {
         self.founding_welcomes_unfinished
     }
 
+    /// Whether an external-tree Welcome that the last sealing pass held may be
+    /// sealed now, because its Commit was selected again.
+    pub(super) fn held_tree_welcome_is_ready(&self) -> SessionResult<bool> {
+        if !self.tree_welcomes_await_commit {
+            return Ok(false);
+        }
+        let (welcomes, _) = self.engine.unsealed_owed_welcomes_with_refs()?;
+        for (welcome, pending) in welcomes {
+            if pending.is_some() && !self.sent_welcome_awaits_commit(&welcome.local_id)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) async fn seal_owed_founding_welcomes(
         &mut self,
         pow_for_recipient: impl Fn(&MemberId) -> u8,
     ) -> SessionResult<Vec<TransportMessage>> {
         self.founding_welcomes_unfinished = true;
+        self.tree_welcomes_await_commit = false;
         let (welcomes, unread) = self.engine.unsealed_owed_welcomes_with_refs()?;
         self.founding_welcomes_unfinished = unread;
         let pow_targets: HashMap<MemberId, u8> = welcomes
@@ -4844,7 +4877,9 @@ impl AccountDeviceSession {
     /// Seal and bind each of the unsealed `Founding` or `ConfirmedCommit`
     /// `welcomes` it can, and return the sealed messages bound. One Welcome
     /// that fails to seal (or whose staged external blob is missing
-    /// locators) holds back no other.
+    /// locators) holds back no other. Sealing is what releases a Welcome with
+    /// an external tree: it names the deadline, so each gets its own full
+    /// retention here, and none is sealed while its Commit is not selected.
     async fn seal_founding_welcomes(
         &mut self,
         welcomes: &[UnsealedOwedWelcome],
@@ -4855,19 +4890,30 @@ impl AccountDeviceSession {
             return Vec::new();
         }
         // An immediate create can be dropped while waiting for its signer.
-        type ReleaseTuple = ([u8; 32], u64, u64);
         let mut unfinished = std::mem::replace(&mut self.founding_welcomes_unfinished, true);
-        let mut sealed_entries: Vec<(SealedWelcome, Option<ReleaseTuple>)> =
-            Vec::with_capacity(welcomes.len());
+        let mut sealed: Vec<SealedWelcome> = Vec::with_capacity(welcomes.len());
+        let mut releases: Vec<(MessageId, u64, u64)> = Vec::new();
         let retention_secs = self.engine.ratchet_tree_custody().policy().retention_secs;
         for (welcome, pending_ref) in welcomes {
             if !self.founding_welcome_may_seal(&welcome.local_id, &mut unfinished) {
                 continue;
             }
-            let now_secs = self.founding_welcome_clock.now().0;
             let mut welcome_to_seal = welcome.clone();
-            let mut release_entry = None;
             if let Some(pending) = pending_ref {
+                // Sealing the ones before it may have taken a while.
+                let now_secs = self.founding_welcome_clock.now().0;
+                let available_until = now_secs.saturating_add(retention_secs);
+                match self.sent_welcome_awaits_commit(&welcome.local_id) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        self.tree_welcomes_await_commit = true;
+                        continue;
+                    }
+                    Err(_) => {
+                        unfinished = true;
+                        continue;
+                    }
+                }
                 let Ok(Some(blob)) = self
                     .engine
                     .ratchet_tree_custody()
@@ -4878,13 +4924,6 @@ impl AccountDeviceSession {
                 };
                 if blob.state == OutboundRatchetTreeBlobState::Condemned || blob.locators.is_empty()
                 {
-                    let _ = self.expire_sent_welcome(&welcome.local_id, Timestamp(now_secs));
-                    continue;
-                }
-                let available_until = blob
-                    .available_until
-                    .unwrap_or_else(|| now_secs.saturating_add(retention_secs));
-                if now_secs >= available_until {
                     let _ = self.expire_sent_welcome(&welcome.local_id, Timestamp(now_secs));
                     continue;
                 }
@@ -4902,7 +4941,7 @@ impl AccountDeviceSession {
                         pq_wrap: None,
                     })
                     .ratchet_tree_reference = Some(reference);
-                release_entry = Some((pending.blob_sha256, now_secs, available_until));
+                releases.push((welcome.local_id.clone(), now_secs, available_until));
             }
             let pow = welcome_pow.get(&welcome.recipient).copied().unwrap_or(0);
             let seal = self.sealer.seal_welcome_for_pow(&welcome_to_seal, pow);
@@ -4914,39 +4953,16 @@ impl AccountDeviceSession {
                     .and_then(Result::ok),
             };
             if let Some((message, rewrap_material)) = sealed_wrap {
-                sealed_entries.push((
-                    SealedWelcome {
-                        local_id: welcome.local_id.clone(),
-                        message,
-                        rewrap_material,
-                    },
-                    release_entry,
-                ));
+                sealed.push(SealedWelcome {
+                    local_id: welcome.local_id.clone(),
+                    message,
+                    rewrap_material,
+                });
             } else {
                 unfinished = true;
             }
         }
-        sealed_entries.retain(|(welcome, _)| {
-            self.founding_welcome_may_seal(&welcome.local_id, &mut unfinished)
-        });
-        let mut sealed: Vec<SealedWelcome> = Vec::with_capacity(sealed_entries.len());
-        let mut release_bounds: BTreeMap<[u8; 32], (u64, u64)> = BTreeMap::new();
-        for (entry, release) in sealed_entries {
-            sealed.push(entry);
-            if let Some((sha, released_at, available_until)) = release {
-                release_bounds
-                    .entry(sha)
-                    .and_modify(|(min_rel, max_until)| {
-                        *min_rel = (*min_rel).min(released_at);
-                        *max_until = (*max_until).max(available_until);
-                    })
-                    .or_insert((released_at, available_until));
-            }
-        }
-        let releases: Vec<([u8; 32], u64, u64)> = release_bounds
-            .into_iter()
-            .map(|(sha, (released_at, available_until))| (sha, released_at, available_until))
-            .collect();
+        sealed.retain(|welcome| self.founding_welcome_may_seal(&welcome.local_id, &mut unfinished));
         if !sealed.is_empty()
             && let Err(error) = self.bind_sealed_ratchet_tree_welcomes(&sealed, &releases, None)
         {

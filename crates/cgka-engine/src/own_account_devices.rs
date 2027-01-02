@@ -32,6 +32,7 @@ use crate::commit_class::CommitClass;
 use crate::engine::Engine;
 use crate::private_key_packages::SiblingWelcome;
 use crate::provider::EngineOpenMlsProvider;
+use crate::ratchet_tree_custody::{UNRELEASED, accept_handoff, settle_blob, sibling_delivery_tree};
 use cgka_traits::app_components::{
     DeviceRosterV1, DeviceSlotId, MAX_LEAVES_PER_ACCOUNT, valid_sibling_welcome_relays,
 };
@@ -100,7 +101,9 @@ pub struct OwedSiblingWelcome {
     pub id: MessageId,
     /// The chat the Welcome joins.
     pub group_id: GroupId,
-    /// The encoded sibling Welcome: a 461's content once base64-encoded.
+    /// The encoded sibling Welcome: a 461's content once base64-encoded. One
+    /// that was not released yet names the deadline its ratchet tree gets if
+    /// this content is reserved ([`Engine::carry_sibling_welcome`]).
     pub content: Vec<u8>,
     /// The app event id of the 461 sent to carry it, while that send is not
     /// resolved.
@@ -828,28 +831,13 @@ impl<S: StorageProvider> Engine<S> {
                 EpochId(0),
                 cgka_traits::storage::OpenMlsContentFilter::NoOpenMlsMessage,
             )? {
-                let Ok(StoredMessagePayload::OutboundSiblingWelcome {
-                    welcome,
-                    deliver_until,
-                    carrier,
-                    origin,
-                    ..
-                }) = StoredMessagePayload::decode(&record.payload)
+                let Ok(payload @ StoredMessagePayload::OutboundSiblingWelcome { .. }) =
+                    StoredMessagePayload::decode(&record.payload)
                 else {
                     continue;
                 };
                 has_stored_rows = true;
-                if self.check_sibling_welcome_origin(&record, &origin, persist_withdrawn)?
-                    == SiblingWelcomeOriginState::Ready
-                    && !self.sibling_welcome_expired(&welcome, deliver_until, now)
-                {
-                    owed.push(OwedSiblingWelcome {
-                        id: record.id,
-                        group_id: group_id.clone(),
-                        content: welcome,
-                        carrier,
-                    });
-                }
+                owed.extend(self.owed_sibling_welcome(record, payload, now, persist_withdrawn)?);
             }
         }
         Ok(OwedSiblingWelcomePeek {
@@ -858,17 +846,71 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
+    /// The sibling or recovery Welcome `id` read again at `now`, `None` once
+    /// it is not owed any more. The host calls this right before it builds the
+    /// carrier, as the passes before it may have taken a while and the
+    /// recipient's time with the ratchet tree starts here.
+    pub fn owed_sibling_delivery(
+        &self,
+        id: &MessageId,
+        now: Timestamp,
+    ) -> Result<Option<OwedSiblingWelcome>, EngineError> {
+        let record = match self.storage.get_message(id) {
+            Ok(record) if record.state == MessageState::Sent => record,
+            Ok(_) | Err(StorageError::NotFound) => return Ok(None),
+            Err(error) => return Err(EngineError::Storage(error)),
+        };
+        match StoredMessagePayload::decode(&record.payload) {
+            Ok(payload @ StoredMessagePayload::OutboundSiblingWelcome { .. }) => {
+                self.owed_sibling_welcome(record, payload, now, true)
+            }
+            Ok(payload @ StoredMessagePayload::OutboundSiblingRecoveryWelcome { .. }) => {
+                self.owed_sibling_recovery_welcome(record, payload, now)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The sibling Welcome stored as `payload` in `record`, if it may be
+    /// delivered at `now`.
+    fn owed_sibling_welcome(
+        &self,
+        record: MessageRecord,
+        payload: StoredMessagePayload,
+        now: Timestamp,
+        persist_withdrawn: bool,
+    ) -> Result<Option<OwedSiblingWelcome>, EngineError> {
+        let StoredMessagePayload::OutboundSiblingWelcome {
+            welcome,
+            deliver_until,
+            carrier,
+            origin,
+            ..
+        } = payload
+        else {
+            return Ok(None);
+        };
+        if self.check_sibling_welcome_origin(&record, &origin, persist_withdrawn)?
+            != SiblingWelcomeOriginState::Ready
+            || self.sibling_welcome_expired(&welcome, deliver_until, now)
+        {
+            return Ok(None);
+        }
+        Ok(Some(OwedSiblingWelcome {
+            id: record.id,
+            group_id: record.group_id,
+            content: with_release_deadline(welcome, self.release_deadline(now))?,
+            carrier,
+        }))
+    }
+
     fn sibling_welcome_expired(
         &self,
         welcome: &[u8],
         deliver_until: Timestamp,
         now: Timestamp,
     ) -> bool {
-        self.sibling_welcome_delivery_expired(deliver_until, now, || {
-            SiblingWelcome::decode(welcome)
-                .ok()
-                .and_then(|decoded| decoded.ratchet_tree)
-        })
+        self.sibling_welcome_delivery_expired(deliver_until, now, || sibling_welcome_tree(welcome))
     }
 
     pub(crate) fn sibling_welcome_delivery_expired(
@@ -883,18 +925,48 @@ impl<S: StorageProvider> Engine<S> {
         let Some(ratchet_tree) = ratchet_tree() else {
             return false;
         };
-        if now.0 >= ratchet_tree.available_until {
+        let unreleased = ratchet_tree.available_until == UNRELEASED;
+        if !unreleased && now.0 >= ratchet_tree.available_until {
             return true;
         }
-        self.storage
+        // The blob's own deadline is the latest of all its deliveries, so it
+        // says nothing about this one.
+        match self
+            .storage
             .get_outbound_ratchet_tree_blob(&ratchet_tree.blob_sha256)
-            .ok()
-            .flatten()
-            .is_some_and(|blob| {
-                blob.state == OutboundRatchetTreeBlobState::Condemned
-                    || blob.available_until.is_some_and(|until| now.0 >= until)
-            })
+        {
+            Ok(Some(blob)) => blob.state == OutboundRatchetTreeBlobState::Condemned,
+            Ok(None) => unreleased,
+            Err(_) => false,
+        }
     }
+
+    /// The deadline of a delivery that is released at `now`.
+    pub(crate) fn release_deadline(&self, now: Timestamp) -> u64 {
+        now.0
+            .saturating_add(self.ratchet_tree_custody_policy.retention_secs)
+    }
+
+    /// Retire the sibling or recovery delivery `record` for good, and end the
+    /// custody of its ratchet tree if nothing else keeps it.
+    pub(crate) fn end_sibling_delivery(&self, record: &MessageRecord) -> Result<(), EngineError> {
+        let tree = StoredMessagePayload::decode(&record.payload)
+            .ok()
+            .and_then(|payload| sibling_delivery_tree(&payload));
+        self.storage.with_transaction(|storage| {
+            self.update_stored_message_state(&record.id, MessageState::Failed)?;
+            if let Some(tree) = tree {
+                settle_blob(
+                    storage,
+                    &record.group_id,
+                    &tree.blob_sha256,
+                    self.wall_clock.now().0,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// End pending new delivery of sibling Welcomes (`kind 461` and `kind 479`)
     /// and discard all reserved `SiblingRecovery` private KeyPackages when the
     /// host cuts device-group trust. Only Sent source records retire; delivered
@@ -919,14 +991,14 @@ impl<S: StorageProvider> Engine<S> {
                                 | StoredMessagePayload::OutboundSiblingRecoveryWelcome { .. }
                                 | StoredMessagePayload::StagedSiblingRecoveryWelcome { .. })
                         ) {
-                            pending.push(record.id);
+                            pending.push(record);
                         }
                         true
                     },
                 )?;
                 // The visitor may hold the storage connection lock.
-                for id in pending {
-                    self.update_stored_message_state(&id, MessageState::Failed)?;
+                for record in pending {
+                    self.end_sibling_delivery(&record)?;
                 }
             }
             // Also discard every active sibling recovery grant (resolving any
@@ -1008,7 +1080,7 @@ impl<S: StorageProvider> Engine<S> {
             })?
             .to;
         let Some(entry) = roster.devices.get(&target) else {
-            self.update_stored_message_state(id, MessageState::Failed)?;
+            self.end_sibling_delivery(&record)?;
             return Ok(SiblingWelcomeResendOutcome::Complete);
         };
         if matches!(
@@ -1083,7 +1155,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(true);
         }
         if self.sibling_welcome_expired(&welcome, deliver_until, now) {
-            self.update_stored_message_state(id, MessageState::Failed)?;
+            self.end_sibling_delivery(&record)?;
             return Ok(true);
         }
         Ok(self.check_sibling_welcome_origin(&record, &origin, true)?
@@ -1188,7 +1260,7 @@ impl<S: StorageProvider> Engine<S> {
         };
         if disposition == Withdrawn {
             if persist_withdrawn {
-                self.update_stored_message_state(&record.id, MessageState::Failed)?;
+                self.end_sibling_delivery(record)?;
             }
             return Ok(Withdrawn);
         }
@@ -1203,15 +1275,17 @@ impl<S: StorageProvider> Engine<S> {
         Ok(Ready)
     }
 
-    /// Record `carrier`, the app event id of the 461 about to carry the owed
-    /// sibling Welcome `id`, before that 461 is sent. `false`, recording
-    /// nothing, when the Welcome is not owed or already has a carrier.
+    /// Record `carrier`, the app event id of the 461 about to carry `owed`,
+    /// before that 461 is sent. This releases a Welcome that was held until
+    /// now: its content, with the ratchet tree deadline it names, is stored as
+    /// it is and sent unchanged from then on. `false`, recording nothing, when
+    /// the Welcome is not owed with this content or already has a carrier.
     pub fn carry_sibling_welcome(
         &self,
-        id: &MessageId,
+        owed: &OwedSiblingWelcome,
         carrier: &[u8],
     ) -> Result<bool, EngineError> {
-        self.update_owed_sibling_welcome(id, true, |current, _| {
+        self.update_owed_sibling_welcome(&owed.id, Some(&owed.content), |current, _| {
             if current.is_some() {
                 return false;
             }
@@ -1231,7 +1305,7 @@ impl<S: StorageProvider> Engine<S> {
         id: &MessageId,
         carrier: &[u8],
     ) -> Result<bool, EngineError> {
-        self.update_owed_sibling_welcome(id, false, |current, state| {
+        self.update_owed_sibling_welcome(id, None, |current, state| {
             let carried = current.as_deref() == Some(carrier);
             if carried {
                 *state = MessageState::Processed;
@@ -1248,7 +1322,7 @@ impl<S: StorageProvider> Engine<S> {
         id: &MessageId,
         carrier: &[u8],
     ) -> Result<bool, EngineError> {
-        self.update_owed_sibling_welcome(id, false, |current, _| {
+        self.update_owed_sibling_welcome(id, None, |current, _| {
             let carried = current.as_deref() == Some(carrier);
             if carried {
                 *current = None;
@@ -1260,11 +1334,12 @@ impl<S: StorageProvider> Engine<S> {
     /// Apply `update` to the carrier and state of the owed sibling Welcome
     /// `id`, writing them back when it returns `true`. Like withdrawal, it
     /// rechecks the Welcome's origin before changing its own row. Only a new
-    /// handoff requires Ready; an exact existing carrier can settle while Held.
+    /// handoff, which names the `handoff` content it sends, requires Ready; an
+    /// exact existing carrier can settle while Held.
     fn update_owed_sibling_welcome(
         &self,
         id: &MessageId,
-        new_handoff: bool,
+        handoff: Option<&[u8]>,
         update: impl FnOnce(&mut Option<Vec<u8>>, &mut MessageState) -> bool,
     ) -> Result<bool, EngineError> {
         let mut record = match self.storage.get_message(id) {
@@ -1277,7 +1352,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(false);
         }
         let Ok(StoredMessagePayload::OutboundSiblingWelcome {
-            welcome,
+            mut welcome,
             key_package_ref,
             deliver_until,
             mut carrier,
@@ -1286,18 +1361,32 @@ impl<S: StorageProvider> Engine<S> {
         else {
             return Ok(false);
         };
-        if new_handoff
-            && self.sibling_welcome_expired(&welcome, deliver_until, self.wall_clock.now())
-        {
+        let now = self.wall_clock.now();
+        if handoff.is_some() && self.sibling_welcome_expired(&welcome, deliver_until, now) {
             return Ok(false);
         }
         match self.check_sibling_welcome_origin(&record, &origin, true)? {
             SiblingWelcomeOriginState::Withdrawn => return Ok(false),
-            SiblingWelcomeOriginState::Held if new_handoff => return Ok(false),
+            SiblingWelcomeOriginState::Held if handoff.is_some() => return Ok(false),
             _ => {}
         }
         if !update(&mut carrier, &mut record.state) {
             return Ok(false);
+        }
+        let mut released = None;
+        if let Some(content) = handoff {
+            let Some(tree) = accept_handoff(
+                &welcome,
+                content,
+                self.release_deadline(now),
+                sibling_welcome_tree,
+                with_release_deadline,
+            )?
+            else {
+                return Ok(false);
+            };
+            welcome = content.to_vec();
+            released = tree.map(|tree| (MessageId::new(key_package_ref.clone()), tree));
         }
         record.payload = StoredMessagePayload::outbound_sibling_welcome(
             welcome,
@@ -1308,7 +1397,7 @@ impl<S: StorageProvider> Engine<S> {
         )
         .encode()
         .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
-        self.storage.put_message(&record)?;
+        self.store_sibling_delivery(&record, released.as_ref(), now)?;
         // Its state moves as an invite Welcome's does, with the same row.
         if record.state != previous {
             self.audit_group(
@@ -1323,6 +1412,28 @@ impl<S: StorageProvider> Engine<S> {
             );
         }
         Ok(true)
+    }
+
+    /// Store the sibling or recovery delivery `record` and, if this releases
+    /// it, the deadline of the tree it names, as one write.
+    pub(crate) fn store_sibling_delivery(
+        &self,
+        record: &MessageRecord,
+        released: Option<&(MessageId, RatchetTreeReference)>,
+        now: Timestamp,
+    ) -> Result<(), EngineError> {
+        self.storage.with_transaction(|storage| {
+            storage.put_message(record)?;
+            if let Some((key_package, tree)) = released {
+                storage.release_ratchet_tree_delivery(
+                    &tree.blob_sha256,
+                    key_package,
+                    now.0,
+                    tree.available_until,
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Stage only the requested by-value Adds/Removes, leaving the proposal
@@ -1433,6 +1544,25 @@ fn chat_sibling_add_refusal(
         return Ok(Some(SiblingAddRefusal::AccountLeaves));
     }
     Ok(None)
+}
+
+/// `welcome` as it leaves if it is released with its tree available until
+/// `available_until`. One that was released already, or names no tree, is
+/// returned unchanged.
+fn with_release_deadline(welcome: Vec<u8>, available_until: u64) -> Result<Vec<u8>, EngineError> {
+    if let Ok(mut decoded) = SiblingWelcome::decode(&welcome)
+        && let Some(tree) = &mut decoded.ratchet_tree
+        && tree.available_until == UNRELEASED
+    {
+        tree.available_until = available_until;
+        return decoded.encode();
+    }
+    Ok(welcome)
+}
+
+/// The ratchet tree that the encoded sibling `welcome` names.
+pub(crate) fn sibling_welcome_tree(welcome: &[u8]) -> Option<RatchetTreeReference> {
+    SiblingWelcome::decode(welcome).ok()?.ratchet_tree
 }
 
 /// The relays a sibling Welcome into `mls_group` carries: the chat's own,

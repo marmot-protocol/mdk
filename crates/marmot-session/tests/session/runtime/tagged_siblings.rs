@@ -801,7 +801,7 @@ mod tagged_siblings {
         assert!(
             adder
                 .runtime
-                .carry_sibling_welcome(&owed.id, &carrier)
+                .carry_sibling_welcome(owed, &carrier)
                 .unwrap()
         );
         let before = group_messages(adder).len();

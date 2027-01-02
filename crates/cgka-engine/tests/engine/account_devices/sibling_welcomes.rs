@@ -1108,12 +1108,12 @@ fn a_sibling_welcome_is_delivered_only_by_its_carrier() {
     let engine = &m.bob.engine;
 
     assert!(engine.carried_sibling_welcomes().unwrap().is_empty());
-    assert!(engine.carry_sibling_welcome(id, b"first").unwrap());
+    assert!(engine.carry_sibling_welcome(owed_now, b"first").unwrap());
     assert_eq!(
         engine.carried_sibling_welcomes().unwrap(),
         vec![(id.clone(), b"first".to_vec())]
     );
-    assert!(!engine.carry_sibling_welcome(id, b"second").unwrap());
+    assert!(!engine.carry_sibling_welcome(owed_now, b"second").unwrap());
     assert_eq!(owed(&m.bob)[0].carrier.as_deref(), Some(&b"first"[..]));
     assert!(!engine.sibling_welcome_send_failed(id, b"second").unwrap());
     assert!(!engine.sibling_welcome_delivered(id, b"second").unwrap());
@@ -1121,7 +1121,7 @@ fn a_sibling_welcome_is_delivered_only_by_its_carrier() {
     assert_eq!(owed(&m.bob)[0].carrier, None);
     assert!(engine.carried_sibling_welcomes().unwrap().is_empty());
 
-    assert!(engine.carry_sibling_welcome(id, b"second").unwrap());
+    assert!(engine.carry_sibling_welcome(owed_now, b"second").unwrap());
     assert_eq!(
         engine.carried_sibling_welcomes().unwrap(),
         vec![(id.clone(), b"second".to_vec())]
@@ -1130,7 +1130,7 @@ fn a_sibling_welcome_is_delivered_only_by_its_carrier() {
     assert!(engine.sibling_welcome_delivered(id, b"second").unwrap());
     assert!(owed(&m.bob).is_empty());
     assert!(engine.carried_sibling_welcomes().unwrap().is_empty());
-    assert!(!engine.carry_sibling_welcome(id, b"third").unwrap());
+    assert!(!engine.carry_sibling_welcome(owed_now, b"third").unwrap());
     assert!(!engine.sibling_welcome_send_failed(id, b"second").unwrap());
     let [(MessageState::Processed, _)] = &sibling_rows(&m.bob, &gid)[..] else {
         panic!("one delivered sibling Welcome")
@@ -1158,7 +1158,7 @@ fn a_sibling_welcome_is_delivered_only_by_its_carrier() {
     assert!(
         m.bob
             .engine
-            .carry_sibling_welcome(&next_id, b"withdrawn")
+            .carry_sibling_welcome(next, b"withdrawn")
             .unwrap()
     );
     assert_eq!(
@@ -1265,7 +1265,8 @@ fn a_delivered_sibling_welcome_writes_its_state_row() {
     let gid = m.gid.clone();
     let sibling = handed(&mut new[0], slot(2), slot(1));
     send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid);
-    let id = owed(&m.bob).remove(0).id;
+    let welcome = owed(&m.bob).remove(0);
+    let id = welcome.id.clone();
     let sibling = handed(&mut new[1], slot(3), slot(1));
     send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid);
     let Device { engine, storage } = m.bob;
@@ -1284,13 +1285,21 @@ fn a_delivered_sibling_welcome_writes_its_state_row() {
     );
     let epoch = bob.storage.get_message(&id).unwrap().epoch.0;
 
-    assert!(bob.engine.carry_sibling_welcome(&id, b"first").unwrap());
+    assert!(
+        bob.engine
+            .carry_sibling_welcome(&welcome, b"first")
+            .unwrap()
+    );
     assert!(
         bob.engine
             .sibling_welcome_send_failed(&id, b"first")
             .unwrap()
     );
-    assert!(bob.engine.carry_sibling_welcome(&id, b"second").unwrap());
+    assert!(
+        bob.engine
+            .carry_sibling_welcome(&welcome, b"second")
+            .unwrap()
+    );
     assert!(state_rows.of(&id).is_empty());
     assert!(
         bob.engine
@@ -1359,7 +1368,7 @@ fn a_sibling_welcome_is_owed_until_its_key_package_expires() {
     assert!(
         !m.bob
             .engine
-            .carry_sibling_welcome(&selected.id, b"expired-carrier")
+            .carry_sibling_welcome(&selected, b"expired-carrier")
             .unwrap(),
         "a Welcome selected before expiry cannot acquire a new carrier at expiry"
     );
@@ -1463,8 +1472,14 @@ fn a_losing_sibling_add_holds_its_welcome_across_restart() {
     );
     let sibling = handed(&mut new[0], slot(2), slot(1));
     let own = send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid);
-    let id = owed(&m.bob)[0].id.clone();
-    assert!(m.bob.engine.carry_sibling_welcome(&id, b"carrier").unwrap());
+    let welcome = owed(&m.bob).remove(0);
+    let id = welcome.id.clone();
+    assert!(
+        m.bob
+            .engine
+            .carry_sibling_welcome(&welcome, b"carrier")
+            .unwrap()
+    );
     let Device { engine, storage } = m.bob;
     drop(engine);
     m.bob = super::device_roster::roster_device_on(storage, b"bob");
@@ -1496,7 +1511,7 @@ fn a_losing_sibling_add_holds_its_welcome_across_restart() {
         bob.storage.get_message(&id).unwrap().state,
         MessageState::Sent
     );
-    assert!(!bob.engine.carry_sibling_welcome(&id, b"new").unwrap());
+    assert!(!bob.engine.carry_sibling_welcome(&welcome, b"new").unwrap());
     assert!(
         bob.engine
             .sibling_welcome_delivered(&id, b"carrier")
@@ -1516,7 +1531,8 @@ fn sibling_welcome_origin_unknown_and_settling_hold_but_terminal_retires_after_r
     let gid = m.gid.clone();
     let sibling = handed(&mut new[0], slot(2), slot(1));
     send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid);
-    let id = owed(&m.bob)[0].id.clone();
+    let welcome = owed(&m.bob).remove(0);
+    let id = welcome.id.clone();
     let StoredMessagePayload::OutboundSiblingWelcome {
         origin: cgka_traits::message::SiblingWelcomeOrigin::ConfirmedCommit(origin),
         ..
@@ -1528,7 +1544,7 @@ fn sibling_welcome_origin_unknown_and_settling_hold_but_terminal_retires_after_r
     assert!(
         m.bob
             .engine
-            .carry_sibling_welcome(&id, b"before-unknown")
+            .carry_sibling_welcome(&welcome, b"before-unknown")
             .unwrap()
     );
     m.bob.storage.delete_message(&origin).unwrap();
@@ -1557,13 +1573,18 @@ fn sibling_welcome_origin_unknown_and_settling_hold_but_terminal_retires_after_r
         m.bob.storage.get_message(&id).unwrap().state,
         MessageState::Sent
     );
-    assert!(!m.bob.engine.carry_sibling_welcome(&id, b"unknown").unwrap());
+    assert!(
+        !m.bob
+            .engine
+            .carry_sibling_welcome(&welcome, b"unknown")
+            .unwrap()
+    );
     m.bob.storage.put_message(&commit).unwrap();
     assert_eq!(owed(&m.bob).len(), 1);
     assert!(
         m.bob
             .engine
-            .carry_sibling_welcome(&id, b"before-settling")
+            .carry_sibling_welcome(&welcome, b"before-settling")
             .unwrap()
     );
     let SendResult::GroupEvolution { pending, .. } = m
@@ -1589,7 +1610,7 @@ fn sibling_welcome_origin_unknown_and_settling_hold_but_terminal_retires_after_r
     assert!(
         !m.bob
             .engine
-            .carry_sibling_welcome(&id, b"settling")
+            .carry_sibling_welcome(&welcome, b"settling")
             .unwrap()
     );
     m.bob.engine.publish_failed(pending).unwrap();
@@ -1616,7 +1637,11 @@ fn sibling_welcome_origin_unknown_and_settling_hold_but_terminal_retires_after_r
         bob.storage.get_message(&id).unwrap().state,
         MessageState::Failed
     );
-    assert!(!bob.engine.carry_sibling_welcome(&id, b"retired").unwrap());
+    assert!(
+        !bob.engine
+            .carry_sibling_welcome(&welcome, b"retired")
+            .unwrap()
+    );
 }
 
 /// Development binaries once discarded an outbound Welcome's origin. Such
@@ -1628,7 +1653,8 @@ fn an_unproven_development_sibling_welcome_is_not_handed_off_after_reopen() {
     let gid = m.gid.clone();
     let sibling = handed(&mut new[0], slot(2), slot(1));
     send_commit(&mut m.bob, add_own_devices(&gid, vec![sibling]), &gid);
-    let id = owed(&m.bob)[0].id.clone();
+    let welcome = owed(&m.bob).remove(0);
+    let id = welcome.id.clone();
     let mut record = m.bob.storage.get_message(&id).unwrap();
     let mut legacy = StoredMessagePayload::decode(&record.payload).unwrap();
     let StoredMessagePayload::OutboundSiblingWelcome {
@@ -1651,7 +1677,7 @@ fn an_unproven_development_sibling_welcome_is_not_handed_off_after_reopen() {
         MessageState::Failed
     );
     assert!(bob.engine.carried_sibling_welcomes().unwrap().is_empty());
-    assert!(!bob.engine.carry_sibling_welcome(&id, b"new").unwrap());
+    assert!(!bob.engine.carry_sibling_welcome(&welcome, b"new").unwrap());
 }
 
 /// Each sibling Add the sender cannot back with a sibling Welcome is refused
@@ -2310,7 +2336,7 @@ fn delivered_sibling_welcome_repair_uses_target_participation_not_the_adds_tag()
         let original = owed(&phone).remove(0);
         phone
             .engine
-            .carry_sibling_welcome(&original.id, b"first")
+            .carry_sibling_welcome(&original, b"first")
             .unwrap();
         phone
             .engine
@@ -2448,7 +2474,7 @@ fn delivered_sibling_welcome_repair_uses_target_participation_not_the_adds_tag()
         );
         phone
             .engine
-            .carry_sibling_welcome(&original.id, b"second")
+            .carry_sibling_welcome(&original, b"second")
             .unwrap();
         phone
             .engine
@@ -2561,7 +2587,7 @@ fn sibling_welcome_expiry_is_terminal_before_timing_and_highwater_retire() {
     let original = owed(&phone).remove(0);
     phone
         .engine
-        .carry_sibling_welcome(&original.id, b"first")
+        .carry_sibling_welcome(&original, b"first")
         .unwrap();
     phone
         .engine
@@ -2590,9 +2616,7 @@ fn sibling_welcome_expiry_is_terminal_before_timing_and_highwater_retire() {
                 &slot(2),
                 b"prepared",
                 NOW,
-                || phone
-                    .engine
-                    .carry_sibling_welcome(&original.id, b"prepared")
+                || phone.engine.carry_sibling_welcome(&original, b"prepared")
             )
             .unwrap()
     );
@@ -2643,7 +2667,7 @@ fn sibling_welcome_expiry_is_terminal_before_timing_and_highwater_retire() {
         "late outcome cannot resurrect terminal original"
     );
     assert!(
-        matches!(storage.reserve_sibling_welcome_carrier::<EngineError>(&original.id, &device_group, &slot(2), b"rollback", NOW-1, || phone.engine.carry_sibling_welcome(&original.id, b"rollback")), Err(EngineError::Storage(cgka_traits::StorageError::Backend(message))) if message == "sibling Welcome readiness changed")
+        matches!(storage.reserve_sibling_welcome_carrier::<EngineError>(&original.id, &device_group, &slot(2), b"rollback", NOW-1, || phone.engine.carry_sibling_welcome(&original, b"rollback")), Err(EngineError::Storage(cgka_traits::StorageError::Backend(message))) if message == "sibling Welcome readiness changed")
     );
     assert!(
         storage

@@ -2111,11 +2111,14 @@ pub trait RatchetTreeCustodyStorage {
         uploaded_at: u64,
     ) -> StorageResult<()>;
 
-    /// Atomically mark a blob `Released` (keeping the latest `available_until` across all
-    /// deliveries referencing it) and promote any `Unreleased` custody rows to `Active`.
-    fn release_ratchet_tree_blob(
+    /// Atomically record that one delivery referencing a blob was released: mark the blob
+    /// `Released`, keeping the latest `available_until` across its released deliveries, and
+    /// make the custody row of `key_package_event_id` `Active` with this delivery's own
+    /// deadline. Every other delivery's row is left alone.
+    fn release_ratchet_tree_delivery(
         &self,
         blob_sha256: &[u8; 32],
+        key_package_event_id: &MessageId,
         released_at: u64,
         available_until: u64,
     ) -> StorageResult<()>;

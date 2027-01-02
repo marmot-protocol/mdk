@@ -484,6 +484,13 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
 - **File:** `engine/account_devices/sibling_recovery.rs`
   - **Owns:** Phase 1 sibling device-group healing (`kind 479`, `mdk#5252`): D72 structural preservation on `kind 461` plus `PrivateKeyPackageKind::SiblingRecovery` isolation from `kind 460` at-cap reissuance and retention bounds, `#2672` `sign_group_recovery` usable-copy refusal, `AlreadyConverged` refusal vs same-epoch `Unrecoverable` heal, coordinator eligibility matrix (device group prohibition, `account-devices.v1` non-admin vs admin, removed/absent leaf, `self_removed_sibling_slots`), durable other-account application-message corroboration across encrypted SQLite reopen and fail-closed convergence branch-rewind clearing (ignoring unacknowledged losing-branch `pending_application_events`), durable `StagedSiblingRecoveryWelcome`/`OutboundSiblingRecoveryWelcome` coordinator restart before and after confirm for inline and `ExternalReference` modes, PQ `0x8014` advertised sibling recovery, hybrid consent (`Installed` with matching live/stored `GroupJoined.explicitly_confirmed` and idempotent redelivery vs `AwaitingConfirmation` -> `confirm_group_rejoin` / `decline_group_rejoin` / `PreparedRejoin` with persisted grant token and expiry enforcement), pre-fork shared commit preservation (no spurious `OwnCommitIntent` re-issue, owed invite drop, or blob condemnation) alongside taller-fork superseded commit retirement, stale `local_state_token` and mismatched grant/expiry refusals, `Unrecoverable` auto-install, and `SiblingWelcomeV4` external ratchet-tree fetch/join round-trip.
 
+- **File:** `engine/account_devices/ratchet_tree_release.rs`
+  - **Owns:** How long the ratchet-tree blob of a same-account Add or a recovery Commit stays available: each delivery's
+    own full period from its release, a held one keeping the blob past the first deadline and an encrypted restart, the
+    unchanged deadline of a delivery sent again or stored before deliveries had their own, and custody ending with the
+    Commit or with the last delivery that could still leave. The same rule for transport Welcomes is in
+    `engine/ratchet_tree_reference.rs`.
+
 - **File:** `engine/account_devices/tagged_siblings.rs`
   - **Owns:** No tests. Its fixtures (`tagged_devices`, `tag_devices`, `found_routed_group`,
     `found_group_routed_with`, `handed`, `assert_joins_from`) are how the same-account tests in

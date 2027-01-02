@@ -92,7 +92,9 @@ where
         } else {
             Vec::new()
         };
-        if founding_welcomes_unfinished && !live_groups.is_empty() {
+        if (founding_welcomes_unfinished && !live_groups.is_empty())
+            || self.session.held_tree_welcome_is_ready()?
+        {
             due.owed();
         }
         if self

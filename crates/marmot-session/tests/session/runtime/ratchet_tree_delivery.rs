@@ -111,6 +111,7 @@ mod ratchet_tree_delivery_tests {
         key: &SqlCipherKey,
         account: &[u8],
         clock: Arc<cgka_engine::convergence_clock::ManualConvergenceClock>,
+        sealer: Arc<dyn InboxSealer>,
     ) -> SessionConfig {
         let mut registry = selfremove_registry();
         registry.register(
@@ -126,7 +127,7 @@ mod ratchet_tree_delivery_tests {
             duplicate_test_key(key),
             pad32(account),
             Box::new(MockPeeler),
-            Arc::new(MockSealer),
+            sealer,
         )
         .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
             keys: deterministic_nostr_keys(account),
@@ -203,6 +204,7 @@ mod ratchet_tree_delivery_tests {
                 &key,
                 alice_name.as_bytes(),
                 Arc::clone(&alice_clock),
+                Arc::new(MockSealer),
             ))
             .unwrap();
             let mut bob_session = AccountDeviceSession::open(rtd_session_config(
@@ -210,6 +212,7 @@ mod ratchet_tree_delivery_tests {
                 &key,
                 bob_name.as_bytes(),
                 Arc::clone(&bob_clock),
+                Arc::new(MockSealer),
             ))
             .unwrap();
             let mut carol_session = AccountDeviceSession::open(rtd_session_config(
@@ -217,6 +220,7 @@ mod ratchet_tree_delivery_tests {
                 &key,
                 carol_name.as_bytes(),
                 Arc::clone(&carol_clock),
+                Arc::new(MockSealer),
             ))
             .unwrap();
 
@@ -686,6 +690,148 @@ mod ratchet_tree_delivery_tests {
         }
     }
 
+    /// Sealing one Welcome takes this long, as with a slow remote signer.
+    const SLOW_SEAL_SECS: u64 = 30;
+
+    struct SlowSealer(Arc<TestWallClock>);
+
+    #[async_trait]
+    impl InboxSealer for SlowSealer {
+        async fn unseal(&self, msg: &TransportMessage) -> Result<PeeledMessage, PeelerError> {
+            MockSealer.unseal(msg).await
+        }
+
+        async fn seal_welcome(
+            &self,
+            welcome: &OutboundWelcome,
+        ) -> Result<TransportMessage, PeelerError> {
+            self.0.set(self.0.now().0 + SLOW_SEAL_SECS);
+            MockSealer.seal_welcome(welcome).await
+        }
+
+        async fn seal_group_recovery(
+            &self,
+            message: &cgka_traits::GroupRecoveryMessage,
+            recipient: &MemberId,
+        ) -> Result<TransportMessage, PeelerError> {
+            MockSealer.seal_group_recovery(message, recipient).await
+        }
+
+        fn sealed_welcome_len(&self, welcome: &OutboundWelcome) -> usize {
+            MockSealer.sealed_welcome_len(welcome)
+        }
+    }
+
+    /// Each Welcome by reference gets its full period from its own sealing,
+    /// also when sealing the ones before it took time.
+    #[tokio::test]
+    async fn each_external_tree_welcome_gets_a_full_period_from_its_own_sealing() {
+        let dir = relaxed_storage_dir().unwrap();
+        let key = raw_test_key("slow-seal");
+        let wall = Arc::new(TestWallClock::new(unix_now()));
+        let convergence = Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+            0,
+            unix_now() * 1_000,
+        ));
+        let config = |name: &str, sealer: Arc<dyn InboxSealer>| {
+            rtd_session_config(
+                dir.path().join(format!("{name}.db")),
+                &key,
+                name.as_bytes(),
+                Arc::clone(&convergence),
+                sealer,
+            )
+            .maintenance_sources(wall.clone(), Arc::new(cgka_engine::OsEntropy))
+        };
+        let mut alice_session = AccountDeviceSession::open(config(
+            "slow-seal-alice",
+            Arc::new(SlowSealer(wall.clone())),
+        ))
+        .unwrap();
+        let relay = TransportEndpoint(RTD_RELAY.into());
+        let mut routing = StaticTransportRouting::new(vec![relay.clone()]).required_acks(1);
+        let mut offers = Vec::new();
+        for name in ["slow-seal-bob", "slow-seal-carol", "slow-seal-dave"] {
+            let mut session =
+                AccountDeviceSession::open(config(name, Arc::new(MockSealer))).unwrap();
+            routing = routing.with_inbox_route(session.self_id(), vec![relay.clone()]);
+            offers.push((session.self_id(), session.fresh_key_package().await.unwrap()));
+        }
+        let (bob_id, bob_kp) = offers.remove(0);
+        welcome_for_key_package_with_admins(
+            &mut alice_session,
+            &bob_id,
+            bob_kp,
+            "slow-seal-group",
+            Vec::new(),
+            Vec::new(),
+        )
+        .await;
+        let group_id = alice_session.live_group_ids().unwrap().remove(0);
+        let routing = routing.with_group_route(
+            group_id.clone(),
+            group_id.as_slice().to_vec(),
+            vec![relay],
+        );
+        let mut alice = AccountDeviceRuntime::new(
+            alice_session,
+            RecordingAdapter::default(),
+            routing,
+            RecordingKeyPackages::default(),
+        );
+        let PreparedSessionSend::Commit(prepared) = alice
+            .confirm_host_change_without_publish_with_ratchet_tree_mode_and_audit_context(
+                SendIntent::Invite {
+                    group_id: group_id.clone(),
+                    key_packages: offers.into_iter().map(|(_, offer)| offer).collect(),
+                    initial_admins: vec![],
+                },
+                OutboundRatchetTreeMode::ExternalReference,
+                &[],
+                marmot_forensics::AuditEventContext::default(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected a staged Commit")
+        };
+        let (effects, _) = prepared.into_effects_and_welcomes();
+        alice
+            .publish_prepared_session_effects_with_audit_context(
+                effects,
+                marmot_forensics::AuditEventContext::default(),
+            )
+            .await
+            .unwrap();
+        // The upload, after which maintenance seals both Welcomes.
+        let custody = alice.ratchet_tree_custody();
+        let blob = custody.list_outbound_blob_metadata(Some(&group_id), None).unwrap()[0].blob_sha256;
+        let locator =
+            RatchetTreeLocator::canonical_blossom_v1("https://blossom.example", &blob).unwrap();
+        custody.attach_locators(&blob, &[locator]).unwrap();
+        alice.run_due_maintenance().await.unwrap();
+
+        let custody = alice.ratchet_tree_custody();
+        let mut released: Vec<_> = custody
+            .list_invite_custody(
+                Some(&group_id),
+                Some(cgka_traits::RatchetTreeInviteCustodyState::Active),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.released_at, row.available_until))
+            .collect();
+        released.sort_unstable();
+        let [first, second] = released.as_slice() else {
+            panic!("expected two released invitations, got {released:?}")
+        };
+        assert_eq!(second.0, first.0 + SLOW_SEAL_SECS);
+        let retention = custody.policy().retention_secs;
+        for (released_at, available_until) in &released {
+            assert_eq!(*available_until, released_at + retention);
+        }
+    }
+
     #[tokio::test]
     async fn cancelled_direct_external_invite_probe_recovers_via_maintenance() {
         let dir = relaxed_storage_dir().unwrap();
@@ -736,6 +882,7 @@ mod ratchet_tree_delivery_tests {
             &key,
             b"cancel-probe-bob",
             bob_clock,
+            Arc::new(MockSealer),
         ))
         .unwrap();
         let mut carol_session = AccountDeviceSession::open(rtd_session_config(
@@ -743,6 +890,7 @@ mod ratchet_tree_delivery_tests {
             &key,
             b"cancel-probe-carol",
             carol_clock,
+            Arc::new(MockSealer),
         ))
         .unwrap();
 

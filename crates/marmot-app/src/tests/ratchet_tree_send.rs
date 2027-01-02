@@ -3265,6 +3265,81 @@ mod sibling_v4_send {
         );
     }
 
+    /// A sibling Welcome that waits to be sent keeps its uploaded tree
+    /// available, with repairs, and the uploaded copy goes once it cannot be
+    /// sent any more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_sibling_welcome_keeps_its_uploaded_tree_until_it_ends() {
+        let Siblings {
+            blossom,
+            relay,
+            fetcher,
+            laptop_app,
+            _phone_dir,
+            laptop_dir: _laptop_dir,
+            mut phone,
+            mut laptop,
+            ..
+        } = crate::client::boxed(|| linked_siblings(0x5d)).await;
+        laptop.runtime.set_ratchet_tree_inline_threshold_bytes(1);
+        exchange_stock(&mut phone, &mut laptop, &relay).await;
+        let mut others = Vec::new();
+        add_capable_members(&laptop_app, &fetcher, &mut others, "held", 1, RELAY);
+        let others: Vec<&str> = others.iter().map(String::as_str).collect();
+        // Paused, the laptop founds the chat but sends its sibling nothing.
+        laptop.pause_maintenance();
+        let created = crate::client::boxed(|| {
+            laptop.create_group_with_options_and_optional_telemetry(
+                "held sibling",
+                &others,
+                AppCreateGroupOptions::default(),
+                None,
+            )
+        })
+        .await
+        .unwrap();
+        let gid = created.operation.expect("chat created").group_id;
+        let blobs = laptop
+            .runtime
+            .ratchet_tree_custody()
+            .list_outbound_blob_metadata(Some(&gid), None)
+            .unwrap();
+        let [blob] = blobs.as_slice() else {
+            panic!("one tree blob, got {}", blobs.len())
+        };
+        let sha = hex::encode(blob.blob_sha256);
+        let held = laptop
+            .runtime
+            .ratchet_tree_custody()
+            .list_invite_custody(
+                Some(&gid),
+                Some(cgka_traits::RatchetTreeInviteCustodyState::Unreleased),
+            )
+            .unwrap();
+        assert_eq!(held.len(), 1, "only the sibling's Welcome waits");
+
+        // A server that lost the blob gets it again while the Welcome is held.
+        probe_custody_immediately(&mut laptop, 30 * 24 * 60 * 60);
+        blossom.evict_blob(&sha).expect("the tree was uploaded");
+        assert!(laptop.run_ratchet_tree_custody_pass_now().await.unwrap() >= 1);
+        assert!(blossom.has_blob(&sha));
+
+        laptop.resume_maintenance();
+        // The engine ends custody without the custody job, which the next
+        // delivery pass wakes.
+        laptop
+            .runtime
+            .ratchet_tree_custody()
+            .condemn_blob(&blob.blob_sha256, "test", false)
+            .unwrap();
+        let changed = laptop.ratchet_tree_custody_changed.clone();
+        changed.store(false, std::sync::atomic::Ordering::Release);
+        crate::client::boxed(|| laptop.send_owed_sibling_welcomes(&[])).await;
+        assert!(changed.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(laptop.run_ratchet_tree_custody_pass_now().await.unwrap(), 1);
+        assert!(!blossom.has_blob(&sha));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queued_sibling_add_over_64kib_upgrades_to_blossom_at_drain_and_refuses_unknown_relay_fallback()
      {
