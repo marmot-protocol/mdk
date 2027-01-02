@@ -6,6 +6,11 @@
 //! admits relays only through the dial-safety chokepoint. An endpoint missing
 //! from the pool reads as unreachable.
 //!
+//! An account context has two such pools, and each request goes to the one
+//! that carries its route's plane: no group read reaches a connection that
+//! signs AUTH with the account key. A client with no session for a route reads
+//! as unreachable too.
+//!
 //! Every REQ is a finite request ([`crate::finite_req`]): its replies never
 //! reach the SDK's reader, so a large page delays no live message, and its
 //! EOSE keeps its NIP-67 hints: `more` splits the slice, and `auth` reads as
@@ -39,7 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cgka_traits::TransportEndpointRejectionCategory;
+use cgka_traits::{TransportDeliveryPlane, TransportEndpointRejectionCategory};
 use nostr_sdk::prelude::{
     Client, Event, EventId, Filter, Relay, RelayStatus, RelayUrl, SyncDirection, SyncOptions,
     Timestamp,
@@ -75,11 +80,11 @@ const DEFAULT_IDS_PER_REQUEST: usize = 500;
 const SECOND_NEG_LIMIT: usize = 100_000;
 
 pub struct SdkSweepRelay {
-    client: Client,
+    inbox: PoolSession,
+    /// `None` when no session of the client may carry group traffic.
+    group: Option<PoolSession>,
     endpoint: RelayUrl,
     caps: Option<RelayCaps>,
-    neg_credit: Arc<Semaphore>,
-    finite: Option<FiniteRequests>,
     request_timeout: Duration,
     reply_max_bytes: usize,
     /// Event bytes read since [`SweepRelay::take_fetched_bytes`] last ran.
@@ -87,6 +92,24 @@ pub struct SdkSweepRelay {
     /// Set by [`SweepRelay::interrupt`]: the acquisition in flight is
     /// cancelled, and nothing more is asked.
     interrupted: CancellationToken,
+}
+
+/// The pool that carries one plane's requests to the relay.
+#[derive(Clone)]
+struct PoolSession {
+    client: Client,
+    neg_credit: Arc<Semaphore>,
+    finite: Option<FiniteRequests>,
+}
+
+impl PoolSession {
+    fn new(session: &NostrSdkRelayClient, endpoint: &RelayUrl) -> Self {
+        Self {
+            client: session.client().clone(),
+            neg_credit: sweep_neg_credit(session, endpoint),
+            finite: sweep_finite_requests(session),
+        }
+    }
 }
 
 impl SdkSweepRelay {
@@ -109,9 +132,10 @@ impl SdkSweepRelay {
         request_timeout: Duration,
     ) -> Self {
         Self {
-            client: relay_client.client().clone(),
-            neg_credit: sweep_neg_credit(relay_client, &endpoint),
-            finite: sweep_finite_requests(relay_client),
+            inbox: PoolSession::new(relay_client, &endpoint),
+            group: relay_client
+                .plane_session(TransportDeliveryPlane::Group)
+                .map(|session| PoolSession::new(session, &endpoint)),
             endpoint,
             caps,
             request_timeout,
@@ -119,6 +143,17 @@ impl SdkSweepRelay {
             fetched_bytes: AtomicU64::new(0),
             interrupted: CancellationToken::new(),
         }
+    }
+
+    /// The session that carries `plane`, and its relay. `None` when the client
+    /// has none, or the relay is not in its pool.
+    async fn session(&self, plane: TransportDeliveryPlane) -> Option<(&PoolSession, Relay)> {
+        let session = match plane {
+            TransportDeliveryPlane::Group => self.group.as_ref()?,
+            _ => &self.inbox,
+        };
+        let relay = session.client.relay(&self.endpoint).await.ok()??;
+        Some((session, relay))
     }
 
     /// Event JSON bytes one reply may carry. A slice over it is split, as a
@@ -151,6 +186,7 @@ impl SdkSweepRelay {
     /// to meter.
     async fn neg_compare(
         &self,
+        session: &PoolSession,
         relay: &Relay,
         filter: Filter,
         items: Vec<(EventId, Timestamp)>,
@@ -172,7 +208,7 @@ impl SdkSweepRelay {
                 filter,
                 items,
                 options,
-                self.neg_credit.clone(),
+                session.neg_credit.clone(),
                 bounds,
             ) => compared,
             () = self.interrupted.cancelled() => {
@@ -223,6 +259,7 @@ impl SdkSweepRelay {
             .ids(ids.iter().copied())
             .limit(ids.len());
         self.acquire_outcome(
+            route.plane(),
             filter,
             ids.len().saturating_add(1),
             AuthRetryMode::MergeRemainingBudget,
@@ -241,6 +278,7 @@ impl SdkSweepRelay {
 
     async fn acquire_outcome(
         &self,
+        plane: TransportDeliveryPlane,
         filter: Filter,
         max_items: usize,
         auth_retry: AuthRetryMode,
@@ -248,8 +286,8 @@ impl SdkSweepRelay {
         if self.interrupted.is_cancelled() {
             return None;
         }
-        let finite = self.finite.as_ref()?;
-        let relay = self.client.relay(&self.endpoint).await.ok()??;
+        let (session, relay) = self.session(plane).await?;
+        let finite = session.finite.as_ref()?;
         let limits = FiniteLimits {
             max_items,
             max_event_bytes: self.reply_max_bytes,
@@ -275,14 +313,16 @@ impl SdkSweepRelay {
     /// be split, so it always asks for the relay's whole page.
     async fn fetch_filter_slice(
         &self,
+        plane: TransportDeliveryPlane,
         filter: Filter,
         limit: Option<u32>,
         whole: bool,
     ) -> SliceReply {
-        let (Some(finite), Ok(Some(relay))) =
-            (&self.finite, self.client.relay(&self.endpoint).await)
+        let session = self.session(plane).await;
+        let Some((finite, relay)) =
+            session.and_then(|(session, relay)| Some((session.finite.as_ref()?, relay)))
         else {
-            return self.fetch_page(filter, limit).await.0;
+            return self.fetch_page(plane, filter, limit).await.0;
         };
         // Waited out here, so the time a page takes is this page's alone.
         if !finite
@@ -296,7 +336,7 @@ impl SdkSweepRelay {
         if let Some(page) = page {
             let limit = u32::try_from(page).unwrap_or(u32::MAX);
             let (reply, took) = self
-                .fetch_page(filter.clone().limit(page), Some(limit))
+                .fetch_page(plane, filter.clone().limit(page), Some(limit))
                 .await;
             let filled =
                 matches!(&reply, SliceReply::Answered { received, .. } if *received >= page);
@@ -311,7 +351,7 @@ impl SdkSweepRelay {
             // and quick: the connection carries more again.
             finite.forget_page(&relay);
         }
-        let (reply, took) = self.fetch_page(filter, limit).await;
+        let (reply, took) = self.fetch_page(plane, filter, limit).await;
         self.carried(
             &relay,
             finite,
@@ -355,15 +395,21 @@ impl SdkSweepRelay {
     /// retry and NIP-67 `auth` / `more` hints identically for single-route and
     /// multi-`#h` group-batch slice queries. With the time it took, its wait
     /// for the queue budget left out.
-    async fn fetch_page(&self, filter: Filter, limit: Option<u32>) -> (SliceReply, Duration) {
+    async fn fetch_page(
+        &self,
+        plane: TransportDeliveryPlane,
+        filter: Filter,
+        limit: Option<u32>,
+    ) -> (SliceReply, Duration) {
         let asked = Instant::now();
         let mut queued = Duration::ZERO;
-        let reply = self.ask_page(filter, limit, &mut queued).await;
+        let reply = self.ask_page(plane, filter, limit, &mut queued).await;
         (reply, asked.elapsed().saturating_sub(queued))
     }
 
     async fn ask_page(
         &self,
+        plane: TransportDeliveryPlane,
         filter: Filter,
         limit: Option<u32>,
         queued: &mut Duration,
@@ -375,6 +421,7 @@ impl SdkSweepRelay {
         // pre-AUTH events and forcing a third REQ (mdk#5203).
         let Some(outcome) = self
             .acquire_outcome(
+                plane,
                 filter,
                 max_items.saturating_add(1),
                 AuthRetryMode::CleanFullBudget,
@@ -416,12 +463,13 @@ impl SdkSweepRelay {
     /// seemed silent: the connection was busy, not the relay unreachable.
     async fn neg_compare_drained(
         &self,
+        session: &PoolSession,
         relay: &Relay,
         filter: Filter,
         items: Vec<(EventId, Timestamp)>,
         timeout: Duration,
     ) -> Option<Result<NegCompared, NegFailure>> {
-        if let Some(finite) = &self.finite
+        if let Some(finite) = &session.finite
             && !finite
                 .drained(relay, self.request_timeout, &self.interrupted)
                 .await
@@ -429,13 +477,15 @@ impl SdkSweepRelay {
             return None;
         }
         let asked = Instant::now();
-        let compared = self.neg_compare(relay, filter, items, timeout).await;
+        let compared = self
+            .neg_compare(session, relay, filter, items, timeout)
+            .await;
         let silent = matches!(
             compared,
             Err(NegFailure::Unreachable(UnreachableKind::TimedOut))
         );
         (!silent
-            || !self
+            || !session
                 .finite
                 .as_ref()
                 .is_some_and(|finite| finite.heard_leftovers_since(relay, asked)))
@@ -478,7 +528,7 @@ impl SweepRelay for SdkSweepRelay {
 
     async fn fetch_slice(&self, query: SliceQuery) -> SliceReply {
         let whole = query.since >= query.until;
-        self.fetch_filter_slice(query.filter(), query.limit, whole)
+        self.fetch_filter_slice(query.route.plane(), query.filter(), query.limit, whole)
             .await
     }
 
@@ -492,8 +542,13 @@ impl SweepRelay for SdkSweepRelay {
         }
         let whole = query.since >= query.until;
         Some(
-            self.fetch_filter_slice(query.filter(), query.limit, whole)
-                .await,
+            self.fetch_filter_slice(
+                TransportDeliveryPlane::Group,
+                query.filter(),
+                query.limit,
+                whole,
+            )
+            .await,
         )
     }
 
@@ -501,11 +556,12 @@ impl SweepRelay for SdkSweepRelay {
         if self.caps.is_some_and(|caps| !caps.negentropy) {
             return SecondReply::Unproven;
         }
-        let Ok(Some(relay)) = self.client.relay(&self.endpoint).await else {
+        let Some((session, relay)) = self.session(route.plane()).await else {
             return SecondReply::Unreachable(UnreachableKind::Disconnected);
         };
         let Some(compared) = self
             .neg_compare_drained(
+                session,
                 &relay,
                 route.second_filter(second, second).limit(SECOND_NEG_LIMIT),
                 Vec::new(),
@@ -615,8 +671,8 @@ impl CompareRelay for SdkSweepRelay {
         self.caps.unwrap_or_default()
     }
 
-    async fn while_connecting(&self) {
-        if let Ok(Some(relay)) = self.client.relay(&self.endpoint).await {
+    async fn while_connecting(&self, route: SweepRoute) {
+        if let Some((_, relay)) = self.session(route.plane()).await {
             while_connecting(&relay, self.request_timeout).await;
         }
     }
@@ -628,7 +684,7 @@ impl CompareRelay for SdkSweepRelay {
         local: &[LocalItem],
         limit: usize,
     ) -> CompareReply {
-        let Ok(Some(relay)) = self.client.relay(&self.endpoint).await else {
+        let Some((session, relay)) = self.session(route.plane()).await else {
             return CompareReply::Unreachable(UnreachableKind::Disconnected);
         };
         let items = local
@@ -637,6 +693,7 @@ impl CompareRelay for SdkSweepRelay {
             .collect();
         let Some(compared) = self
             .neg_compare_drained(
+                session,
                 &relay,
                 route.second_filter(window.since, window.until).limit(limit),
                 items,
@@ -879,12 +936,16 @@ mod tests {
             .timeout(Duration::from_secs(5))
             .await
             .unwrap();
-        let relay = |request_timeout| SdkSweepRelay {
+        let session = PoolSession {
             client: client.clone(),
-            endpoint: endpoint.clone(),
-            caps: None,
             neg_credit: Arc::new(Semaphore::new(1)),
             finite: Some(finite.clone()),
+        };
+        let relay = |request_timeout| SdkSweepRelay {
+            inbox: session.clone(),
+            group: Some(session.clone()),
+            endpoint: endpoint.clone(),
+            caps: None,
             request_timeout,
             reply_max_bytes: 1_500,
             fetched_bytes: AtomicU64::new(0),
@@ -975,7 +1036,7 @@ mod tests {
             SecondReply::Complete(events) if events.is_empty()
         ));
         // A closed NEG credit fails before anything is sent.
-        relay.neg_credit.close();
+        relay.inbox.neg_credit.close();
         assert_disconnected(&relay).await;
         sdk.shutdown().await;
     }
@@ -1005,8 +1066,8 @@ mod tests {
             assert_eq!(sdk_relay.status(), RelayStatus::Connected);
             let wait = Duration::from_secs(5);
             let relay = SdkSweepRelay::from_optional_caps(&sdk, endpoint, None, wait);
-            let every_turn = u32::try_from(relay.neg_credit.available_permits()).unwrap();
-            let turns = relay.neg_credit.clone();
+            let every_turn = u32::try_from(relay.inbox.neg_credit.available_permits()).unwrap();
+            let turns = relay.inbox.neg_credit.clone();
             let taken = turns.acquire_many_owned(every_turn).await.unwrap();
 
             let mut second = relay.fetch_second(route, 1, None);

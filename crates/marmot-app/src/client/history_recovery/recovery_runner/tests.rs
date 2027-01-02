@@ -1397,7 +1397,7 @@ impl CompareRelay for PlannedRelay {
         self.caps
     }
 
-    async fn while_connecting(&self) {
+    async fn while_connecting(&self, _route: SweepRoute) {
         if self.relay.connecting.swap(false, Ordering::SeqCst) {
             self.relay.set_reachable(true);
         }

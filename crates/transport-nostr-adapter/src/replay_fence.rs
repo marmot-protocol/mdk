@@ -1742,7 +1742,7 @@ mod tests {
             assert_eq!(held_from(&coverage, 0), Some(SINCE));
             assert!(!coverage.endpoint_deadlines[&id][&RelayIndex(1)].boundary_admitted);
             if immediate_prune {
-                coverage.end_relay_live_counts(RelayIndex(1));
+                coverage.end_relay_live_counts(RelayIndex(1), TransportDeliveryPlane::Group);
                 assert_eq!(held_from(&coverage, 0), None);
             } else {
                 // End the count without pruning: ACK must not admit its stale arming.

@@ -619,8 +619,9 @@ macro_rules! impl_publish_client {
                 &self,
                 account: &MemberId,
                 endpoint: &TransportEndpoint,
+                plane: cgka_traits::TransportDeliveryPlane,
             ) -> Option<RelayConnection> {
-                self.inner.relay_connection(account, endpoint)
+                self.inner.relay_connection(account, endpoint, plane)
             }
 
             async fn reply_sent_nothing(

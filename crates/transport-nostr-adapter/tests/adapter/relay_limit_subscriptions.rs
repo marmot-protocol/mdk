@@ -2329,14 +2329,14 @@ async fn a_caller_can_wait_out_an_open_handshake_before_comparing() {
     fx.sdk.client().add_relay(url.as_str()).await.unwrap();
     let relay = sweep_relay(&fx, &url, SETTLE_TIMEOUT);
     // Never dialed yet: nothing is opening.
-    assert!(futures::FutureExt::now_or_never(relay.while_connecting()).is_some());
+    assert!(futures::FutureExt::now_or_never(relay.while_connecting(compare_route(0))).is_some());
 
     fx.sdk.client().connect().await;
     let (mut socket, _) = tokio::time::timeout(SETTLE_TIMEOUT, listener.accept())
         .await
         .expect("the SDK dials the relay")
         .unwrap();
-    let mut opening = Box::pin(relay.while_connecting());
+    let mut opening = Box::pin(relay.while_connecting(compare_route(0)));
     assert!(
         futures::poll!(opening.as_mut()).is_pending(),
         "the handshake is still open"

@@ -169,6 +169,11 @@ attempt. Retired subscription copies cannot bypass admission.
 
 An empty waiting endpoint does not create notification loss. Discarded ciphertext retains its original floor.
 
+Each registered account has two relay sessions. Its own signs NIP-42 AUTH with the account key and carries the inbox;
+the other carries all group reads and answers each challenge with a key made for it, so no relay sees group traffic
+on a connection that the account key authenticated. Groups share the second session's connections. A relay that is
+both an inbox and a group relay therefore has two connections from the account, however many groups it serves.
+
 Transport receivers use each relay's ordered SDK notifications, including connection and receiver-loss
 boundaries. Every queued payload carries reader/connection epochs. A warm reconnect resets admission before
 the SDK restores the same REQ IDs; old queued EOSE cannot satisfy the new generation. Authentication alone

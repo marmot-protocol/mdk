@@ -69,10 +69,12 @@ fn push_group<'a>(
     })
 }
 
+/// Waits for the account's two connections to its relay: its inbox's and its
+/// group's.
 fn wait_for_push_relay(client: &AppClient) -> impl Future<Output = ()> + '_ {
     crate::client::boxed(|| async {
         tokio::time::timeout(Duration::from_secs(5), async {
-            while client.relay_plane.relay_health().await.connected != 1 {
+            while client.relay_plane.relay_health().await.connected != 2 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

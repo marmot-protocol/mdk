@@ -31,7 +31,7 @@ use transport_nostr_adapter::{
     NostrPublishOutcome, NostrRelayClient, NostrRelayNotificationSource, NostrSdkNotification,
     NostrSdkRelayClient, NostrSdkRelayHealth, NostrSubscribeReport, NostrSubscription,
     NostrTransportAdapter, RelayConnection, RelayExportConsent, RelayLabelResolution,
-    RelayRegistrationOutcome, SubscriptionAttempt,
+    RelayRegistrationOutcome, RelaySession, SubscriptionAttempt,
 };
 
 pub use transport_nostr_adapter::{
@@ -49,6 +49,8 @@ mod read_back;
 #[cfg(test)]
 mod read_back_tests;
 mod safety;
+#[cfg(test)]
+mod session_separation_tests;
 mod telemetry;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -3364,6 +3366,10 @@ trait RelayNotificationSource: Send + Sync {
         self.record_loss()
     }
     fn receiver_replaced(&self) {}
+    /// The one plane whose traffic the source carries, or `None` for all.
+    fn plane(&self) -> Option<TransportDeliveryPlane> {
+        None
+    }
     /// Classify a relay's `CLOSED` reason as this source's SDK client settles
     /// the REQ. Without a known client the authenticator is unknown, which
     /// keeps an `auth-required:` close pending.
@@ -3415,6 +3421,10 @@ impl RelayNotificationSource for SdkRelayNotificationSource {
         self.client.notification_loss_bounds()
     }
 
+    fn plane(&self) -> Option<TransportDeliveryPlane> {
+        self.client.relay_session().plane
+    }
+
     fn subscription_refusal(&self, reason: &str) -> transport_nostr_adapter::SubscriptionRefusal {
         self.client.subscription_refusal(reason)
     }
@@ -3436,15 +3446,25 @@ impl RelayNotificationSource for InjectedRelayNotificationSource {
     }
 }
 
+/// Forward both of the account's sessions. Each has its own receiver, so a lag
+/// in one costs only the traffic that one carries.
 fn spawn_account_notification_forwarder(
     account_client: NostrSdkRelayClient,
     transport: Arc<RelayPlaneTransport>,
     account_id: MemberId,
 ) -> JoinHandle<()> {
-    let source: Arc<dyn RelayNotificationSource> = Arc::new(SdkRelayNotificationSource {
-        client: account_client,
-    });
-    spawn_relay_notification_supervisor_scoped(source, transport, Some(account_id))
+    let supervisors = account_client
+        .sessions()
+        .map(|session| {
+            let source = Arc::new(SdkRelayNotificationSource {
+                client: session.clone(),
+            });
+            supervise_relay_notifications(source, transport.clone(), Some(account_id.clone()), None)
+        })
+        .collect::<Vec<_>>();
+    tokio::spawn(async move {
+        futures::future::join_all(supervisors).await;
+    })
 }
 
 /// Filter a live directory `RelayMessage::Event` against active subscriptions
@@ -3563,6 +3583,7 @@ fn spawn_relay_notification_supervisor(
     spawn_relay_notification_supervisor_scoped(source, transport, None)
 }
 
+#[cfg(test)]
 fn spawn_relay_notification_supervisor_scoped(
     source: Arc<dyn RelayNotificationSource>,
     transport: Arc<RelayPlaneTransport>,
@@ -3571,98 +3592,108 @@ fn spawn_relay_notification_supervisor_scoped(
     spawn_relay_notification_supervisor_reading(source, transport, account_id, None)
 }
 
-/// [`spawn_relay_notification_supervisor_scoped`], whose first consumer reads
-/// `receiver` when one is given instead of asking the source for one.
 fn spawn_relay_notification_supervisor_reading(
     source: Arc<dyn RelayNotificationSource>,
     transport: Arc<RelayPlaneTransport>,
     account_id: Option<MemberId>,
     receiver: Option<RelayNotificationStream>,
 ) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let _running = RunningSupervisorGuard::new(transport.notification_forwarder_health.clone());
-        let mut receiver = receiver;
-        let mut restart_backoff = RelayNotificationRestartBackoff::default();
-        loop {
-            let adapter = transport.adapter.clone();
-            let source_for_consumer = source.clone();
-            let next_receiver = receiver.take();
-            let consumer_started_at = Instant::now();
-            if next_receiver.is_none() {
-                source.receiver_replaced();
-            }
-            let consumer_account_id = account_id.clone();
-            let mut consumer = tokio::spawn(async move {
-                let receiver = next_receiver.unwrap_or_else(|| source_for_consumer.notifications());
-                run_relay_notification_consumer_scoped(
-                    receiver,
-                    adapter,
-                    consumer_account_id,
-                    source_for_consumer,
-                )
-                .await
-            });
-            let abort_on_drop = AbortTaskOnDrop(consumer.abort_handle());
-            match (&mut consumer).await {
-                Ok(outcome) => {
-                    drop(abort_on_drop);
-                    receiver = Some(outcome.receiver);
-                    if outcome.exit == RelayNotificationConsumerExit::Shutdown
-                        || transport.shutting_down.load(Ordering::SeqCst)
-                        || source.is_shutdown()
-                    {
-                        if matches!(outcome.exit, RelayNotificationConsumerExit::Lagged(_)) {
-                            recover_relay_notification_forwarder_scoped(
-                                &transport,
-                                outcome.exit,
-                                outcome.lag_bounds,
-                                account_id.as_ref(),
-                            );
-                        }
-                        break;
+    tokio::spawn(supervise_relay_notifications(
+        source, transport, account_id, receiver,
+    ))
+}
+
+/// Consume `source` until it shuts down, restarting a consumer that ends
+/// early. The first one reads `receiver` when one is given instead of asking
+/// the source for one.
+async fn supervise_relay_notifications(
+    source: Arc<dyn RelayNotificationSource>,
+    transport: Arc<RelayPlaneTransport>,
+    account_id: Option<MemberId>,
+    receiver: Option<RelayNotificationStream>,
+) {
+    let _running = RunningSupervisorGuard::new(transport.notification_forwarder_health.clone());
+    let mut receiver = receiver;
+    let mut restart_backoff = RelayNotificationRestartBackoff::default();
+    loop {
+        let adapter = transport.adapter.clone();
+        let source_for_consumer = source.clone();
+        let next_receiver = receiver.take();
+        let consumer_started_at = Instant::now();
+        if next_receiver.is_none() {
+            source.receiver_replaced();
+        }
+        let consumer_account_id = account_id.clone();
+        let mut consumer = tokio::spawn(async move {
+            let receiver = next_receiver.unwrap_or_else(|| source_for_consumer.notifications());
+            run_relay_notification_consumer_scoped(
+                receiver,
+                adapter,
+                consumer_account_id,
+                source_for_consumer,
+            )
+            .await
+        });
+        let abort_on_drop = AbortTaskOnDrop(consumer.abort_handle());
+        match (&mut consumer).await {
+            Ok(outcome) => {
+                drop(abort_on_drop);
+                receiver = Some(outcome.receiver);
+                if outcome.exit == RelayNotificationConsumerExit::Shutdown
+                    || transport.shutting_down.load(Ordering::SeqCst)
+                    || source.is_shutdown()
+                {
+                    if matches!(outcome.exit, RelayNotificationConsumerExit::Lagged(_)) {
+                        recover_relay_notification_forwarder_scoped(
+                            &transport,
+                            outcome.exit,
+                            outcome.lag_bounds,
+                            account_id.as_ref(),
+                        );
                     }
-                    // A lag resumes the retained receiver at once; only an
-                    // unexpected exit replaces it after a backoff.
-                    recover_relay_notification_forwarder_scoped(
-                        &transport,
-                        outcome.exit,
-                        outcome.lag_bounds,
-                        account_id.as_ref(),
-                    );
-                    if outcome.exit == RelayNotificationConsumerExit::Closed {
-                        receiver = None;
-                        tokio::time::sleep(
-                            restart_backoff.delay_after_failure(consumer_started_at.elapsed()),
-                        )
-                        .await;
-                    }
+                    break;
                 }
-                Err(join_error) => {
-                    drop(abort_on_drop);
-                    if transport.shutting_down.load(Ordering::SeqCst) || source.is_shutdown() {
-                        break;
-                    }
-                    RelayNotificationForwarderHealth::increment(
-                        &transport.notification_forwarder_health.panics,
-                        u64::from(join_error.is_panic()),
-                    );
+                // A lag resumes the retained receiver at once; only an
+                // unexpected exit replaces it after a backoff.
+                recover_relay_notification_forwarder_scoped(
+                    &transport,
+                    outcome.exit,
+                    outcome.lag_bounds,
+                    account_id.as_ref(),
+                );
+                if outcome.exit == RelayNotificationConsumerExit::Closed {
                     receiver = None;
-                    recover_relay_notification_forwarder_scoped(
-                        &transport,
-                        RelayNotificationConsumerExit::Closed,
-                        NostrNotificationLossBounds::account_wide(
-                            NostrNotificationLossFloor::Unbounded,
-                        ),
-                        account_id.as_ref(),
-                    );
                     tokio::time::sleep(
                         restart_backoff.delay_after_failure(consumer_started_at.elapsed()),
                     )
                     .await;
                 }
             }
+            Err(join_error) => {
+                drop(abort_on_drop);
+                if transport.shutting_down.load(Ordering::SeqCst) || source.is_shutdown() {
+                    break;
+                }
+                RelayNotificationForwarderHealth::increment(
+                    &transport.notification_forwarder_health.panics,
+                    u64::from(join_error.is_panic()),
+                );
+                receiver = None;
+                recover_relay_notification_forwarder_scoped(
+                    &transport,
+                    RelayNotificationConsumerExit::Closed,
+                    NostrNotificationLossBounds::account_wide(
+                        NostrNotificationLossFloor::Unbounded,
+                    ),
+                    account_id.as_ref(),
+                );
+                tokio::time::sleep(
+                    restart_backoff.delay_after_failure(consumer_started_at.elapsed()),
+                )
+                .await;
+            }
         }
-    })
+    }
 }
 
 struct RunningSupervisorGuard(Arc<RelayNotificationForwarderHealth>);
@@ -3739,9 +3770,11 @@ async fn run_relay_notification_consumer_scoped(
                 }
             }
             let classify = |reason: &str| classifier.subscription_refusal(reason);
-            if handle_relay_notification(notification, &adapter, account_id.as_ref(), &classify)
-                .await
-            {
+            let session = RelaySession {
+                account: account_id.as_ref(),
+                plane: classifier.plane(),
+            };
+            if handle_relay_notification(notification, &adapter, session, &classify).await {
                 worker_pending.fetch_sub(1, Ordering::SeqCst);
                 return true;
             }
@@ -3841,13 +3874,13 @@ async fn run_relay_notification_consumer_scoped(
 async fn handle_relay_notification(
     notification: NostrSdkNotification,
     adapter: &NostrTransportAdapter,
-    account_id: Option<&MemberId>,
+    session: RelaySession<'_>,
     classify_closed: &(dyn Fn(&str) -> transport_nostr_adapter::SubscriptionRefusal + Sync),
 ) -> bool {
     let shutdown = transport_nostr_adapter::dispatch_sdk_replay(
         notification,
         adapter,
-        account_id,
+        session,
         classify_closed,
     )
     .await;

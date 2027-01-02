@@ -141,6 +141,13 @@ for reconnect/backoff and relay status mechanics.
   streams become dormant; a first or newer connection can reopen waiting. Late history without that restart is
   explicit loss, never a raw-EOSE certificate. Discarded history retains its own floor. Fresh requests do not
   inherit failure.
+- An account context (`register_account`) is two sessions, each with its own pool, frontier and receiver: its own
+  signs AUTH with the account key, and `group_session` carries every group REQ, sweep, comparison and kind-445 publish
+  with a key made for each challenge. A relay must never see both on one connection (`nostr.md`, "Relay session separation"). Pick the
+  session with `plane_session`, which gives a signer-bound client without a group session none for group traffic. Two
+  connections to one relay open and drop apart, so replay watermarks, restarts and `relay_connection` are per
+  `RelaySession` (account and plane): a boundary on one never restarts the other's REQs. Read anything an account
+  reports as one (health, liveness, registrations, connection feeds) through the context, which covers both.
 - Transport consumers use `NostrSdkRelayClient::notifications`, the ordered per-relay SDK frontier, and
   `dispatch_sdk_replay`. Carry connection and receiver-loss boundaries with the payloads; never poll SDK
   state to infer their generation. Authentication alone must not advance a connection epoch. Reader epochs are
@@ -220,7 +227,9 @@ for reconnect/backoff and relay status mechanics.
   `NostrSdkRelayClient::subscription_refusal`, which mirrors how
   nostr-sdk settles that REQ (kept for `rate-limited:`, and for `auth-required:` with an authenticator); never read
   the SDK registry when the queued notification is handled, since a later re-send may have changed it. An unknown
-  authenticator keeps `auth-required:` pending. The forwarder test pins the table against the SDK registry. Treat a
+  authenticator keeps `auth-required:` pending. Once the relay refuses a group session's AUTH, the group REQs it closed
+  for want of it turn incomplete and stop holding back their other relays (`observe_replay_auth_refusal`); the inbox
+  keeps its full wait, as a remote signer may still answer. The forwarder test pins the table against the SDK registry. Treat a
   staged group-sync REQ as live. A dropped refusal before EOSE settles that relay's replay coverage but never
   completes it. Keep original-query `AccountSubscriptionEose` separate from `AccountSubscriptionInput`: delegated
   full replies end current input, so activation reuse, announce readiness and drain waits use the latter. Neither its `complete`

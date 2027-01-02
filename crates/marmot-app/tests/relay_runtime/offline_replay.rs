@@ -323,13 +323,14 @@ async fn offline_plaintext_replay(senders: usize, per_sender: usize, offline: Du
         clock.advance_ms(u64::try_from(offline.as_millis()).expect("offline duration fits in u64"));
     }
     let reopen_at = clock.wall_secs();
-    {
+    let reopened_from = {
         let mut requests = relay.requests.lock().unwrap();
         *requests = ReplayRequests {
             next_connection: requests.next_connection,
             ..Default::default()
         };
-    }
+        requests.next_connection
+    };
     let receiver_app = replay_app(
         roots[senders].path(),
         &relay.url,
@@ -471,28 +472,12 @@ async fn offline_plaintext_replay(senders: usize, per_sender: usize, offline: Du
                     && request.filter.get("until").is_some()),
             "group replay issues backward until paging"
         );
-        let receiver_connection = requests
-            .filters
-            .iter()
-            .filter(|request| {
-                request
-                    .filter
-                    .get("#p")
-                    .and_then(Value::as_array)
-                    .is_some_and(|recipients| {
-                        recipients
-                            .iter()
-                            .any(|recipient| recipient.as_str() == Some(receiver_account.as_str()))
-                    })
-            })
-            .map(|request| request.connection)
-            .min()
-            .expect("the receiver installs its own inbox on a new connection");
+        // The senders stay on the connections they had before.
         let activation = requests
             .filters
             .iter()
             .find(|request| {
-                request.connection == receiver_connection
+                request.connection >= reopened_from
                     && request
                         .filter
                         .get("#h")

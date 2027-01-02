@@ -124,7 +124,7 @@ pub trait CompareRelay: Send + Sync {
     /// request timeout. A comparison asks only a connected relay, so a caller
     /// that may start one before the socket opens waits here first. The
     /// default has nothing to wait for.
-    async fn while_connecting(&self) {}
+    async fn while_connecting(&self, _route: SweepRoute) {}
 
     /// A dry-run NIP-77 comparison of `route`'s events in `window` with
     /// `local`, its filter limited to `limit`.

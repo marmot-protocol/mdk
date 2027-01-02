@@ -2420,6 +2420,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
         &self,
         _: &MemberId,
         _: &TransportEndpoint,
+        _: cgka_traits::TransportDeliveryPlane,
     ) -> Option<transport_nostr_adapter::RelayConnection> {
         use std::sync::atomic::Ordering::SeqCst;
         let read = self.connection_reads.fetch_add(1, SeqCst) + 1;

@@ -12,19 +12,20 @@ use std::time::Duration;
 use crate::NotificationUpdate;
 use async_trait::async_trait;
 use cgka_traits::{
-    EventSizeClass, MemberId, TransportAdapterError, TransportEndpoint, TransportEndpointAckKind,
-    TransportEndpointFailure, TransportEndpointFailureKind, TransportEndpointReceipt,
-    TransportEndpointRejectionCategory, TransportPublishFailure,
+    EventSizeClass, MemberId, TransportAdapterError, TransportDeliveryPlane, TransportEndpoint,
+    TransportEndpointAckKind, TransportEndpointFailure, TransportEndpointFailureKind,
+    TransportEndpointReceipt, TransportEndpointRejectionCategory, TransportPublishFailure,
     collapse_publish_failure_summaries,
 };
 use futures::{Stream, StreamExt};
 use nostr::nips::nip67::EoseHint;
 use nostr_gossip::NostrGossip;
+use nostr_sdk::authenticator::{Authenticator, SignerAuthenticator};
 use nostr_sdk::prelude::{
     Client, ClientBuilder, ClientNotification, Error as SdkError, ErrorKind as SdkErrorKind, Event,
-    EventBuilder, EventId, Filter, FinalizeEventAsync, Kind, PublicKey, Relay, RelayCapabilities,
-    RelayMessage, RelayStatus, RelayUrl, ReqTarget, SingleLetterTag, SubscriptionId, SyncOptions,
-    Tag, Timestamp as NostrTimestamp,
+    EventBuilder, EventId, Filter, FinalizeEventAsync, Keys, Kind, PublicKey, Relay,
+    RelayCapabilities, RelayMessage, RelayStatus, RelayUrl, ReqTarget, SingleLetterTag,
+    SubscriptionId, SyncOptions, Tag, Timestamp as NostrTimestamp,
 };
 use nostr_sdk::relay::{EventSendStatus, RelayNotification};
 use nostr_sdk::transport::websocket::{WebSocketSink, WebSocketStream, WebSocketTransport};
@@ -44,7 +45,7 @@ use crate::{
     DeliveryRoute, EoseReply, MAX_DELIVERY_LOSS_ROUTES, NostrEventPublishRequest,
     NostrNotificationLossBounds, NostrNotificationLossFloor, NostrPublishBatch,
     NostrPublishOutcome, NostrRelayClient, NostrSubscribeReport, NostrSubscription,
-    NostrTransportAdapter, RelayConnection, ReplayRestart, SubscriptionRefusal,
+    NostrTransportAdapter, RelayConnection, RelaySession, ReplayRestart, SubscriptionRefusal,
     SubscriptionRefusalDisposition,
 };
 
@@ -288,16 +289,20 @@ impl SubscriptionFloors {
     /// and each route's. With neither, there is no REQ evidence at all. That
     /// reads as unbounded, not as no loss: the lost notifications then came
     /// from a REQ this record never saw.
-    fn loss_bounds(&self) -> NostrNotificationLossBounds {
-        let floor = self
-            .live
+    /// The lowest floor, or `None` before the first REQ.
+    fn floor(&self) -> Option<NostrNotificationLossFloor> {
+        self.live
             .values()
             .map(RequestFloor::floor)
             .chain(self.retired)
             .reduce(NostrNotificationLossFloor::lowest)
-            .unwrap_or(NostrNotificationLossFloor::Unbounded);
+    }
+
+    fn loss_bounds(&self) -> NostrNotificationLossBounds {
         NostrNotificationLossBounds {
-            floor,
+            floor: self
+                .floor()
+                .unwrap_or(NostrNotificationLossFloor::Unbounded),
             routes: self.loss_routes(),
         }
     }
@@ -449,6 +454,12 @@ pub enum NostrSdkNotification {
         /// The connection that ended.
         epoch: [u64; 2],
     },
+    /// The relay refused this connection's AUTH, or never answered it: what it
+    /// closed as `auth-required:` stays closed.
+    AuthenticationFailed {
+        endpoint: TransportEndpoint,
+        epoch: [u64; 2],
+    },
     /// An SDK payload and the replay generation captured beside it.
     Payload {
         notification: ClientNotification,
@@ -492,6 +503,18 @@ impl From<RelayStatus> for RelayLivenessStatus {
     }
 }
 
+impl RelayLivenessStatus {
+    /// How much of a relay's traffic can flow, for two sessions to one relay.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Offline => 0,
+            Self::Unknown => 1,
+            Self::Connecting => 2,
+            Self::Connected => 3,
+        }
+    }
+}
+
 /// Local presentation data. Relay URLs must not enter logs or telemetry.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RelayLiveness {
@@ -503,6 +526,18 @@ pub struct RelayLiveness {
     /// The SDK error category from the latest failed transport connect.
     /// Unavailable for opaque clients supplied to `NostrSdkRelayClient::new`.
     pub last_error: Option<String>,
+}
+
+impl RelayLiveness {
+    /// One row for two sessions to the same relay: the one worse off, so a
+    /// relay reads as connected only when both planes' traffic flows.
+    fn worse(self, other: Self) -> Self {
+        if other.status.rank() < self.status.rank() {
+            other
+        } else {
+            self
+        }
+    }
 }
 
 impl std::fmt::Debug for RelayLiveness {
@@ -626,15 +661,26 @@ impl FrontierState {
     }
 }
 
+/// What an account's two sessions publish as one. A relay both sessions use
+/// has one entry per feed: the latest of either session, gone once either lets
+/// the relay go and back with the other's next connection or reply.
+#[derive(Clone, Default)]
+struct SessionFeeds {
+    liveness: Arc<watch::Sender<u64>>,
+    connections: Arc<watch::Sender<BTreeMap<String, u64>>>,
+    heard: Arc<watch::Sender<BTreeMap<String, u64>>>,
+    wall_clock: crate::WallClockSource,
+}
+
 struct SdkNotificationFrontier {
     sender: broadcast::Sender<NostrSdkNotification>,
     cutovers: watch::Sender<u64>,
     /// Each monitored relay's latest connection seen opening, by URL
     /// ([`NostrSdkRelayClient::relay_connections`]).
-    connections: watch::Sender<BTreeMap<String, u64>>,
+    connections: Arc<watch::Sender<BTreeMap<String, u64>>>,
     /// When each monitored relay last served a live REQ, by URL
     /// ([`NostrSdkRelayClient::relays_heard`]).
-    heard: watch::Sender<BTreeMap<String, u64>>,
+    heard: Arc<watch::Sender<BTreeMap<String, u64>>>,
     observations: Arc<RelayObservations>,
     /// Floors of this client's REQs, read at receiver lag. Never held across an await.
     subscription_floors: StdMutex<SubscriptionFloors>,
@@ -915,25 +961,21 @@ impl Drop for SdkNotificationFrontier {
 }
 
 impl SdkNotificationFrontier {
-    fn new(
-        owed: Arc<OwedSubscriptions>,
-        liveness: Arc<watch::Sender<u64>>,
-        wall_clock: crate::WallClockSource,
-    ) -> Self {
+    fn new(owed: Arc<OwedSubscriptions>, feeds: SessionFeeds) -> Self {
         let (sender, receiver) = broadcast::channel(SDK_NOTIFICATION_CAPACITY);
         let reader = next_reader_epoch();
         Self {
             sender,
             cutovers: watch::channel(reader).0,
-            connections: watch::channel(BTreeMap::new()).0,
-            heard: watch::channel(BTreeMap::new()).0,
+            connections: feeds.connections,
+            heard: feeds.heard,
             observations: Arc::new(RelayObservations {
-                changes: liveness,
+                changes: feeds.liveness,
                 state: StdMutex::new(ObservationState::default()),
             }),
             subscription_floors: StdMutex::default(),
             owed,
-            wall_clock,
+            wall_clock: feeds.wall_clock,
             state: StdMutex::new(FrontierState {
                 reader,
                 pending_skipped: 0,
@@ -1248,6 +1290,15 @@ impl SdkNotificationFrontier {
                             // AUTH only restores REQs the relay closed. Active
                             // REQs keep their current replay.
                             RelayNotification::Authenticated => continue,
+                            RelayNotification::AuthenticationFailed => {
+                                let _ = frontier.sender.send(
+                                    NostrSdkNotification::AuthenticationFailed {
+                                        endpoint: TransportEndpoint(monitor_url.to_string()),
+                                        epoch: [reader, entry.connection],
+                                    },
+                                );
+                                continue;
+                            }
                             RelayNotification::Event {
                                 subscription_id,
                                 event,
@@ -1271,7 +1322,6 @@ impl SdkNotificationFrontier {
                                     message,
                                 }
                             }
-                            _ => continue,
                         };
                         let _ = frontier.sender.send(NostrSdkNotification::Payload {
                             notification: payload,
@@ -1363,6 +1413,12 @@ pub struct NostrSdkRelayClient {
     signer: Option<SdkSigner>,
     account_id: Option<MemberId>,
     account_clients: Arc<RwLock<HashMap<MemberId, NostrSdkRelayClient>>>,
+    /// An account context's second session, which carries its group traffic.
+    /// This one signs AUTH with the account key, and a relay must not see both
+    /// on one connection (`nostr.md`, "Relay session separation").
+    group_session: Option<Arc<NostrSdkRelayClient>>,
+    /// The one plane this session carries, or `None` when it carries all.
+    plane: Option<TransportDeliveryPlane>,
     frontier: Arc<SdkNotificationFrontier>,
     require_account_context: bool,
     publication: SdkPublication,
@@ -1416,6 +1472,26 @@ enum SdkPublication {
         gossip: Option<Arc<dyn NostrGossip>>,
         authenticator_available: bool,
     },
+}
+
+/// Answers a group session's AUTH challenges, each with a key of its own, so a
+/// relay that serves any authenticated reader still serves the group, and
+/// learns nothing that ties the connection to the account or to another one.
+#[derive(Debug)]
+struct UnlinkedAuthenticator;
+
+impl Authenticator for UnlinkedAuthenticator {
+    fn make_auth_event<'a>(
+        &'a self,
+        relay_url: &'a RelayUrl,
+        challenge: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Event, SdkError>> + Send + 'a>> {
+        Box::pin(async move {
+            SignerAuthenticator::new(Keys::generate())
+                .make_auth_event(relay_url, challenge)
+                .await
+        })
+    }
 }
 
 struct PublishRelayCache {
@@ -1965,16 +2041,19 @@ async fn dispatch_sdk_notification(
 }
 
 /// Fence an ordered SDK notification before the shared payload dispatcher.
+/// `session` is the one that sent it ([`NostrSdkRelayClient::relay_session`]):
+/// its epochs say nothing about the account's other session to the same relay.
 /// Returns whether the actual SDK client shut down.
 /// Payloads must come from [`NostrSdkRelayClient::notifications`], after the
 /// pinned SDK's signature validation; arbitrary DTOs use the adapter's public
 /// event-ingress methods, which authenticate them before delivery.
-pub async fn dispatch_sdk_replay(
+pub async fn dispatch_sdk_replay<'a>(
     notification: NostrSdkNotification,
     adapter: &NostrTransportAdapter,
-    account_id: Option<&MemberId>,
+    session: impl Into<RelaySession<'a>>,
     classify_closed: &(dyn Fn(&str) -> crate::SubscriptionRefusal + Sync),
 ) -> bool {
+    let session = session.into();
     match notification {
         NostrSdkNotification::Replay {
             endpoint,
@@ -1983,13 +2062,19 @@ pub async fn dispatch_sdk_replay(
             connected_at,
         } => {
             adapter
-                .observe_replay_boundary(account_id, &endpoint, epoch, reason, connected_at)
+                .observe_replay_boundary(session, &endpoint, epoch, reason, connected_at)
                 .await;
             false
         }
         NostrSdkNotification::Disconnected { endpoint, epoch } => {
             adapter
-                .observe_replay_disconnect(account_id, &endpoint, epoch)
+                .observe_replay_disconnect(session, &endpoint, epoch)
+                .await;
+            false
+        }
+        NostrSdkNotification::AuthenticationFailed { endpoint, epoch } => {
+            adapter
+                .observe_replay_auth_refusal(session, &endpoint, epoch)
                 .await;
             false
         }
@@ -2006,12 +2091,12 @@ pub async fn dispatch_sdk_replay(
                 ClientNotification::Shutdown => return true,
             };
             if !adapter
-                .observe_replay_epoch(account_id, &endpoint, epoch, reason)
+                .observe_replay_epoch(session, &endpoint, epoch, reason)
                 .await
             {
                 return false;
             }
-            dispatch_sdk_notification(notification, adapter, account_id, classify_closed).await
+            dispatch_sdk_notification(notification, adapter, session.account, classify_closed).await
         }
         NostrSdkNotification::Shutdown => true,
     }
@@ -2019,24 +2104,12 @@ pub async fn dispatch_sdk_replay(
 
 impl NostrSdkRelayClient {
     pub fn new(client: Client) -> Self {
-        Self::new_with_liveness(
-            client,
-            Arc::new(watch::channel(0).0),
-            crate::WallClockSource::default(),
-        )
+        Self::new_with_feeds(client, SessionFeeds::default())
     }
 
-    fn new_with_liveness(
-        client: Client,
-        liveness: Arc<watch::Sender<u64>>,
-        wall_clock: crate::WallClockSource,
-    ) -> Self {
+    fn new_with_feeds(client: Client, feeds: SessionFeeds) -> Self {
         let owed = Arc::new(OwedSubscriptions::default());
-        let frontier = Arc::new(SdkNotificationFrontier::new(
-            owed.clone(),
-            liveness,
-            wall_clock,
-        ));
+        let frontier = Arc::new(SdkNotificationFrontier::new(owed.clone(), feeds));
         Self {
             publish_relay_cache: Arc::new(PublishRelayCache {
                 client: client.clone(),
@@ -2050,6 +2123,8 @@ impl NostrSdkRelayClient {
             signer: None,
             account_id: None,
             account_clients: Arc::new(RwLock::new(HashMap::new())),
+            group_session: None,
+            plane: None,
             frontier,
             require_account_context: false,
             publication: SdkPublication::OpaqueClient,
@@ -2119,7 +2194,9 @@ impl NostrSdkRelayClient {
         self
     }
 
-    /// Install one immutable authentication context. Repeated registration
+    /// Install one immutable authentication context: a session that signs AUTH
+    /// with the account key for the account's own traffic, and one for its
+    /// group traffic that never does. Repeated registration
     /// with the same signer preserves live subscriptions and sockets; a
     /// different signer requires explicit account removal first.
     pub async fn register_account(
@@ -2157,21 +2234,60 @@ impl NostrSdkRelayClient {
         // must carry the explicit process routing policy as well.
         let proxy = process_proxy::socks5_proxy()
             .map_err(|detail| TransportAdapterError::Subscription(detail.to_owned()))?;
-        let builder = process_proxy::nostr_builder(Ok(proxy)).authenticator(
-            nostr_sdk::authenticator::SignerAuthenticator::new(SdkSigner(signer.clone())),
+        let feeds = SessionFeeds {
+            liveness: self.frontier.observations.changes.clone(),
+            wall_clock: self.frontier.wall_clock.clone(),
+            ..SessionFeeds::default()
+        };
+        let mut groups = Self::from_builder_with_feeds(
+            process_proxy::nostr_builder(Ok(proxy.clone())).authenticator(UnlinkedAuthenticator),
+            feeds.clone(),
         );
-        let context = Self::from_builder_with_liveness(
-            builder,
-            self.frontier.observations.changes.clone(),
-            self.frontier.wall_clock.clone(),
-        )
-        .signed_as(account_id.clone(), signer);
+        groups.account_id = Some(account_id.clone());
+        groups.plane = Some(TransportDeliveryPlane::Group);
+        let builder = process_proxy::nostr_builder(Ok(proxy))
+            .authenticator(SignerAuthenticator::new(SdkSigner(signer.clone())));
+        let mut context =
+            Self::from_builder_with_feeds(builder, feeds).signed_as(account_id.clone(), signer);
+        context.plane = Some(TransportDeliveryPlane::AccountInbox);
+        // The account's registrations drain as one, whichever session made them.
+        groups.registration_log = context.registration_log.clone();
+        context.group_session = Some(Arc::new(groups));
         clients.insert(account_id, context.clone());
         self.frontier.observations.changed();
         Ok(context)
     }
 
-    /// The client whose pool carries `account_id`'s REQs: the account's own
+    /// The sessions this client keeps: an account context's own and then its
+    /// group traffic's, or this client alone. Each has its own notifications.
+    #[doc(hidden)]
+    pub fn sessions(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(self.group_session.as_deref())
+    }
+
+    /// Whose notifications this session sends, for [`dispatch_sdk_replay`].
+    #[doc(hidden)]
+    pub fn relay_session(&self) -> RelaySession<'_> {
+        RelaySession {
+            account: self.account_id.as_ref(),
+            plane: self.plane,
+        }
+    }
+
+    /// The session that carries `plane`'s traffic. `None` when that is group
+    /// traffic and this client signs AUTH with an account key: it has no
+    /// session that may carry it.
+    pub(crate) fn plane_session(&self, plane: TransportDeliveryPlane) -> Option<&Self> {
+        if plane != TransportDeliveryPlane::Group {
+            return Some(self);
+        }
+        match &self.group_session {
+            Some(groups) => Some(groups),
+            None => self.signer.is_none().then_some(self),
+        }
+    }
+
+    /// The client that carries `account_id`'s REQs: the account's own
     /// context on a multi-account root, otherwise this client when it serves
     /// that account. `None` when it serves another account, or the account
     /// has no context yet. It dials nothing.
@@ -2219,7 +2335,10 @@ impl NostrSdkRelayClient {
                 "account identity required for publication".to_owned(),
             ));
         }
-        if let Some(account_id) = &self.account_id {
+        // The group session has no account signer: its events arrive signed.
+        if let Some(account_id) = &self.account_id
+            && self.plane != Some(TransportDeliveryPlane::Group)
+        {
             let signer = self.signer.as_ref().ok_or_else(|| {
                 TransportAdapterError::Publish("account signer missing".to_owned())
             })?;
@@ -2240,19 +2359,16 @@ impl NostrSdkRelayClient {
     ///
     /// Preserves the builder's authenticator, database, transport, admission
     /// policy and gossip callback. Use [`Self::new`] for an already-built custom client.
+    ///
+    /// The client cannot tell whose key an authenticator signs with, and it
+    /// carries group traffic. One that signs with an account key belongs in
+    /// [`Self::from_builder_with_account_signer`], which carries none, or in
+    /// [`Self::register_account`], which keeps the two apart.
     pub fn from_builder(builder: ClientBuilder) -> Self {
-        Self::from_builder_with_liveness(
-            builder,
-            Arc::new(watch::channel(0).0),
-            crate::WallClockSource::default(),
-        )
+        Self::from_builder_with_feeds(builder, SessionFeeds::default())
     }
 
-    fn from_builder_with_liveness(
-        builder: ClientBuilder,
-        liveness: Arc<watch::Sender<u64>>,
-        wall_clock: crate::WallClockSource,
-    ) -> Self {
+    fn from_builder_with_feeds(builder: ClientBuilder, feeds: SessionFeeds) -> Self {
         let gossip = builder.gossip.clone();
         let authenticator_available = builder.authenticator.is_some();
         let eose_hints = Arc::new(EoseHints::default());
@@ -2266,11 +2382,8 @@ impl NostrSdkRelayClient {
             transport,
             observations: observer.clone(),
         };
-        let mut client = Self::new_with_liveness(
-            builder.websocket_transport(transport).build(),
-            liveness,
-            wall_clock,
-        );
+        let mut client =
+            Self::new_with_feeds(builder.websocket_transport(transport).build(), feeds);
         let _ = observer.set(Arc::downgrade(&client.frontier.observations));
         client.frontier.observations.state().transport_tap = true;
         client.publication = SdkPublication::OwnedRelay {
@@ -2300,14 +2413,40 @@ impl NostrSdkRelayClient {
 
     /// Snapshot of physical pool relays and configured closed sessions, without I/O or monitor attachment.
     /// Configured relays not yet in the pool belong to the caller's snapshot.
+    /// A relay that both of an account's sessions hold has one row, the worse
+    /// of the two; one that only the group session holds reads as it is there.
     pub async fn relay_liveness(&self) -> Vec<RelayLiveness> {
         if self.require_account_context {
             return Vec::new();
         }
+        let mut rows = Vec::<RelayLiveness>::new();
+        let mut closed = Vec::new();
+        for session in self.sessions() {
+            let (open, gone) = session.session_liveness().await;
+            for other in open {
+                match rows.iter_mut().find(|row| row.url == other.url) {
+                    Some(row) => *row = row.clone().worse(other),
+                    None => rows.push(other),
+                }
+            }
+            closed.extend(gone);
+        }
+        // The latest attempt speaks for a relay that both sessions closed.
+        closed.sort_by_key(|row| std::cmp::Reverse(row.last_attempt_unix));
+        for row in closed {
+            if rows.iter().all(|open| open.url != row.url) {
+                rows.push(row);
+            }
+        }
+        rows
+    }
+
+    /// This session's pool relays, and the configured ones it has closed.
+    async fn session_liveness(&self) -> (Vec<RelayLiveness>, Vec<RelayLiveness>) {
         let _lifecycle = self.publish_relay_cache.lifecycle.lock().await;
         let relays = self.client.relays().all().await;
         let state = self.frontier.observations.state();
-        let mut snapshot = relays
+        let open = relays
             .iter()
             .map(|(url, relay)| {
                 let entry = state.relays.get(url);
@@ -2318,20 +2457,19 @@ impl NostrSdkRelayClient {
                     last_error: entry.and_then(|entry| entry.last_error.clone()),
                 }
             })
-            .collect::<Vec<_>>();
-        snapshot.extend(
-            state
-                .relays
-                .iter()
-                .filter(|(url, _)| state.configured.contains(*url) && !relays.contains_key(*url))
-                .map(|(url, entry)| RelayLiveness {
-                    url: url.to_string(),
-                    status: RelayLivenessStatus::Offline,
-                    last_attempt_unix: entry.last_attempt_unix,
-                    last_error: entry.last_error.clone(),
-                }),
-        );
-        snapshot
+            .collect();
+        let closed = state
+            .relays
+            .iter()
+            .filter(|(url, _)| state.configured.contains(*url) && !relays.contains_key(*url))
+            .map(|(url, entry)| RelayLiveness {
+                url: url.to_string(),
+                status: RelayLivenessStatus::Offline,
+                last_attempt_unix: entry.last_attempt_unix,
+                last_error: entry.last_error.clone(),
+            })
+            .collect();
+        (open, closed)
     }
 
     /// Update configured membership without dialing. Only manually created sockets
@@ -2353,6 +2491,13 @@ impl NostrSdkRelayClient {
                 })
             })
             .collect::<Result<HashSet<_>, _>>()?;
+        for session in self.sessions() {
+            session.sync_session_config(configured.clone()).await;
+        }
+        Ok(())
+    }
+
+    async fn sync_session_config(&self, configured: HashSet<RelayUrl>) {
         let mut state = self.publish_relay_cache.lifecycle.lock().await;
         let retired = state
             .manual_owned
@@ -2369,10 +2514,9 @@ impl NostrSdkRelayClient {
         }
         self.publish_relay_cache.start_expiration(&mut state);
         self.publish_relay_cache.evict_idle(&mut state).await;
-        Ok(())
     }
 
-    /// Wake every `Disconnected` relay in this account pool out of adaptive
+    /// Wake every `Disconnected` relay of this account's sessions out of adaptive
     /// reconnect backoff so a host `ConnectivityRestored` edge reconnects
     /// promptly without disturbing `Connected`, `Connecting`, terminal, or
     /// actively publishing relays.
@@ -2380,6 +2524,14 @@ impl NostrSdkRelayClient {
         if self.require_account_context {
             return 0;
         }
+        let mut woken = 0;
+        for session in self.sessions() {
+            woken += session.wake_session().await;
+        }
+        woken
+    }
+
+    async fn wake_session(&self) -> usize {
         let lifecycle = self.publish_relay_cache.lifecycle.lock().await;
         if self.frontier.observations.state().shutdown {
             return 0;
@@ -2442,7 +2594,9 @@ impl NostrSdkRelayClient {
     /// Restart one relay after the caller's safety check. A missing relay joins
     /// this account's configured manual pool without READ or WRITE capability.
     /// Existing sockets keep their owners and capabilities. Returns the next observed attempt's
-    /// current status, which may still be `Connecting`, within five seconds.
+    /// current status, which may still be `Connecting`, within five seconds. A
+    /// relay that both of an account's sessions hold is restarted in both, and
+    /// one that only the group session holds just there.
     pub async fn reconnect_relay(
         &self,
         endpoint: &TransportEndpoint,
@@ -2453,6 +2607,27 @@ impl NostrSdkRelayClient {
         }
         let endpoint =
             RelayUrl::parse(endpoint.as_str()).map_err(|_| failure("invalid relay endpoint"))?;
+        let Some(groups) = &self.group_session else {
+            return self.reconnect_session(&endpoint).await;
+        };
+        if groups.pool_relay(&endpoint).await.is_none() {
+            return self.reconnect_session(&endpoint).await;
+        }
+        if self.pool_relay(&endpoint).await.is_none() {
+            return groups.reconnect_session(&endpoint).await;
+        }
+        let (own, group) = futures::join!(
+            self.reconnect_session(&endpoint),
+            groups.reconnect_session(&endpoint)
+        );
+        Ok(own?.worse(group?))
+    }
+
+    async fn reconnect_session(
+        &self,
+        endpoint: &RelayUrl,
+    ) -> Result<RelayLiveness, TransportAdapterError> {
+        let failure = |message: &str| TransportAdapterError::Subscription(message.to_owned());
         timeout(SDK_RELAY_RECONNECT_WAIT, async {
             let mut changes = self.liveness_changes();
             let previous_attempts = {
@@ -2460,7 +2635,7 @@ impl NostrSdkRelayClient {
                 if self.frontier.observations.state().shutdown {
                     return Err(failure("relay client is closed"));
                 }
-                let relay = match self.pool_relay(&endpoint).await {
+                let relay = match self.pool_relay(endpoint).await {
                     Some(relay) => relay,
                     None => {
                         if !self
@@ -2468,7 +2643,7 @@ impl NostrSdkRelayClient {
                             .observations
                             .state()
                             .configured
-                            .contains(&endpoint)
+                            .contains(endpoint)
                         {
                             return Err(failure("relay is not configured"));
                         }
@@ -2482,13 +2657,13 @@ impl NostrSdkRelayClient {
                             lifecycle.manual_owned.insert(endpoint.clone());
                         }
                         if added
-                            && self.pin_new_relay_retry_interval(&endpoint).await.is_err()
-                            && self.pool_relay(&endpoint).await.is_none()
+                            && self.pin_new_relay_retry_interval(endpoint).await.is_err()
+                            && self.pool_relay(endpoint).await.is_none()
                         {
-                            lifecycle.manual_owned.remove(&endpoint);
+                            lifecycle.manual_owned.remove(endpoint);
                             return Err(failure("configure manual relay failed"));
                         }
-                        self.pool_relay(&endpoint)
+                        self.pool_relay(endpoint)
                             .await
                             .ok_or_else(|| failure("reconnect relay unavailable"))?
                     }
@@ -2511,7 +2686,7 @@ impl NostrSdkRelayClient {
                     }
                     let entry = state
                         .relays
-                        .get(&endpoint)
+                        .get(endpoint)
                         .ok_or_else(|| failure("reconnect relay unavailable"))?;
                     let relay = entry
                         .relay
@@ -2536,8 +2711,8 @@ impl NostrSdkRelayClient {
         .map_err(|_| failure("relay reconnect observation timed out"))?
     }
 
-    /// Each relay of this pool that has connected since its monitor attached,
-    /// with the generation of its latest connection: a relay's generation
+    /// Each relay of this client's sessions that has connected since its
+    /// monitor attached, with the generation of its latest connection: a relay's generation
     /// changes each time it connects again, a connection a receiver lag
     /// skipped included. A consumer compares generations with the ones it
     /// last saw to learn which relays reconnected; a change carries nothing
@@ -2548,7 +2723,7 @@ impl NostrSdkRelayClient {
         self.frontier.connections.subscribe()
     }
 
-    /// The wall-clock second each relay of this pool last served a live REQ of
+    /// The wall-clock second each relay of this client's sessions last served a live REQ of
     /// this transport: sent an event on it, or its EOSE. A relay that only
     /// connected, sent a notice or closed a REQ is not in it, and one-shot
     /// fetches never count.
@@ -2638,6 +2813,7 @@ impl NostrSdkRelayClient {
                         let epoch = match &notification {
                             NostrSdkNotification::Replay { epoch, .. }
                             | NostrSdkNotification::Disconnected { epoch, .. }
+                            | NostrSdkNotification::AuthenticationFailed { epoch, .. }
                             | NostrSdkNotification::Payload { epoch, .. } => Some(*epoch),
                             NostrSdkNotification::Shutdown => None,
                         };
@@ -2684,8 +2860,18 @@ impl NostrSdkRelayClient {
         self.frontier.cutover(0);
     }
 
-    /// Shut down this SDK context and reap its owned notification monitors.
+    /// Shut down this SDK context, both sessions of an account's, and reap its
+    /// owned notification monitors.
     pub async fn shutdown(&self) {
+        match &self.group_session {
+            Some(groups) => {
+                futures::join!(self.shutdown_session(), groups.shutdown_session());
+            }
+            None => self.shutdown_session().await,
+        }
+    }
+
+    async fn shutdown_session(&self) {
         if let Some(finite) = &self.finite_requests {
             finite.begin_shutdown();
         }
@@ -2729,7 +2915,8 @@ impl NostrSdkRelayClient {
     /// Lower bound on the wire `created_at` of any event whose notification
     /// this client's receiver loses if it lags now: the lowest `since` among
     /// the REQs it issued, live or closed. It only falls over the context's
-    /// life, so reading it at the lag gives the tightest bound.
+    /// life, so reading it at the lag gives the tightest bound. It covers this
+    /// session alone: each of an account's two sessions has its own receiver.
     ///
     /// Only an account context reports bounded floors. A shared or multi-account root
     /// reports [`NostrNotificationLossFloor::Unbounded`]: its receiver's loss
@@ -2750,28 +2937,25 @@ impl NostrSdkRelayClient {
         self.subscription_floors().loss_bounds()
     }
 
-    /// [`Self::notification_loss_floor`] of the account context a
-    /// multi-account root holds for `account_id`, or of this client when it is
-    /// that account's context. Unbounded for an unknown account.
+    /// The lowest [`Self::notification_loss_floor`] among the sessions of the
+    /// account context a multi-account root holds for `account_id`, or of this
+    /// client when it is that account's context. A session that issued no REQ
+    /// has none. Unbounded for an unknown account.
     pub async fn notification_loss_floor_for_account(
         &self,
         account_id: &MemberId,
     ) -> NostrNotificationLossFloor {
-        if self.require_account_context {
-            return self
-                .account_clients
-                .read()
-                .await
-                .get(account_id)
-                .map_or(NostrNotificationLossFloor::Unbounded, |account| {
-                    account.notification_loss_floor()
-                });
-        }
-        if self.account_id.as_ref() == Some(account_id) {
-            self.notification_loss_floor()
+        let account = if self.require_account_context {
+            self.account_clients.read().await.get(account_id).cloned()
         } else {
-            NostrNotificationLossFloor::Unbounded
-        }
+            (self.account_id.as_ref() == Some(account_id)).then(|| self.clone())
+        };
+        account
+            .iter()
+            .flat_map(Self::sessions)
+            .filter_map(|session| session.subscription_floors().floor())
+            .reduce(NostrNotificationLossFloor::lowest)
+            .unwrap_or(NostrNotificationLossFloor::Unbounded)
     }
 
     /// Recorded transport ownership; shared contexts still report unbounded loss.
@@ -2808,7 +2992,9 @@ impl NostrSdkRelayClient {
         }
     }
 
-    /// Summarize SDK-owned relay health without exposing relay URLs.
+    /// Summarize SDK-owned relay health without exposing relay URLs. It counts
+    /// connections: a relay that carries both an account's inbox and its groups
+    /// counts once for each session.
     pub async fn relay_health(&self) -> NostrSdkRelayHealth {
         if self.require_account_context {
             let clients = self
@@ -2825,11 +3011,13 @@ impl NostrSdkRelayClient {
             return combined;
         }
         let mut health = NostrSdkRelayHealth::default();
-        for relay in self.client.relays().await.into_values() {
-            health.total_relays += 1;
-            health.connection_attempts += relay.stats().attempts();
-            health.connection_successes += relay.stats().success();
-            health.record_status(relay.status());
+        for session in self.sessions() {
+            for relay in session.client.relays().await.into_values() {
+                health.total_relays += 1;
+                health.connection_attempts += relay.stats().attempts();
+                health.connection_successes += relay.stats().success();
+                health.record_status(relay.status());
+            }
         }
         health
     }
@@ -2939,6 +3127,17 @@ impl NostrSdkRelayClient {
         })
     }
 
+    fn subscription_session(
+        &self,
+        subscription: &NostrSubscription,
+    ) -> Result<&Self, TransportAdapterError> {
+        self.plane_session(subscription.plane()).ok_or_else(|| {
+            TransportAdapterError::Subscription(
+                "group traffic needs a session without the account key".to_owned(),
+            )
+        })
+    }
+
     async fn subscribe_scoped_reporting(
         &self,
         subscription: NostrSubscription,
@@ -2949,6 +3148,11 @@ impl NostrSdkRelayClient {
                 account_client.subscribe_scoped_reporting(subscription, subscription_id),
             )
             .await;
+        }
+        let session = self.subscription_session(&subscription)?;
+        if !std::ptr::eq(session, self) {
+            return Box::pin(session.subscribe_scoped_reporting(subscription, subscription_id))
+                .await;
         }
         let plan = Self::plan_with_id(&subscription, subscription_id)?;
         // Record the floor before any relay can answer, as the adapter records
@@ -2965,6 +3169,95 @@ impl NostrSdkRelayClient {
             self.subscription_floors().abandon(&id, replaced);
         }
         result
+    }
+
+    /// Whether either session read an EOSE for `subscription_id` with no EVENT
+    /// before it. Only the one that sent the REQ knows its id.
+    fn session_sent_nothing(&self, url: &RelayUrl, subscription_id: &str) -> bool {
+        self.sessions()
+            .filter_map(|session| session.eose_hints.as_ref())
+            .any(|hints| hints.sent_nothing(url, subscription_id))
+    }
+
+    /// Close every REQ this session holds for the account, ahead of `plans`.
+    async fn unsubscribe_session(
+        &self,
+        account_id: &MemberId,
+        plans: Vec<NostrSdkSubscriptionPlan>,
+    ) -> Result<(), TransportAdapterError> {
+        // Snapshot old ids first. Every pending id must remain reachable by
+        // account teardown if replacement setup or the CLOSE sweep is dropped.
+        let ids = {
+            let mut accounts = self.account_subscriptions.write().await;
+            let ids = accounts.get(account_id).cloned().unwrap_or_default();
+            if !plans.is_empty() {
+                let tracked = accounts.entry(account_id.clone()).or_default();
+                for plan in &plans {
+                    tracked.push_unique(plan.subscription_id.clone());
+                }
+            }
+            ids
+        };
+        if !plans.is_empty() {
+            let mut state = self.publish_relay_cache.lifecycle.lock().await;
+            let relays = self.client.relays().all().await;
+            for plan in &plans {
+                for endpoint in &plan.endpoints {
+                    // Preserve existing subscription ownership, and promote only
+                    // sockets owned by the publication cache or manual configuration. External
+                    // and acquisition sockets keep their independent ownership.
+                    if relays.contains_key(endpoint) && state.can_promote(endpoint) {
+                        state.subscription_owned.insert(endpoint.clone());
+                    }
+                }
+                state
+                    .subscriptions
+                    .entry(plan.subscription_id.clone())
+                    .or_default()
+                    .extend(plan.endpoints.iter().cloned());
+            }
+        }
+        // Drop the account's undrained registration bucket along with its
+        // subscriptions: a sign-out between a subscribe and the next sync's
+        // drain would otherwise orphan the bucket, and a later reactivation
+        // would OR-merge fresh registrations into the stale session's relays —
+        // misstating the next `subscription_rebuild` audit row.
+        self.registration_log.lock().await.remove(account_id);
+        tracing::debug!(
+            target: "transport_nostr_adapter::sdk_client",
+            method = "unsubscribe_account",
+            subscription_count = ids.len(),
+            "unsubscribing SDK account subscriptions"
+        );
+        // Untrack each REQ only once its CLOSE went out. Removing every id up
+        // front would orphan the not-yet-closed REQs if the caller is dropped
+        // mid-sweep (a cancelled activation): still live on the relay, and
+        // re-sent on every reconnect, with nothing left to close them.
+        let mut failed = Vec::new();
+        for id in ids {
+            self.owed.forget(&id).await;
+            if self.client.unsubscribe(&id).await.is_err() {
+                failed.push(id);
+                continue;
+            }
+            if !plans.iter().any(|plan| plan.subscription_id == id) {
+                self.untrack_subscription(account_id, &id).await;
+            }
+            self.subscription_floors().close(&id);
+        }
+        if self.account_id.is_some() && plans.is_empty() {
+            self.subscription_floors().close_all_except(&failed);
+        }
+        if failed.is_empty() {
+            let mut tracked = self.account_subscriptions.write().await;
+            if tracked.get(account_id).is_some_and(Vec::is_empty) {
+                tracked.remove(account_id);
+            }
+            return Ok(());
+        }
+        Err(TransportAdapterError::Subscription(
+            "unsubscribe account failed".to_owned(),
+        ))
     }
 
     /// Issue one planned REQ on this client and record where it registered,
@@ -3623,6 +3916,13 @@ impl NostrSdkRelayClient {
         &self,
         request: &NostrEventPublishRequest,
     ) -> Result<PreparedPublish, TransportAdapterError> {
+        if request.event.kind == KIND_MARMOT_GROUP_MESSAGE && self.signer.is_some() {
+            return Err(TransportAdapterError::Publish(
+                "refusing to send a kind-445 group event on a session that authenticates with \
+                 the account key"
+                    .to_owned(),
+            ));
+        }
         let mut endpoints = parse_endpoints(&request.endpoints, "publish")?;
         let mut seen = HashSet::new();
         endpoints.retain(|endpoint| seen.insert(endpoint.clone()));
@@ -4196,16 +4496,19 @@ impl NostrRelayClient for NostrSdkRelayClient {
         &self,
         account: &MemberId,
         endpoint: &TransportEndpoint,
+        plane: TransportDeliveryPlane,
     ) -> Option<RelayConnection> {
-        let url = RelayUrl::parse(endpoint.as_str()).ok()?;
         if self.require_account_context {
             let clients = self.account_clients.try_read().ok()?;
-            return clients.get(account)?.frontier.connection(&url);
+            return clients
+                .get(account)?
+                .relay_connection(account, endpoint, plane);
         }
         if self.account_id.as_ref().is_some_and(|id| id != account) {
             return None;
         }
-        self.frontier.connection(&url)
+        let url = RelayUrl::parse(endpoint.as_str()).ok()?;
+        self.plane_session(plane)?.frontier.connection(&url)
     }
 
     async fn reply_sent_nothing(
@@ -4226,15 +4529,12 @@ impl NostrRelayClient for NostrSdkRelayClient {
                 .read()
                 .await
                 .get(account)
-                .and_then(|client| client.eose_hints.as_ref())
-                .is_some_and(|hints| hints.sent_nothing(&url, subscription_id));
+                .is_some_and(|client| client.session_sent_nothing(&url, subscription_id));
         }
         if self.account_id.is_some() && self.account_id.as_ref() != account {
             return false;
         }
-        self.eose_hints
-            .as_ref()
-            .is_some_and(|hints| hints.sent_nothing(&url, subscription_id))
+        self.session_sent_nothing(&url, subscription_id)
     }
 
     async fn subscribe(
@@ -4258,6 +4558,10 @@ impl NostrRelayClient for NostrSdkRelayClient {
     ) -> Result<(), TransportAdapterError> {
         if let Some(account_client) = self.account_client(subscription.account_id()).await? {
             return Box::pin(account_client.unsubscribe(subscription)).await;
+        }
+        let session = self.subscription_session(&subscription)?;
+        if !std::ptr::eq(session, self) {
+            return Box::pin(session.unsubscribe(subscription)).await;
         }
         let plan = Self::plan_subscription(&subscription)?;
         tracing::debug!(
@@ -4301,90 +4605,29 @@ impl NostrRelayClient for NostrSdkRelayClient {
                 "account context does not match requested account".to_owned(),
             ));
         }
-        let plans = replacements
-            .iter()
-            .map(|subscription| {
-                if subscription.account_id() != account_id {
-                    return Err(TransportAdapterError::Subscription(
-                        "replacement subscription does not match requested account".to_owned(),
-                    ));
-                }
-                Self::plan_subscription(subscription)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        // Snapshot old ids first. Every pending id must remain reachable by
-        // account teardown if replacement setup or the CLOSE sweep is dropped.
-        let ids = {
-            let mut accounts = self.account_subscriptions.write().await;
-            let ids = accounts.get(account_id).cloned().unwrap_or_default();
-            if !plans.is_empty() {
-                let tracked = accounts.entry(account_id.clone()).or_default();
-                for plan in &plans {
-                    tracked.push_unique(plan.subscription_id.clone());
-                }
+        // Every replacement is checked before either session loses a REQ.
+        let mut own = Vec::new();
+        let mut group = Vec::new();
+        for subscription in replacements {
+            if subscription.account_id() != account_id {
+                return Err(TransportAdapterError::Subscription(
+                    "replacement subscription does not match requested account".to_owned(),
+                ));
             }
-            ids
+            let plan = Self::plan_subscription(subscription)?;
+            if std::ptr::eq(self.subscription_session(subscription)?, self) {
+                own.push(plan);
+            } else {
+                group.push(plan);
+            }
+        }
+        let closed = self.unsubscribe_session(account_id, own).await;
+        // One session's failed CLOSE leaves the other's REQs no less stale.
+        let groups_closed = match &self.group_session {
+            Some(groups) => groups.unsubscribe_session(account_id, group).await,
+            None => Ok(()),
         };
-        if !plans.is_empty() {
-            let mut state = self.publish_relay_cache.lifecycle.lock().await;
-            let relays = self.client.relays().all().await;
-            for plan in &plans {
-                for endpoint in &plan.endpoints {
-                    // Preserve existing subscription ownership, and promote only
-                    // sockets owned by the publication cache or manual configuration. External
-                    // and acquisition sockets keep their independent ownership.
-                    if relays.contains_key(endpoint) && state.can_promote(endpoint) {
-                        state.subscription_owned.insert(endpoint.clone());
-                    }
-                }
-                state
-                    .subscriptions
-                    .entry(plan.subscription_id.clone())
-                    .or_default()
-                    .extend(plan.endpoints.iter().cloned());
-            }
-        }
-        // Drop the account's undrained registration bucket along with its
-        // subscriptions: a sign-out between a subscribe and the next sync's
-        // drain would otherwise orphan the bucket, and a later reactivation
-        // would OR-merge fresh registrations into the stale session's relays —
-        // misstating the next `subscription_rebuild` audit row.
-        self.registration_log.lock().await.remove(account_id);
-        tracing::debug!(
-            target: "transport_nostr_adapter::sdk_client",
-            method = "unsubscribe_account",
-            subscription_count = ids.len(),
-            "unsubscribing SDK account subscriptions"
-        );
-        // Untrack each REQ only once its CLOSE went out. Removing every id up
-        // front would orphan the not-yet-closed REQs if the caller is dropped
-        // mid-sweep (a cancelled activation): still live on the relay, and
-        // re-sent on every reconnect, with nothing left to close them.
-        let mut failed = Vec::new();
-        for id in ids {
-            self.owed.forget(&id).await;
-            if self.client.unsubscribe(&id).await.is_err() {
-                failed.push(id);
-                continue;
-            }
-            if !plans.iter().any(|plan| plan.subscription_id == id) {
-                self.untrack_subscription(account_id, &id).await;
-            }
-            self.subscription_floors().close(&id);
-        }
-        if self.account_id.is_some() && plans.is_empty() {
-            self.subscription_floors().close_all_except(&failed);
-        }
-        if failed.is_empty() {
-            let mut tracked = self.account_subscriptions.write().await;
-            if tracked.get(account_id).is_some_and(Vec::is_empty) {
-                tracked.remove(account_id);
-            }
-            return Ok(());
-        }
-        Err(TransportAdapterError::Subscription(
-            "unsubscribe account failed".to_owned(),
-        ))
+        closed.and(groups_closed)
     }
 
     async fn publish_event(
@@ -4393,6 +4636,11 @@ impl NostrRelayClient for NostrSdkRelayClient {
         event: &NostrTransportEvent,
         required_acks: usize,
     ) -> Result<NostrPublishOutcome, TransportAdapterError> {
+        if event.kind == KIND_MARMOT_GROUP_MESSAGE
+            && let Some(groups) = &self.group_session
+        {
+            return groups.publish_event(endpoints, event, required_acks).await;
+        }
         let request = NostrEventPublishRequest {
             endpoints: endpoints.to_vec(),
             event: event.clone(),
@@ -5168,13 +5416,27 @@ fn relay_rejection_endpoint_failure(
     reason = "test fixtures dial local relays directly"
 )]
 mod tests {
+    /// Forward every session of `sdk`, until each shuts down or lags.
     fn spawn_test_forwarder(
         sdk: &NostrSdkRelayClient,
         adapter: NostrTransportAdapter,
     ) -> JoinHandle<()> {
-        let mut notifications = sdk.notifications();
-        let classifier = sdk.clone();
+        let forwarders = sdk
+            .sessions()
+            .map(|session| forward_session(session, adapter.clone()))
+            .collect::<Vec<_>>();
         tokio::spawn(async move {
+            futures::future::join_all(forwarders).await;
+        })
+    }
+
+    fn forward_session(
+        session: &NostrSdkRelayClient,
+        adapter: NostrTransportAdapter,
+    ) -> impl Future<Output = ()> + Send + use<> {
+        let mut notifications = session.notifications();
+        let session = session.clone();
+        async move {
             while let Some(update) = notifications.next().await {
                 match update {
                     NotificationUpdate::Notification(NostrSdkNotification::Shutdown) => break,
@@ -5191,8 +5453,8 @@ mod tests {
                         if dispatch_sdk_replay(
                             notification,
                             &adapter,
-                            classifier.account_id.as_ref(),
-                            &|reason: &str| classifier.subscription_refusal(reason),
+                            session.relay_session(),
+                            &|reason: &str| session.subscription_refusal(reason),
                         )
                         .await
                         {
@@ -5202,7 +5464,7 @@ mod tests {
                     NotificationUpdate::Lagged { .. } => break,
                 }
             }
-        })
+        }
     }
 
     use super::*;
@@ -5607,7 +5869,10 @@ mod tests {
         .await
         .unwrap();
         root.subscribe(group(Some(Timestamp(1_000)))).await.unwrap();
-        assert_eq!(account.notification_loss_floor(), Since(1_000));
+        // Each session's receiver can lose only what its own REQs select.
+        let groups = account.group_session.clone().unwrap();
+        assert_eq!(account.notification_loss_floor(), Since(2_000));
+        assert_eq!(groups.notification_loss_floor(), Since(1_000));
         assert_eq!(
             account
                 .notification_loss_floor_for_account(&account_id)
@@ -5621,13 +5886,15 @@ mod tests {
             Unbounded,
             "a direct immutable context must not expose its floor as another account's"
         );
-        let routes = BTreeMap::from([
-            (DeliveryRoute::Inbox, 2_000),
-            (DeliveryRoute::Group([0xD4; 32]), 1_000),
-        ]);
+        let inbox_route = BTreeMap::from([(DeliveryRoute::Inbox, 2_000)]);
+        let group_route = BTreeMap::from([(DeliveryRoute::Group([0xD4; 32]), 1_000)]);
         assert_eq!(
-            account.notification_loss_bounds().routes.as_ref(),
-            Some(&routes)
+            account.notification_loss_bounds().routes,
+            Some(inbox_route.clone())
+        );
+        assert_eq!(
+            groups.notification_loss_bounds().routes,
+            Some(group_route.clone())
         );
         assert_eq!(
             root.notification_loss_floor_for_account(&account_id).await,
@@ -5647,18 +5914,16 @@ mod tests {
         // Group sync rebuilds a removed REQ without its `since`; its floor is
         // found by id, and it keeps counting once the REQ is closed.
         root.unsubscribe(group(None)).await.unwrap();
-        assert_eq!(account.notification_loss_floor(), Since(1_000));
+        assert_eq!(groups.notification_loss_floor(), Since(1_000));
         root.unsubscribe_account(&account_id, &[]).await.unwrap();
-        assert!(account.subscription_floors().live.is_empty());
-        assert_eq!(
-            account.notification_loss_floor(),
-            Since(1_000),
-            "closed REQs keep counting for the context's life"
-        );
-        assert_eq!(
-            account.notification_loss_bounds().routes.as_ref(),
-            Some(&routes)
-        );
+        for (session, routes) in [(&account, inbox_route), (&*groups, group_route)] {
+            assert!(session.subscription_floors().live.is_empty());
+            assert_eq!(
+                session.notification_loss_bounds().routes,
+                Some(routes),
+                "closed REQs keep counting for the context's life"
+            );
+        }
 
         // A subscribe that fails after its floor was recorded keeps it: the
         // REQ may have reached a relay.
@@ -7088,10 +7353,15 @@ mod tests {
         })
         .await
         .expect("the account's inbox REQ counts its EOSE");
-        assert!(account.relay_connection(&account_id, &endpoint).is_some());
+        let inbox = TransportDeliveryPlane::AccountInbox;
         assert!(
             account
-                .relay_connection(&MemberId::new(vec![0xEE; 32]), &endpoint)
+                .relay_connection(&account_id, &endpoint, inbox)
+                .is_some()
+        );
+        assert!(
+            account
+                .relay_connection(&MemberId::new(vec![0xEE; 32]), &endpoint, inbox)
                 .is_none(),
             "an immutable context must not name its live connection for another account"
         );
@@ -7166,7 +7436,7 @@ mod tests {
     async fn live_counts_after(
         answer: impl Fn(&[u8], bool, &str) -> Vec<serde_json::Value>,
     ) -> Vec<(bool, crate::ReplayLiveCount)> {
-        let mut wire = ReplayWire::new().await;
+        let (mut inbox_wire, mut group_wire) = (ReplayWire::new().await, ReplayWire::new().await);
         let (root, account_id, account) = registered_account().await;
         let adapter = NostrTransportAdapter::new(Arc::new(root.clone()));
         let forwarder = spawn_test_forwarder(&account, adapter.clone());
@@ -7174,11 +7444,11 @@ mod tests {
         adapter
             .activate_account(crate::TransportAccountActivation {
                 account_id: account_id.clone(),
-                inbox_endpoints: vec![wire.endpoint.clone()],
+                inbox_endpoints: vec![inbox_wire.endpoint.clone()],
                 group_subscriptions: vec![crate::TransportGroupSubscription {
                     group_id: cgka_traits::GroupId::new(vec![0xC4; 16]),
                     transport_group_id: route.clone(),
-                    endpoints: vec![wire.endpoint.clone()],
+                    endpoints: vec![group_wire.endpoint.clone()],
                     retained_since: None,
                 }],
                 since: Some(Timestamp(100)),
@@ -7186,10 +7456,11 @@ mod tests {
             .await
             .unwrap();
         let mut changes = adapter.replay_changes(&account_id).await.unwrap();
-        for _ in 0..2 {
+        for (wire, group) in [(&mut inbox_wire, false), (&mut group_wire, true)] {
             let request = wire.recv_kind("REQ").await;
+            assert_eq!(request[2]["#h"].is_array(), group);
             let id = request[1].as_str().unwrap();
-            for frame in answer(&route, request[2]["#h"].is_array(), id) {
+            for frame in answer(&route, group, id) {
                 wire.send(frame).await;
             }
         }
@@ -7561,20 +7832,27 @@ mod tests {
         };
         adapter.activate_account(activation.clone()).await.unwrap();
         await_eose("initial inbox and group REQs must reach their real sockets").await;
+        // The inbox's relay, then the group's, each in its own session's pool.
+        let sessions = account.sessions().collect::<Vec<_>>();
         let mut connections = Vec::new();
-        for url in &urls {
-            let relay = account.client().relay(url.clone()).await.unwrap().unwrap();
+        for (session, url) in sessions.iter().zip(&urls) {
+            let relay = session.client().relay(url.clone()).await.unwrap().unwrap();
             assert_eq!(relay.status(), RelayStatus::Connected);
             assert_eq!(relay.stats().success(), 1);
             connections.push(relay);
         }
-        let epochs = {
-            let state = account.frontier.state.lock().unwrap();
-            urls.each_ref().map(|url| {
-                let relay = &state.relays[url];
-                (state.reader, relay.connection, relay.monitor_id)
-            })
+        let epochs = || {
+            sessions
+                .iter()
+                .zip(&urls)
+                .map(|(session, url)| {
+                    let state = session.frontier.state();
+                    let relay = &state.relays[url];
+                    (state.reader, relay.connection, relay.monitor_id)
+                })
+                .collect::<Vec<_>>()
         };
+        let first_epochs = epochs();
         let old_ids = adapter
             .state
             .read()
@@ -7591,22 +7869,24 @@ mod tests {
                 .account_subscription_ids(&account_id),
             old_ids
         );
-        for (index, relay) in connections.iter().enumerate() {
+        for relay in &connections {
             assert_eq!(relay.status(), RelayStatus::Connected);
             assert_eq!(relay.stats().success(), 1);
-            let state = account.frontier.state.lock().unwrap();
-            let current = &state.relays[&urls[index]];
-            assert_eq!(
-                (state.reader, current.connection, current.monitor_id),
-                epochs[index],
-                "replacement activation must not manufacture a connection boundary"
-            );
         }
-        assert_eq!(account.subscription_floors().live.len(), 2);
+        assert_eq!(
+            epochs(),
+            first_epochs,
+            "replacement activation must not manufacture a connection boundary"
+        );
+        for session in &sessions {
+            assert_eq!(session.subscription_floors().live.len(), 1);
+        }
 
         adapter.deactivate_account(&account_id).await.unwrap();
-        assert!(account.client().relays().await.is_empty());
-        assert!(account.subscription_floors().live.is_empty());
+        for session in &sessions {
+            assert!(session.client().relays().await.is_empty());
+            assert!(session.subscription_floors().live.is_empty());
+        }
         account.shutdown().await;
         root.shutdown().await;
         timeout(Duration::from_secs(2), forwarder)
@@ -7920,16 +8200,20 @@ mod tests {
         // frontier and dispatch every other payload normally.
         let lost = Arc::new(AtomicU64::new(0));
         let progressed = Arc::new(tokio::sync::Notify::new());
-        let mut notifications = account.notifications();
+        let groups = account.group_session.clone().unwrap();
+        let mut notifications = futures::stream::select_all(account.sessions().map(|session| {
+            let sender = session.clone();
+            session
+                .notifications()
+                .map(move |notification| (sender.clone(), notification))
+        }));
         let consumer = tokio::spawn({
             let adapter = adapter.clone();
             let group_req = group_req.clone();
             let lost = lost.clone();
             let progressed = progressed.clone();
-            let account = account.clone();
-            let account_id = account_id.clone();
             async move {
-                while let Some(notification) = notifications.next().await {
+                while let Some((session, notification)) = notifications.next().await {
                     let NotificationUpdate::Notification(notification) = notification else {
                         panic!("the native frontier must not lose recovery proof notifications");
                     };
@@ -7953,8 +8237,9 @@ mod tests {
                             _ => {}
                         }
                     }
-                    dispatch_sdk_replay(notification, &adapter, Some(&account_id), &|reason| {
-                        account.subscription_refusal(reason)
+                    let sender = session.relay_session();
+                    dispatch_sdk_replay(notification, &adapter, sender, &|reason| {
+                        session.subscription_refusal(reason)
                     })
                     .await;
                     progressed.notify_waiters();
@@ -7993,12 +8278,12 @@ mod tests {
         assert_eq!(coverage.relay_subscription_attempts, 2);
         assert_eq!(coverage.relay_subscription_attempts_with_eose, 1);
         assert!(!coverage.complete(), "the lost answer leaves coverage open");
-        let floor = account.notification_loss_floor();
+        let floor = groups.notification_loss_floor();
         assert!(
             adapter.take_replay_status(&account_id).await.loss.is_none(),
             "withheld input is not discarded buffered ciphertext"
         );
-        let live_relay = account
+        let live_relay = groups
             .client
             .relay(endpoint.as_str())
             .await
@@ -8009,7 +8294,7 @@ mod tests {
             .await
             .into_keys()
             .collect::<HashSet<_>>();
-        assert_eq!(live_ids.len(), 2);
+        assert_eq!(live_ids.len(), 1);
         assert_eq!(
             live_relay
                 .subscription(&SubscriptionId::new(group_req.clone()))
@@ -8032,7 +8317,7 @@ mod tests {
             1,
             "the live REQ was not resent"
         );
-        assert_eq!(account.notification_loss_floor(), floor);
+        assert_eq!(groups.notification_loss_floor(), floor);
         assert!(
             live_relay
                 .subscriptions()
@@ -9370,7 +9655,7 @@ mod tests {
     async fn publish_event_does_not_wait_for_silent_relays_once_required_acks_are_met() {
         let (silent, silent_listener) = publish_listener().await;
         let (reachable, healthy_listener) = publish_listener().await;
-        let sdk = signed_sdk(Keys::generate());
+        let sdk = NostrSdkRelayClient::new(Client::builder().build());
         let dto = signed_group_event_dto();
         let endpoints = [silent.clone(), reachable.clone()];
         let publish = sdk.publish_event(&endpoints, &dto, 1);
@@ -9403,7 +9688,7 @@ mod tests {
     async fn publish_event_does_not_wait_for_hung_connect_once_required_ack_is_met() {
         let (_relay, reachable) = mock_endpoint().await;
         let hung_connect = TransportEndpoint(hanging_connect_relay_url().await);
-        let sdk = signed_sdk(Keys::generate());
+        let sdk = NostrSdkRelayClient::new(Client::builder().build());
         let dto = signed_group_event_dto();
 
         let outcome = timeout(
@@ -9499,7 +9784,7 @@ mod tests {
         let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = TransportEndpoint(format!("ws://{}", reservation.local_addr().unwrap()));
         drop(reservation);
-        let sdk = signed_sdk(Keys::generate());
+        let sdk = NostrSdkRelayClient::new(Client::builder().build());
         let dto = signed_group_event_dto();
 
         let error = timeout(
@@ -9530,7 +9815,7 @@ mod tests {
         // while the WebSocket handshake waits forever.
         let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = TransportEndpoint(format!("ws://{}", silent.local_addr().unwrap()));
-        let sdk = signed_sdk(Keys::generate());
+        let sdk = NostrSdkRelayClient::new(Client::builder().build());
         let dto = signed_group_event_dto();
 
         let error = sdk
@@ -9555,8 +9840,7 @@ mod tests {
         let stored_ids = Arc::new(Mutex::new(Vec::new()));
         let (endpoint_url, _stored_notify) = storing_no_ack_relay_url(stored_ids.clone()).await;
         let endpoint = TransportEndpoint(endpoint_url);
-        let keys = Keys::generate();
-        let sdk = signed_sdk(keys.clone());
+        let sdk = NostrSdkRelayClient::new(Client::builder().build());
         // kind-445 events must arrive pre-signed by a fresh ephemeral key; the
         // publish path rejects unsigned 445s (spec/transports/nostr.md:64-66).
         let dto = signed_group_event_dto();
@@ -9683,7 +9967,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn publish_event_retains_relay_promoted_to_durable_during_publish() {
         let (endpoint, listener) = publish_listener().await;
-        let sdk = signed_sdk(Keys::generate());
+        let sdk = NostrSdkRelayClient::new(Client::builder().build());
         let dto = signed_group_event_dto();
         let started_at = tokio::time::Instant::now();
         let publish = sdk.publish_event(std::slice::from_ref(&endpoint), &dto, 1);
@@ -9835,7 +10119,11 @@ mod tests {
         let (_relay, endpoint) = mock_endpoint().await;
         let keys = Keys::generate();
         let account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
-        let adapter = NostrTransportAdapter::new(Arc::new(signed_sdk(keys)));
+        let root = NostrSdkRelayClient::multi_account();
+        root.register_account(account_id.clone(), Arc::new(keys))
+            .await
+            .unwrap();
+        let adapter = NostrTransportAdapter::new(Arc::new(root));
         activate_inbox(&adapter, account_id.clone(), endpoint.clone()).await;
 
         let message = signed_group_event_dto().to_transport_message().unwrap();
@@ -10980,8 +11268,7 @@ mod tests {
     #[tokio::test]
     async fn publish_event_counts_duplicate_endpoint_once_for_required_acks() {
         let (_relay, endpoint) = mock_endpoint().await;
-        let keys = Keys::generate();
-        let sdk = signed_sdk(keys.clone());
+        let sdk = NostrSdkRelayClient::new(Client::builder().build());
         // kind-445 events must arrive pre-signed by a fresh ephemeral key; the
         // publish path rejects unsigned 445s (spec/transports/nostr.md:64-66).
         let dto = signed_group_event_dto();
@@ -10998,7 +11285,7 @@ mod tests {
     async fn batch_keeps_warm_socket() {
         let (_relay, endpoint) = mock_endpoint().await;
         let relay_url = RelayUrl::parse(endpoint.as_str()).unwrap();
-        let sdk = signed_sdk(Keys::generate());
+        let sdk = NostrSdkRelayClient::new(Client::builder().build());
         let requests = [
             group_publish_request(endpoint.clone()),
             group_publish_request(endpoint),
@@ -11329,7 +11616,7 @@ mod tests {
         let endpoint_b = TransportEndpoint(relay_b.url().await.to_string());
         let relay_url_a = RelayUrl::parse(endpoint_a.as_str()).unwrap();
         let relay_url_b = RelayUrl::parse(endpoint_b.as_str()).unwrap();
-        let sdk = signed_sdk(Keys::generate());
+        let sdk = NostrSdkRelayClient::new(Client::builder().build());
         let requests = [
             NostrEventPublishRequest {
                 endpoints: vec![endpoint_a.clone(), endpoint_b.clone(), endpoint_a],
@@ -11371,7 +11658,7 @@ mod tests {
         let (listener, endpoint) = listen().await;
         drop(listener);
         let relay_url = RelayUrl::parse(endpoint.as_str()).unwrap();
-        let sdk = signed_sdk(Keys::generate());
+        let sdk = NostrSdkRelayClient::new(Client::builder().build());
 
         let err = sdk
             .publish_events(&[group_publish_request(endpoint)])
@@ -11529,7 +11816,10 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_publish_setup_cleans_write_only_relay() {
-        assert_cancelled_publish_setup_cleans_write_only_relay(signed_sdk(Keys::generate())).await;
+        assert_cancelled_publish_setup_cleans_write_only_relay(NostrSdkRelayClient::new(
+            Client::builder().build(),
+        ))
+        .await;
     }
 
     /// Account fallbacks use builder-owned authenticated clients. Cancel only

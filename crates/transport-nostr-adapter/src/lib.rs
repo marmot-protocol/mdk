@@ -409,6 +409,14 @@ impl NostrSubscription {
         }
     }
 
+    /// The plane whose session carries this REQ.
+    pub fn plane(&self) -> TransportDeliveryPlane {
+        match self {
+            Self::AccountInbox { .. } => TransportDeliveryPlane::AccountInbox,
+            Self::Group { .. } | Self::GroupBatch { .. } => TransportDeliveryPlane::Group,
+        }
+    }
+
     /// Whether this is a live group-route REQ: one route, or a batch of them.
     pub fn is_group_route(&self) -> bool {
         matches!(self, Self::Group { .. } | Self::GroupBatch { .. })
@@ -947,6 +955,49 @@ pub trait NostrRelayNotificationSource: Send + Sync {
     fn notifications(&self) -> NostrSdkNotificationStream;
 }
 
+/// One session of a relay client: whose traffic it carries, and on which plane.
+/// An account context reads its inbox and its groups over two sessions, whose
+/// connections to one relay open, drop and reconnect apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelaySession<'a> {
+    /// `None` when it carries every account's.
+    pub account: Option<&'a MemberId>,
+    /// `None` when it carries every plane's.
+    pub plane: Option<TransportDeliveryPlane>,
+}
+
+impl<'a> From<Option<&'a MemberId>> for RelaySession<'a> {
+    fn from(account: Option<&'a MemberId>) -> Self {
+        Self {
+            account,
+            plane: None,
+        }
+    }
+}
+
+impl RelaySession<'_> {
+    fn carries(&self, plane: TransportDeliveryPlane) -> bool {
+        self.plane.is_none_or(|own| own == plane)
+    }
+
+    /// The planes of this adapter's REQs that it carries.
+    fn planes(self) -> impl Iterator<Item = TransportDeliveryPlane> {
+        [
+            TransportDeliveryPlane::AccountInbox,
+            TransportDeliveryPlane::Group,
+        ]
+        .into_iter()
+        .filter(move |plane| self.carries(*plane))
+    }
+
+    fn watermark_key(&self, relay: RelayIndex) -> ReplayWatermarkKey {
+        (self.account.cloned(), self.plane, relay)
+    }
+}
+
+/// A session's account and plane, and the relay.
+type ReplayWatermarkKey = (Option<MemberId>, Option<TransportDeliveryPlane>, RelayIndex);
+
 /// Boundary between this adapter and the actual Nostr relay implementation.
 ///
 /// Any new method with a default implementation that `NostrSdkRelayClient`
@@ -963,7 +1014,7 @@ pub trait NostrRelayClient: Send + Sync {
         None
     }
 
-    /// The connection `account`'s REQs to `endpoint` are open on now, read
+    /// The connection `account`'s `plane` REQs to `endpoint` are open on now, read
     /// from the client's own state, not its notifications: none when the
     /// relay is not connected, the account has no context here, or the client
     /// has shut down. A live count's provisional tail stands only while this
@@ -973,6 +1024,7 @@ pub trait NostrRelayClient: Send + Sync {
         &self,
         _account: &MemberId,
         _endpoint: &TransportEndpoint,
+        _plane: TransportDeliveryPlane,
     ) -> Option<RelayConnection> {
         None
     }
@@ -1840,32 +1892,34 @@ impl NostrTransportAdapter {
 
     /// Fence queued SDK input before dispatch. Epochs are captured in the
     /// relay's ordered stream, not polled from its already-advanced SDK state.
-    pub async fn observe_replay_epoch(
+    pub async fn observe_replay_epoch<'a>(
         &self,
-        account: Option<&MemberId>,
+        session: impl Into<RelaySession<'a>>,
         endpoint: &TransportEndpoint,
         epoch: [u64; 2],
         reason: ReplayRestart,
     ) -> bool {
-        self.observe_replay_boundary(account, endpoint, epoch, reason, None)
+        self.observe_replay_boundary(session, endpoint, epoch, reason, None)
             .await
     }
 
     /// [`Self::observe_replay_epoch`] for a connection boundary that carries
     /// `connected_at`: a wall-clock second no later than any REQ sent on that
     /// connection, which every REQ the boundary restarts takes.
-    pub async fn observe_replay_boundary(
+    pub async fn observe_replay_boundary<'a>(
         &self,
-        account: Option<&MemberId>,
+        session: impl Into<RelaySession<'a>>,
         endpoint: &TransportEndpoint,
         epoch: [u64; 2],
         reason: ReplayRestart,
         connected_at: Option<u64>,
     ) -> bool {
+        let session = session.into();
+        let account = session.account;
         {
             let mut state = self.state.write().await;
             let relay = state.relay_index.index_for(endpoint);
-            let key = (account.cloned(), relay);
+            let key = session.watermark_key(relay);
             let has_active_coverage =
                 account.is_none_or(|id| state.account_replay_coverage.contains_key(id));
             let previous = state.replay_epochs.get(&key).copied();
@@ -1878,8 +1932,8 @@ impl NostrTransportAdapter {
                         state.replay_epochs.insert(
                             key,
                             ReplayEpochWatermark {
-                                epoch,
                                 state: ReplayEpochState::Active,
+                                ..previous
                             },
                         );
                     }
@@ -1893,10 +1947,11 @@ impl NostrTransportAdapter {
                         .account_replay_coverage
                         .get(id)
                         .is_some_and(|coverage| {
-                            coverage.subscriptions.values().any(|relays| {
-                                relays
-                                    .get(&relay)
-                                    .is_some_and(|replay| replay.input_ended())
+                            coverage.subscriptions.iter().any(|(id, relays)| {
+                                session.carries(coverage.plane(id))
+                                    && relays
+                                        .get(&relay)
+                                        .is_some_and(|replay| replay.input_ended())
                             })
                         })
                 });
@@ -1911,6 +1966,7 @@ impl NostrTransportAdapter {
                     } else {
                         ReplayEpochState::PreActivation
                     },
+                    auth_refused: false,
                 },
             );
             let restart = if reason == ReplayRestart::ReceiverLoss
@@ -1925,7 +1981,11 @@ impl NostrTransportAdapter {
                 .keys()
                 .filter(|account_id| account.is_none_or(|account| account == *account_id))
                 .map(|account_id| {
-                    let connection = self.relay_client.relay_connection(account_id, endpoint);
+                    // One session has one connection, whatever it carries.
+                    let plane = session.plane.unwrap_or(TransportDeliveryPlane::Group);
+                    let connection = self
+                        .relay_client
+                        .relay_connection(account_id, endpoint, plane);
                     (account_id.clone(), connection)
                 })
                 .collect::<HashMap<_, _>>();
@@ -1933,17 +1993,20 @@ impl NostrTransportAdapter {
                 let Some(coverage) = state.account_replay_coverage.get_mut(&account_id) else {
                     continue;
                 };
-                coverage.restart_relay(
-                    relay,
-                    restart,
-                    if fresh_session {
-                        ReplayOrigin::Initial
-                    } else {
-                        ReplayOrigin::Changed
-                    },
-                    connected_at,
-                    connection,
-                );
+                for plane in session.planes() {
+                    coverage.restart_relay(
+                        relay,
+                        plane,
+                        restart,
+                        if fresh_session {
+                            ReplayOrigin::Initial
+                        } else {
+                            ReplayOrigin::Changed
+                        },
+                        connected_at,
+                        connection,
+                    );
+                }
             }
         }
         true
@@ -1952,25 +2015,57 @@ impl NostrTransportAdapter {
     /// The relay's connection `epoch` dropped: no live REQ on it streams
     /// until the next connection, so every live count there ends. A
     /// disconnect of a connection already replaced changes nothing.
-    pub async fn observe_replay_disconnect(
+    pub async fn observe_replay_disconnect<'a>(
         &self,
-        account: Option<&MemberId>,
+        session: impl Into<RelaySession<'a>>,
         endpoint: &TransportEndpoint,
         epoch: [u64; 2],
     ) {
+        let session = session.into();
         let mut state = self.state.write().await;
         let relay = state.relay_index.index_for(endpoint);
         if state
             .replay_epochs
-            .get(&(account.cloned(), relay))
+            .get(&session.watermark_key(relay))
             .is_some_and(|current| current.epoch > epoch)
         {
             return;
         }
         for (account_id, coverage) in &mut state.account_replay_coverage {
-            if account.is_none_or(|account| account == account_id) {
-                coverage.end_relay_live_counts(relay);
+            if session.account.is_none_or(|account| account == account_id) {
+                for plane in session.planes() {
+                    coverage.end_relay_live_counts(relay, plane);
+                }
             }
+        }
+    }
+
+    /// The relay refused the AUTH of `session`'s connection `epoch`. A group
+    /// session signs with a key no relay knows, and a relay that wants a
+    /// known one keeps refusing, so the group REQs it closed as
+    /// `auth-required:` stop holding back what their other relays delivered.
+    /// The account key's AUTH may still succeed on a later challenge, once a
+    /// remote signer answers, so the inbox keeps its full wait.
+    pub async fn observe_replay_auth_refusal<'a>(
+        &self,
+        session: impl Into<RelaySession<'a>>,
+        endpoint: &TransportEndpoint,
+        epoch: [u64; 2],
+    ) {
+        let session = session.into();
+        let (Some(account), Some(TransportDeliveryPlane::Group)) = (session.account, session.plane)
+        else {
+            return;
+        };
+        let mut state = self.state.write().await;
+        let relay = state.relay_index.index_for(endpoint);
+        if let Some(watermark) = state
+            .replay_epochs
+            .get_mut(&session.watermark_key(relay))
+            .filter(|watermark| watermark.epoch == epoch)
+        {
+            watermark.auth_refused = true;
+            state.release_auth_refused(account, relay);
         }
     }
 
@@ -3674,6 +3769,8 @@ struct ReplayEndpoint {
     /// knows whether the count that made it is still this endpoint's.
     count_id: u64,
     reply_source: ReplayReplySource,
+    /// The relay closed the REQ as `auth-required:` in this serial.
+    wants_auth: bool,
     /// The connection the relay client reported open when the adapter issued
     /// the REQ or saw the connection that restarted it; none when it reported
     /// none. The REQ streams only while the client still reports this one
@@ -3829,11 +3926,17 @@ impl AccountReplayCoverage {
         self.record_live_tail_ended_units(&ended, false);
     }
 
-    /// `relay`'s connection dropped under every live REQ issued there.
-    fn end_relay_live_counts(&mut self, relay: RelayIndex) {
+    /// The plane whose session carries the REQ `id`.
+    fn plane(&self, id: &str) -> TransportDeliveryPlane {
+        request_plane(&self.windows, id)
+    }
+
+    /// `relay`'s connection dropped under every live `plane` REQ issued there.
+    fn end_relay_live_counts(&mut self, relay: RelayIndex, plane: TransportDeliveryPlane) {
         let mut ended = Vec::new();
         for (id, relays) in &mut self.endpoint_deadlines {
-            if let Some(endpoint) = relays.get_mut(&relay)
+            if request_plane(&self.windows, id) == plane
+                && let Some(endpoint) = relays.get_mut(&relay)
                 && endpoint.end_live_count()
             {
                 ended.push((id.clone(), relay));
@@ -3929,6 +4032,15 @@ enum ReplayScope {
     Inbox,
     /// The routing ids of the group routes the REQ carries.
     Groups(Vec<[u8; 32]>),
+}
+
+/// The plane whose session carries the REQ `id`. Every inbox REQ has a window;
+/// a group REQ whose routing id is malformed has none.
+fn request_plane(windows: &HashMap<String, ReplayWindow>, id: &str) -> TransportDeliveryPlane {
+    match windows.get(id).map(|window| &window.scope) {
+        Some(ReplayScope::Inbox) => TransportDeliveryPlane::AccountInbox,
+        Some(ReplayScope::Groups(_)) | None => TransportDeliveryPlane::Group,
+    }
 }
 
 // A17 keeps the full window open within signed relay timestamp parsers.
@@ -4424,6 +4536,7 @@ impl AccountReplayCoverage {
                             live_count: None,
                             count_id: 0,
                             reply_source: ReplayReplySource::Issued,
+                            wants_auth: false,
                             connection: connections.get(relay).copied(),
                             ended_count: None,
                         },
@@ -4887,11 +5000,13 @@ impl AccountReplayCoverage {
         }
     }
 
-    /// `connection` is the one the relay client reports open now: every REQ
-    /// a connection boundary restarts streams only while it stays open.
+    /// Restart `plane`'s REQs there; the other plane's may be on a connection
+    /// of their own. `connection` is the one the relay client reports open now:
+    /// every REQ a connection boundary restarts streams only while it stays open.
     fn restart_relay(
         &mut self,
         relay: RelayIndex,
+        plane: TransportDeliveryPlane,
         restart: ReplayRestart,
         origin: ReplayOrigin,
         connected_at: Option<u64>,
@@ -4900,10 +5015,11 @@ impl AccountReplayCoverage {
         let requests = self
             .subscriptions
             .iter()
-            .filter(|(_, relays)| {
-                relays
-                    .get(&relay)
-                    .is_some_and(|replay| *replay != RelayReplay::Refused)
+            .filter(|(id, relays)| {
+                self.plane(id) == plane
+                    && relays
+                        .get(&relay)
+                        .is_some_and(|replay| *replay != RelayReplay::Refused)
             })
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
@@ -5107,6 +5223,7 @@ impl AccountReplayCoverage {
         let endpoint = self.endpoint_deadlines.get_mut(id)?.get_mut(&relay)?;
         let dropped_live = endpoint.drop_boundary();
         endpoint.reply_source = ReplayReplySource::Resent;
+        endpoint.wants_auth = false;
         endpoint.deadline = (restart == ReplayStart::Connection).then_some(deadline);
         endpoint.serial = serial;
         *self.replay_mut(id, relay)? = match restart {
@@ -5189,7 +5306,8 @@ impl AccountReplayCoverage {
                     // connection cannot prove the REQ is still live.
                     req_intact
                         && endpoint.connection.is_some_and(|connection| {
-                            state.relay_connection(account_id, *relay) == Some(connection)
+                            state.relay_connection(account_id, *relay, self.plane(id))
+                                == Some(connection)
                         })
                 })
         })
@@ -5472,6 +5590,61 @@ impl AccountReplayCoverage {
         self.change_sources();
     }
 
+    fn note_wants_auth(&mut self, id: &str, relay: RelayIndex) {
+        if let Some(endpoint) = self
+            .endpoint_deadlines
+            .get_mut(id)
+            .and_then(|relays| relays.get_mut(&relay))
+        {
+            endpoint.wants_auth = true;
+        }
+    }
+
+    /// `relay` serves none of the group REQs it closed for want of AUTH on
+    /// this connection: their reply stays incomplete until it reconnects.
+    fn stop_awaiting_auth(&mut self, relay: RelayIndex) {
+        let mut closed = HashSet::new();
+        for (id, relays) in &mut self.endpoint_deadlines {
+            let Some(endpoint) = relays.get_mut(&relay) else {
+                continue;
+            };
+            let Some(replay) = self
+                .subscriptions
+                .get_mut(id)
+                .and_then(|relays| relays.get_mut(&relay))
+            else {
+                continue;
+            };
+            if endpoint.wants_auth
+                && *replay == RelayReplay::Awaiting
+                && request_plane(&self.windows, id) == TransportDeliveryPlane::Group
+            {
+                *replay = RelayReplay::Incomplete;
+                endpoint.deadline = None;
+                closed.insert(id.clone());
+            }
+        }
+        if closed.is_empty() {
+            return;
+        }
+        let owners = self
+            .groups
+            .iter()
+            .flat_map(|(group_id, group)| {
+                group
+                    .streams
+                    .keys()
+                    .filter(|owner| owner.relay == relay && closed.contains(owner.request.as_ref()))
+                    .map(|owner| (group_id.clone(), owner.clone()))
+            })
+            .collect::<Vec<_>>();
+        for (group_id, owner) in owners {
+            self.abandon_stream(&group_id, &owner, ReplayAbandon::Unfinished);
+        }
+        self.settle_replayed();
+        self.change_sources();
+    }
+
     fn replay_mut(&mut self, id: &str, relay: RelayIndex) -> Option<&mut RelayReplay> {
         self.subscriptions
             .get_mut(id)
@@ -5623,6 +5796,8 @@ enum ReplayEpochState {
 struct ReplayEpochWatermark {
     epoch: [u64; 2],
     state: ReplayEpochState,
+    /// The relay refused the group session's AUTH on this connection.
+    auth_refused: bool,
 }
 
 #[derive(Default)]
@@ -5638,7 +5813,8 @@ struct AdapterState {
     replay_ingresses: HashMap<MemberId, Arc<replay_ingress::ReplayIngressState>>,
     replay_losses: Arc<ReplayLosses>,
     /// Retained across account activation so queued old SDK generations fail closed.
-    replay_epochs: HashMap<(Option<MemberId>, RelayIndex), ReplayEpochWatermark>,
+    /// Each session to a relay has its own.
+    replay_epochs: HashMap<ReplayWatermarkKey, ReplayEpochWatermark>,
     /// Highest activation attempt ever issued for each account in this process.
     ///
     /// Deliberately never cleared — not by `deactivate`, not by the failed
@@ -5683,10 +5859,15 @@ struct AdapterState {
 }
 
 impl AdapterState {
-    /// The connection `account`'s REQs to `relay` are open on now.
-    fn relay_connection(&self, account: &MemberId, relay: RelayIndex) -> Option<RelayConnection> {
+    /// The connection `account`'s `plane` REQs to `relay` are open on now.
+    fn relay_connection(
+        &self,
+        account: &MemberId,
+        relay: RelayIndex,
+        plane: TransportDeliveryPlane,
+    ) -> Option<RelayConnection> {
         let client = self.relay_client.as_ref()?;
-        client.relay_connection(account, self.relay_index.resolve(relay)?)
+        client.relay_connection(account, self.relay_index.resolve(relay)?, plane)
     }
 
     /// Rebuild the derived `by_transport_group` index from the authoritative
@@ -5901,7 +6082,10 @@ impl AdapterState {
             .collect::<HashMap<_, _>>();
         let connections = relays
             .keys()
-            .filter_map(|relay| Some((*relay, self.relay_connection(account_id, *relay)?)))
+            .filter_map(|relay| {
+                let connection = self.relay_connection(account_id, *relay, subscription.plane())?;
+                Some((*relay, connection))
+            })
             .collect();
         if let Some(coverage) = self.account_replay_coverage.get_mut(account_id) {
             coverage.add_subscription(id, subscription, relays, &connections);
@@ -6040,7 +6224,7 @@ impl AdapterState {
         if let Some(mut removed) = self.account_replay_coverage.remove(account_id) {
             removed.record_all_standing_live_tails_ended();
         }
-        for ((account, _), watermark) in &mut self.replay_epochs {
+        for ((account, _, _), watermark) in &mut self.replay_epochs {
             if account.as_ref() == Some(account_id) {
                 watermark.state = ReplayEpochState::Deactivated;
             }
@@ -6356,6 +6540,22 @@ impl AdapterState {
         })
     }
 
+    /// Release the group REQs `relay` closed for want of AUTH once it has
+    /// refused the group session's. Either can come first.
+    fn release_auth_refused(&mut self, account_id: &MemberId, relay: RelayIndex) {
+        let session = RelaySession {
+            account: Some(account_id),
+            plane: Some(TransportDeliveryPlane::Group),
+        };
+        let refused = self
+            .replay_epochs
+            .get(&session.watermark_key(relay))
+            .is_some_and(|watermark| watermark.auth_refused);
+        if refused && let Some(coverage) = self.account_replay_coverage.get_mut(account_id) {
+            coverage.stop_awaiting_auth(relay);
+        }
+    }
+
     /// Record a relay's refusal of a live subscription in replay coverage and
     /// telemetry. Returns the owning account and route kind, or `None` when
     /// the id is not live and nothing was recorded.
@@ -6369,7 +6569,11 @@ impl AdapterState {
         let relay = self.relay_index.index_for(endpoint);
         if let Some(coverage) = self.account_replay_coverage.get_mut(&account_id) {
             coverage.record_refusal(subscription_id, relay, refusal.disposition);
+            if refusal.category == Some(TransportEndpointRejectionCategory::AuthRequired) {
+                coverage.note_wants_auth(subscription_id, relay);
+            }
         }
+        self.release_auth_refused(&account_id, relay);
         self.sync.record_refusal(relay, route_kind, refusal);
         Some((account_id, route_kind))
     }
@@ -7032,13 +7236,16 @@ fn hash_component(hasher: &mut Sha256, component: &[u8]) {
 #[cfg(test)]
 impl AccountReplayCoverage {
     fn reconnect(&mut self, relay: RelayIndex, connected_at: Option<u64>) {
-        self.restart_relay(
-            relay,
-            ReplayRestart::Connection,
-            ReplayOrigin::Changed,
-            connected_at,
-            None,
-        );
+        for plane in RelaySession::from(None).planes() {
+            self.restart_relay(
+                relay,
+                plane,
+                ReplayRestart::Connection,
+                ReplayOrigin::Changed,
+                connected_at,
+                None,
+            );
+        }
     }
 
     fn stage_history(
@@ -7482,7 +7689,7 @@ mod batch_tests {
             "a relay counts only once its own EOSE arrives"
         );
 
-        coverage.end_relay_live_counts(RelayIndex(1));
+        coverage.end_relay_live_counts(RelayIndex(1), TransportDeliveryPlane::Group);
         coverage.restart_request(&id, RelayIndex(1), ReplayStart::Connection);
         let endpoint = &coverage.endpoint_deadlines[&id][&RelayIndex(1)];
         assert!(endpoint.live_count.is_none());
@@ -7550,7 +7757,7 @@ mod batch_tests {
         let (mut coverage, id, _) = replay_coverage(1);
         let issued = backdate_request(&mut coverage, &id);
         coverage.record_eose(&id, RelayIndex(1));
-        coverage.end_relay_live_counts(RelayIndex(1));
+        coverage.end_relay_live_counts(RelayIndex(1), TransportDeliveryPlane::Group);
         coverage.reconnect(RelayIndex(1), Some(issued - 600));
         let eose = unix_now_seconds();
         coverage.record_eose(&id, RelayIndex(1));
@@ -7637,7 +7844,7 @@ mod batch_tests {
     }
 
     /// A disconnect ends the relay's live counts, and a disconnect of a
-    /// connection already replaced changes nothing.
+    /// connection already replaced, or of the other session's, changes nothing.
     #[tokio::test]
     async fn a_disconnect_ends_the_live_count() {
         let relay = TransportEndpoint("wss://a.example".to_owned());
@@ -7667,6 +7874,25 @@ mod batch_tests {
             adapter
                 .observe_replay_epoch(Some(&account), &relay, [1, 2], ReplayRestart::Connection)
                 .await
+        );
+
+        let inbox = RelaySession {
+            account: Some(&account),
+            plane: Some(TransportDeliveryPlane::AccountInbox),
+        };
+        for epoch in [[9, 1], [9, 2]] {
+            assert!(
+                adapter
+                    .observe_replay_epoch(inbox, &relay, epoch, ReplayRestart::Connection)
+                    .await
+            );
+            adapter
+                .observe_replay_disconnect(inbox, &relay, epoch)
+                .await;
+        }
+        assert!(
+            endpoint().await.0.is_some(),
+            "the inbox session's connection carries no group REQ"
         );
 
         let mut changes = adapter.replay_changes(&account).await.unwrap();
@@ -7741,7 +7967,7 @@ mod batch_tests {
     #[tokio::test]
     async fn an_eose_after_the_disconnect_counts_nothing_live() {
         let (mut coverage, id, _) = replay_coverage(1);
-        coverage.end_relay_live_counts(RelayIndex(1));
+        coverage.end_relay_live_counts(RelayIndex(1), TransportDeliveryPlane::Group);
         coverage.record_eose(&id, RelayIndex(1));
         let endpoint = &coverage.endpoint_deadlines[&id][&RelayIndex(1)];
         assert!(endpoint.live_count.is_none() && endpoint.ended_count.is_none());
@@ -8036,6 +8262,7 @@ mod batch_tests {
                 &self,
                 _account: &MemberId,
                 _endpoint: &TransportEndpoint,
+                _plane: TransportDeliveryPlane,
             ) -> Option<RelayConnection> {
                 Some(RelayConnection::new(1, 1))
             }
@@ -8683,6 +8910,7 @@ mod batch_tests {
         coverage.expire_replay(tokio::time::Instant::now());
         coverage.restart_relay(
             RelayIndex(2),
+            TransportDeliveryPlane::Group,
             ReplayRestart::Connection,
             ReplayOrigin::Initial,
             None,
@@ -8706,6 +8934,7 @@ mod batch_tests {
         coverage.reconnect(RelayIndex(2), None);
         coverage.restart_relay(
             RelayIndex(2),
+            TransportDeliveryPlane::Group,
             ReplayRestart::ReceiverLoss,
             ReplayOrigin::Changed,
             None,
@@ -8751,7 +8980,12 @@ mod batch_tests {
 
     passive_subscriptions! {
         ConnectionRelayClient,
-        fn relay_connection(&self, _: &MemberId, _: &TransportEndpoint) -> Option<RelayConnection> {
+        fn relay_connection(
+            &self,
+            _: &MemberId,
+            _: &TransportEndpoint,
+            _: TransportDeliveryPlane,
+        ) -> Option<RelayConnection> {
             *self.connection.lock().unwrap()
         }
 

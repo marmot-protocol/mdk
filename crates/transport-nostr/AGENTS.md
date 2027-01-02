@@ -121,6 +121,10 @@ drop: storage imports loss by count, so a token's count must cover every drop un
   closes SQLite (write-ahead cursor fencing for that case is tracked in `#3813`). Active coalesced directory fetch
   tasks are cancelled and joined within `RELAY_PLANE_SHUTDOWN_WAIT` (`DirectoryRelayPlane::shutdown`). The plane
   registers nothing in the app's close registry (`#2341`).
+- An account context's inbox and group sessions each get a notification supervisor
+  (`spawn_account_notification_forwarder`), both in the one task kept per account. A lag charges only the REQs of the
+  session it hit. `session_separation_tests.rs` proves that no connection carries both group traffic and the account
+  key's AUTH; extend it for every new group read.
 - Dropping the last plane handle without shutdown aborts the same router and forwarder tasks
   (`Drop for MarmotRelayPlaneInner`). They hold the transport, so without it every short-lived plane (one per `wnd`
   Execute request) stayed alive with its SDK clients. Never give those tasks a `MarmotRelayPlane` clone, or the

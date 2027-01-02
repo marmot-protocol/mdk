@@ -45,7 +45,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cgka_traits::transport_adapter::TransportEndpointRejectionCategory;
+use cgka_traits::transport_adapter::{TransportDeliveryPlane, TransportEndpointRejectionCategory};
 use nostr::message::MachineReadablePrefix;
 use nostr::prelude::{Event, Filter, Kind, SingleLetterTag, Timestamp};
 use tokio::time::Instant;
@@ -82,6 +82,14 @@ pub enum SweepRoute {
 }
 
 impl SweepRoute {
+    /// The plane whose session carries its requests.
+    pub(crate) fn plane(&self) -> TransportDeliveryPlane {
+        match self {
+            Self::Group { .. } => TransportDeliveryPlane::Group,
+            Self::Inbox { .. } => TransportDeliveryPlane::AccountInbox,
+        }
+    }
+
     /// The one filter a slice REQ carries.
     pub fn slice_filter(&self, since: u64, until: u64, limit: Option<u32>) -> Filter {
         let filter = self.second_filter(since, until);
