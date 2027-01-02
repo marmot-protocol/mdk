@@ -190,9 +190,12 @@ impl DevicePairing {
 
     /// Whether linking holds anything in memory that its timers still run:
     /// a link this device is making, a prompt, an outbound message, or a
-    /// settlement window (mdk#2923).
+    /// settlement window (mdk#2923). A link this device finished stays only
+    /// for the host to read.
     pub(crate) fn has_state(&self) -> bool {
-        self.new_device.is_some()
+        self.new_device
+            .as_ref()
+            .is_some_and(|link| link.outcome.is_none())
             || !self.prompts.is_empty()
             || !self.outbox.is_empty()
             || !self.quiet_since.is_empty()
@@ -663,7 +666,7 @@ impl AppClient {
     /// differs from what they were last told, and `DeviceLinkActivityChanged`
     /// when the incoming activity does. A snapshot that can't be read now is
     /// compared at the next drive, while the activity becomes unavailable.
-    fn note_device_link_view(&mut self) {
+    pub(super) fn note_device_link_view(&mut self) {
         let view = self.device_link_snapshot();
         self.note_device_link_activity(view.as_ref().ok());
         let Ok(view) = view else {

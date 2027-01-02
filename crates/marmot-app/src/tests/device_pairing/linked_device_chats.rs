@@ -4026,8 +4026,10 @@ async fn a_pass_adds_the_new_device_to_at_most_its_cap_of_chats() {
         |devices| chats.iter().all(|chat| joined(devices[0], chat)),
     )
     .await;
-    laptop.client.drive_device_pairing().await;
-    assert!(laptop.client.take_device_link_changed());
+    assert!(
+        laptop.client.take_device_link_changed(),
+        "the maintenance pass that joins the last chat tells the host"
+    );
     assert_eq!(
         laptop.op(DeviceLinkOp::Read).await.chat_progress,
         expected(true, 0)

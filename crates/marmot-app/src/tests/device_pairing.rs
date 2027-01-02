@@ -1243,6 +1243,26 @@ async fn a_sibling_adds_a_later_device_and_the_other_prompt_says_who() {
     }
 }
 
+/// A link this device finished, made or ended, owes its worker no more
+/// drives, while the host still reads how it went. Otherwise the pairing timer
+/// woke an idle device every 15 s until the app restarted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_link_owes_the_new_device_no_more_drives() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    let linked = laptop.step(&relay).await;
+    assert_eq!(linked.new_device, Some(NewDeviceLinkState::Linked));
+    assert!(!laptop.client.device_pairing_owed(), "the link is made");
+
+    let (relay, [mut tablet]) = alice_devices::<1>().await;
+    tablet.op(DeviceLinkOp::Start).await;
+    assert!(tablet.client.device_pairing_owed(), "the link runs");
+    tablet.op(DeviceLinkOp::Cancel).await;
+    let ended = tablet.step(&relay).await;
+    assert_ended(&ended, DeviceLinkEndReason::Cancelled);
+    assert!(!tablet.client.device_pairing_owed(), "the link ended");
+}
+
 /// Not now on the existing device ends the session on both: its prompt goes,
 /// and the new device learns the other side cancelled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
