@@ -733,7 +733,7 @@ impl AppClient {
         Ok(woken_targets)
     }
 
-    /// Wake every `Disconnected` relay in this account's receive pool out of
+    /// Wake every offline relay in this account's receive pool out of
     /// adaptive reconnect backoff and evict idle publish sockets after a host
     /// `ConnectivityRestored` edge so subsequent sends dial fresh on the new
     /// network interface.

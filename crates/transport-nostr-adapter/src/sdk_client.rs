@@ -60,7 +60,14 @@ const SDK_RELAY_RECONNECT_WAIT: Duration = Duration::from_secs(5);
 /// relays up to the SDK's 60-second ceiling so dead group relays do not hammer
 /// DNS/TCP connects every 5 seconds forever, while `wake_disconnected_relays`
 /// interrupts backoff immediately on host `ConnectivityRestored` edges.
+/// [`Redial`] restarts the backoff after a stable connection.
 const SDK_RELAY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// nostr-sdk's reconnect ceiling and jitter, which [`Redial`] keeps.
+const SDK_RELAY_RETRY_CEILING: Duration = Duration::from_secs(60);
+const SDK_RELAY_RETRY_JITTER_MS: u64 = 3_000;
+/// How long a connection must hold before its drop restarts the backoff. A
+/// relay that closes each connection sooner sees dials get further apart.
+const SDK_RELAY_STABLE_CONNECTION: Duration = Duration::from_secs(60);
 /// Per-attempt SDK `OK` / authentication wait passed explicitly to `nostr-sdk`.
 /// Kept strictly below `SDK_RELAY_PUBLISH_WAIT` so SDK endpoint-level
 /// success/failure results surface before MDK's per-attempt wrapper fires.
@@ -73,6 +80,8 @@ const SDK_RELAY_PUBLISH_WAIT: Duration = Duration::from_secs(7);
 /// ceiling.
 const SDK_RELAY_PUBLISH_ATTEMPTS: usize = 2;
 const SDK_RELAY_PUBLISH_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+/// The failure reason of a send, or of the login it needs, that timed out.
+const SEND_TIMED_OUT: &str = "send event timed out";
 /// Overall wall-clock ceiling for a single `publish_event` fan-out. Sized
 /// strictly above the worst-case single-relay connect + all send attempts +
 /// retry backoffs (`10s + 2 * 7s + 0.5s = 24.5s < 25s`) so a silent relay
@@ -537,6 +546,8 @@ struct RelayFrontier {
     connections_seen: usize,
     /// [`connection_stamp`] for the latest connection it saw open.
     connected_at: Option<u64>,
+    /// [`Redial`], not nostr-sdk, dials this relay next.
+    redial_due: bool,
     monitor: JoinHandle<()>,
 }
 
@@ -592,6 +603,186 @@ fn current_connection(relay: &impl ConnectionProbe) -> Option<usize> {
     (connected && relay.attempts() == attempt).then_some(attempt)
 }
 
+/// A publish's latest attempt at one relay.
+#[derive(Clone, Copy, Default)]
+struct SentAttempt {
+    /// The [`current_connection`] that carried it.
+    connection: Option<usize>,
+    /// The relay has not answered it, and no other error ended it.
+    unanswered: bool,
+}
+
+type SentOn = StdMutex<HashMap<RelayUrl, SentAttempt>>;
+
+/// Whether `updates` holds a relay's answer to EVENT `id`. A send can time out
+/// after one: nostr-sdk waits for the login that `auth-required:` asks for, and
+/// then sends the EVENT again. With `since_login`, that EVENT needs its own
+/// answer.
+fn answered(
+    updates: Option<&mut (impl Stream<Item = NotificationUpdate<RelayNotification>> + Unpin)>,
+    id: &EventId,
+    since_login: bool,
+) -> bool {
+    let Some(updates) = updates else {
+        return false;
+    };
+    let mut answered = false;
+    // Without tokio's budget, which ends the reads early on a busy relay.
+    while let Some(Some(update)) =
+        futures::FutureExt::now_or_never(tokio::task::unconstrained(updates.next()))
+    {
+        match update {
+            NotificationUpdate::Notification(RelayNotification::Message { message }) => {
+                answered |=
+                    matches!(*message, RelayMessage::Ok { event_id, .. } if event_id == *id);
+            }
+            NotificationUpdate::Notification(RelayNotification::Authenticated) => {
+                answered &= !since_login;
+            }
+            NotificationUpdate::Notification(_) => {}
+            // The answer may have gone unseen, and the relay is not silent.
+            NotificationUpdate::Lagged { .. } => return true,
+        }
+    }
+    answered
+}
+
+/// nostr-sdk's adaptive reconnect interval after `failures`, before jitter.
+fn retry_interval(failures: usize) -> Duration {
+    let steps = u32::try_from(failures / 2).unwrap_or(u32::MAX);
+    SDK_RELAY_RETRY_INTERVAL
+        .saturating_mul(steps.saturating_add(1))
+        .min(SDK_RELAY_RETRY_CEILING)
+}
+
+/// When to dial a dropped READ relay in place of nostr-sdk.
+///
+/// nostr-sdk grows its reconnect interval with every failed dial in the relay
+/// object's life: one past outage slows every later reconnect, and a relay
+/// that accepts connections and closes them at once never slows it. The
+/// interval here is the same, but counts every dial since the last stable
+/// connection. Where both agree, nostr-sdk's own schedule stands.
+///
+/// nostr-sdk also stops after a publish's own failed dial (`try_connect`),
+/// which leaves the relay `Idle`. The next dial is then scheduled here. A
+/// connected relay that a caller disconnects stays closed.
+struct Redial {
+    /// The relay's dial count when its last stable connection ended, or when
+    /// this began.
+    settled: usize,
+    connected_since: Option<tokio::time::Instant>,
+    /// Whether the relay was last seen dialing.
+    dialing: bool,
+    due: Option<tokio::time::Instant>,
+}
+
+impl Redial {
+    /// The relay may be older than this: a subscription can return to it after
+    /// `dials`, which no monitor watched.
+    fn new(status: RelayStatus, dials: usize) -> Self {
+        Self {
+            settled: dials,
+            connected_since: (status == RelayStatus::Connected).then(tokio::time::Instant::now),
+            dialing: status == RelayStatus::Connecting,
+            due: None,
+        }
+    }
+
+    fn observe(&mut self, relay: &Relay, status: RelayStatus) {
+        let now = tokio::time::Instant::now();
+        let dialing = std::mem::replace(&mut self.dialing, status == RelayStatus::Connecting);
+        match status {
+            // `Idle` by now: the hold below cancelled the dial of a wake or a
+            // publish, and only `due` dials the relay again.
+            RelayStatus::Connected | RelayStatus::Connecting
+                if relay.status() == RelayStatus::Idle => {}
+            RelayStatus::Connected => {
+                self.connected_since = Some(now);
+                self.due = None;
+            }
+            RelayStatus::Connecting => self.due = None,
+            _ => {
+                let stats = relay.stats();
+                let attempts = stats.attempts();
+                if self
+                    .connected_since
+                    .take()
+                    .is_some_and(|since| now - since >= SDK_RELAY_STABLE_CONNECTION)
+                {
+                    self.settled = attempts;
+                }
+                if matches!(status, RelayStatus::Banned | RelayStatus::Shutdown) {
+                    self.due = None;
+                }
+                // A wake may have dialed since this status was sent.
+                if relay.status() != status {
+                    return;
+                }
+                let interval = retry_interval(attempts.saturating_sub(self.settled));
+                if status == RelayStatus::Disconnected {
+                    let sdk_interval = retry_interval(attempts.saturating_sub(stats.success()));
+                    self.due = (interval != sdk_interval).then(|| now + jittered(interval));
+                    if interval > sdk_interval {
+                        // Cancel nostr-sdk's earlier dial.
+                        relay.disconnect();
+                    }
+                } else if status == RelayStatus::Idle && dialing && self.due.is_none() {
+                    // A publish's own dial failed. nostr-sdk dials no more
+                    // after one, and the subscriptions still need the relay.
+                    self.due = Some(now + jittered(interval));
+                }
+            }
+        }
+    }
+
+    /// Read `relay`'s current status after its notices were lost. A connection
+    /// they held (`replaced`) does not inherit the age of the one before it.
+    fn catch_up(&mut self, relay: &Relay, replaced: bool) {
+        if replaced {
+            self.connected_since = None;
+        }
+        let status = relay.status();
+        let known = match status {
+            RelayStatus::Connected => self.connected_since.is_some(),
+            RelayStatus::Disconnected | RelayStatus::Idle => self.due.is_some(),
+            _ => false,
+        };
+        if replaced || !known {
+            // A failed dial may be among the lost notices.
+            self.dialing = true;
+            self.observe(relay, status);
+        }
+    }
+
+    /// Wait for the next dial. Never resolves while none is due.
+    async fn wait(&self) {
+        match self.due {
+            Some(due) => tokio::time::sleep_until(due).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn dial(&mut self, relay: &Relay) {
+        self.due = None;
+        if matches!(
+            relay.status(),
+            RelayStatus::Disconnected | RelayStatus::Idle
+        ) {
+            relay.disconnect();
+            relay.connect();
+        }
+    }
+}
+
+/// `interval` moved by up to [`SDK_RELAY_RETRY_JITTER_MS`] either way, so
+/// relays and accounts that failed together do not all dial together.
+fn jittered(interval: Duration) -> Duration {
+    // Without entropy, an unvaried wait still reconnects.
+    let random = getrandom::u64().unwrap_or(SDK_RELAY_RETRY_JITTER_MS);
+    let offset = Duration::from_millis(random % (2 * SDK_RELAY_RETRY_JITTER_MS + 1));
+    (interval + offset).saturating_sub(Duration::from_millis(SDK_RELAY_RETRY_JITTER_MS))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RelayMonitorAttach {
     Existing,
@@ -604,12 +795,35 @@ struct FrontierState {
     receiver_started: bool,
     first_receiver: Option<broadcast::Receiver<NostrSdkNotification>>,
     relays: BTreeMap<RelayUrl, RelayFrontier>,
+    /// Relays whose reconnects this client paces: those it gave
+    /// [`SDK_RELAY_RETRY_INTERVAL`], not ones that kept other options.
+    paced: HashSet<RelayUrl>,
     shutdown_monitor: Option<JoinHandle<()>>,
     resend_tasks: JoinSet<()>,
     shutdown: bool,
 }
 
 impl FrontierState {
+    /// Whether [`Redial`] holds `relay` `Idle` until the dial it scheduled.
+    fn awaits_redial(&self, relay: &Relay) -> bool {
+        relay.status() == RelayStatus::Idle
+            && self
+                .relays
+                .get(relay.url())
+                .is_some_and(|entry| entry.redial_due)
+    }
+
+    /// `relay`'s status, or `Disconnected` for one that [`Redial`] holds
+    /// `Idle`: it is offline until its next dial, like one that nostr-sdk
+    /// redials. `Redial` moves a relay only under this state's lock.
+    fn status(&self, relay: &Relay) -> RelayStatus {
+        if self.awaits_redial(relay) {
+            RelayStatus::Disconnected
+        } else {
+            relay.status()
+        }
+    }
+
     /// A shutdown aborts the relay monitors, which would otherwise report each
     /// relay leaving `Connected`; end every connection still open here first,
     /// so no live REQ appears to stream past the client that carried it.
@@ -940,6 +1154,7 @@ impl SdkNotificationFrontier {
                 receiver_started: false,
                 first_receiver: Some(receiver),
                 relays: BTreeMap::new(),
+                paced: HashSet::new(),
                 shutdown_monitor: None,
                 resend_tasks: JoinSet::new(),
                 shutdown: false,
@@ -965,6 +1180,7 @@ impl SdkNotificationFrontier {
         monitor_id: u64,
         skipped: u64,
         connections_seen: usize,
+        redial: Option<&mut Redial>,
     ) -> bool {
         let mut state = self.state();
         let Some(entry) = state
@@ -976,7 +1192,8 @@ impl SdkNotificationFrontier {
         };
         // A connection the skipped notifications held still reconnected the
         // relay. AUTH and the lag itself count no connection.
-        if connections_seen > entry.connections_seen {
+        let replaced = connections_seen > entry.connections_seen;
+        if replaced {
             let connection = SDK_CONNECTION_EPOCH.fetch_add(1, Ordering::SeqCst);
             self.connections.send_modify(|open| {
                 open.insert(url.to_string(), connection);
@@ -985,6 +1202,10 @@ impl SdkNotificationFrontier {
         entry.connections_seen = connections_seen;
         entry.connected_at = connection_stamp(relay, connections_seen, &self.wall_clock);
         self.observations.status(relay, monitor_id);
+        if let Some(redial) = redial {
+            redial.catch_up(relay, replaced);
+            entry.redial_due = redial.due.is_some();
+        }
         self.cutover_locked(&mut state, skipped);
         true
     }
@@ -1093,11 +1314,52 @@ impl SdkNotificationFrontier {
         Some(RelayConnection::new(entry.monitor_id, attempt))
     }
 
+    /// Start `relay`'s connection unless [`Redial`] holds it `Idle`:
+    /// `Relay::connect` would dial it at once.
+    fn connect(&self, relay: &Relay) {
+        // Held through the dial, so `Redial` schedules none in between.
+        let state = self.state();
+        if !state.awaits_redial(relay) {
+            relay.connect();
+        }
+    }
+
+    /// Dial `relay` now, whatever [`Redial`] has scheduled.
+    fn restart(&self, relay: &Relay) {
+        // Held through the dial: `Redial::observe` cancels nostr-sdk's dial
+        // under this lock, and must not cancel this one instead.
+        let _state = self.state();
+        relay.disconnect();
+        relay.connect();
+    }
+
+    /// Make the dial that `redial` scheduled. Returns false once `relay` is no
+    /// longer this monitor's: a stopped monitor can still get here.
+    fn redial(&self, relay: &Relay, monitor_id: u64, redial: &mut Redial) -> bool {
+        // Held through the dial, like the others that move the relay: this must
+        // not cancel a dial that `restart` just began.
+        let mut state = self.state();
+        if state.shutdown {
+            return false;
+        }
+        let Some(entry) = state
+            .relays
+            .get_mut(relay.url())
+            .filter(|entry| entry.monitor_id == monitor_id)
+        else {
+            return false;
+        };
+        redial.dial(relay);
+        entry.redial_due = false;
+        true
+    }
+
     fn detach(&self, endpoint: &RelayUrl) {
         let mut state = self.state();
         if let Some(entry) = state.relays.remove(endpoint) {
             entry.monitor.abort();
         }
+        state.paced.remove(endpoint);
         self.observations.detach(endpoint);
         self.forget_feeds(endpoint);
     }
@@ -1149,7 +1411,8 @@ impl SdkNotificationFrontier {
         let connections_seen = relay.stats().success();
         // Subscribe synchronously, before the caller can issue connect/REQ.
         let mut notifications = crate::with_gaps(relay.notifications());
-        let connected = relay.status() == RelayStatus::Connected;
+        let status = relay.status();
+        let connected = status == RelayStatus::Connected;
         let connected_at = connected
             .then(|| connection_stamp(relay, connections_seen, &self.wall_clock))
             .flatten();
@@ -1160,8 +1423,31 @@ impl SdkNotificationFrontier {
         let monitor_id = self
             .observations
             .attach(&relay, mode, ObservationMode::Receive);
+        let paced = state.paced.contains(&url);
+        let mut redial = Redial::new(status, relay.stats().attempts());
+        if paced && status == RelayStatus::Disconnected {
+            // nostr-sdk's dial may wait out an interval from before this.
+            redial.observe(&relay, status);
+        }
+        let redial_due = redial.due.is_some();
         let monitor = tokio::spawn(async move {
-            while let Some(update) = notifications.next().await {
+            loop {
+                let update = tokio::select! {
+                    biased;
+                    update = notifications.next() => update,
+                    () = redial.wait() => {
+                        let Some(frontier) = weak.upgrade() else {
+                            return;
+                        };
+                        if !frontier.redial(&relay, monitor_id, &mut redial) {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+                let Some(update) = update else {
+                    return;
+                };
                 let Some(frontier) = weak.upgrade() else {
                     return;
                 };
@@ -1178,6 +1464,7 @@ impl SdkNotificationFrontier {
                             monitor_id,
                             skipped,
                             connections_seen,
+                            paced.then_some(&mut redial),
                         ) {
                             return;
                         }
@@ -1198,8 +1485,12 @@ impl SdkNotificationFrontier {
                         if entry.monitor_id != monitor_id {
                             return;
                         }
-                        if let RelayNotification::RelayStatus { .. } = &notification {
+                        if let RelayNotification::RelayStatus { status } = &notification {
                             frontier.observations.status(&relay, monitor_id);
+                            if paced {
+                                redial.observe(&relay, *status);
+                                entry.redial_due = redial.due.is_some();
+                            }
                         }
                         let payload = match notification {
                             RelayNotification::RelayStatus {
@@ -1293,6 +1584,7 @@ impl SdkNotificationFrontier {
                 connected,
                 connections_seen,
                 connected_at,
+                redial_due,
                 monitor,
             },
         );
@@ -1551,12 +1843,15 @@ impl PublishRelayCache {
             let Some(endpoint) = candidate else {
                 break;
             };
-            if self.client.remove_relay(endpoint.clone()).await.is_err() {
+            let removed = self.client.remove_relay(endpoint.clone()).await;
+            self.frontier.detach(&endpoint);
+            // `Redial` can dial the relay until the detach.
+            if let Some(relay) = relays.get(&endpoint) {
+                relay.disconnect();
+            }
+            if removed.is_err() {
                 // Removal must not make a failed socket reusable. Retain the
-                // bookkeeping for retry, but stop the SDK reconnect loop now.
-                if let Some(relay) = relays.get(&endpoint) {
-                    relay.disconnect();
-                }
+                // bookkeeping for retry; its reconnects have stopped.
                 if let Some(entry) = state.relays.get_mut(&endpoint) {
                     entry.discard = true;
                 }
@@ -1567,7 +1862,6 @@ impl PublishRelayCache {
                 );
                 break;
             }
-            self.frontier.detach(&endpoint);
             state.relays.remove(&endpoint);
             if !state.subscription_owned.remove(&endpoint) {
                 idle_count -= 1;
@@ -2372,8 +2666,8 @@ impl NostrSdkRelayClient {
         Ok(())
     }
 
-    /// Wake every `Disconnected` relay in this account pool out of adaptive
-    /// reconnect backoff so a host `ConnectivityRestored` edge reconnects
+    /// Wake every READ relay waiting in this account pool out of adaptive
+    /// reconnect backoff (`Disconnected`, or `Idle` while [`Redial`] waits) so a host `ConnectivityRestored` edge reconnects
     /// promptly without disturbing `Connected`, `Connecting`, terminal, or
     /// actively publishing relays.
     pub async fn wake_disconnected_relays(&self) -> usize {
@@ -2387,15 +2681,16 @@ impl NostrSdkRelayClient {
         let relays = self.client.relays().await;
         let mut woken = 0usize;
         for (endpoint, relay) in relays {
-            if relay.status() == RelayStatus::Disconnected
-                && relay.capabilities().can_read()
+            if matches!(
+                relay.status(),
+                RelayStatus::Disconnected | RelayStatus::Idle
+            ) && relay.capabilities().can_read()
                 && lifecycle
                     .relays
                     .get(&endpoint)
                     .is_none_or(|entry| entry.leases == 0)
             {
-                relay.disconnect();
-                relay.connect();
+                self.frontier.restart(&relay);
                 woken += 1;
             }
         }
@@ -2498,8 +2793,7 @@ impl NostrSdkRelayClient {
                     return Err(failure("relay cannot reconnect"));
                 }
                 let attempts = relay.stats().attempts();
-                relay.disconnect();
-                relay.connect();
+                self.frontier.restart(&relay);
                 attempts
             };
             loop {
@@ -2829,7 +3123,7 @@ impl NostrSdkRelayClient {
             health.total_relays += 1;
             health.connection_attempts += relay.stats().attempts();
             health.connection_successes += relay.stats().success();
-            health.record_status(relay.status());
+            health.record_status(self.frontier.state().status(&relay));
         }
         health
     }
@@ -2967,6 +3261,16 @@ impl NostrSdkRelayClient {
         result
     }
 
+    /// Start every pool relay's connection. `Client::connect` would also dial
+    /// the relays `Redial` holds.
+    async fn connect_relays(&self) {
+        // A removed relay must not be dialed from a stale pool snapshot.
+        let _lifecycle = self.publish_relay_cache.lifecycle.lock().await;
+        for relay in self.client.relays().all().await.values() {
+            self.frontier.connect(relay);
+        }
+    }
+
     /// Issue one planned REQ on this client and record where it registered,
     /// and which unreachable relays owe it.
     async fn subscribe_planned(
@@ -2992,12 +3296,12 @@ impl NostrSdkRelayClient {
                 .await?;
         }
 
-        // Let nostr-sdk own connection lifecycle for subscriptions. `connect()`
+        // Let nostr-sdk own connection lifecycle for subscriptions. This
         // starts background connection tasks for any newly added relays and those
         // tasks keep retrying; the subscription below is queued/resubscribed as
         // relays become available instead of blocking activation on a per-relay
         // connection attempt.
-        self.client.connect().await;
+        self.connect_relays().await;
 
         // Track the id before nostr-sdk can register it. The SDK registers the
         // REQ and queues it before this task resumes, and the caller may abort
@@ -3096,9 +3400,9 @@ impl NostrSdkRelayClient {
     }
 
     /// Whether `endpoint` refused REQ `id` only for want of a connection, which
-    /// nostr-sdk's reconnect will cure. A relay that is gone, banned,
-    /// terminated or shut down, cannot read, or already holds `id` under
-    /// another REQ refused it for good. A connected relay can take a fresh
+    /// nostr-sdk's reconnect or [`Redial`] will cure. A relay that is gone,
+    /// banned, terminated or shut down, cannot read, or already holds `id`
+    /// under another REQ refused it for good. A connected relay can take a fresh
     /// readable id in this client's configuration (no latency limit, no
     /// sleep), so one connected now refused it just before it connected.
     async fn relay_owes(&self, endpoint: &RelayUrl, id: &SubscriptionId) -> bool {
@@ -3106,7 +3410,7 @@ impl NostrSdkRelayClient {
             return false;
         };
         matches!(
-            relay.status(),
+            self.frontier.state().status(&relay),
             RelayStatus::Connecting | RelayStatus::Connected | RelayStatus::Disconnected
         ) && relay.capabilities().can_read()
             && relay.subscription(id).await.is_none()
@@ -3173,31 +3477,32 @@ impl NostrSdkRelayClient {
                 last_error = None;
                 break;
             }
-            if relay.status() == RelayStatus::Disconnected {
+            let can_read = relay.capabilities().can_read();
+            let undialed = || {
+                matches!(
+                    relay.status(),
+                    RelayStatus::Disconnected | RelayStatus::Initialized | RelayStatus::Idle
+                )
+            };
+            if relay.status() == RelayStatus::Disconnected || (can_read && undialed()) {
                 // A `Disconnected` relay holds a sleeping `Background`
                 // reconnect attempt (5s..60s backoff). `nostr-sdk`'s
                 // `try_connect` joins that sleeping attempt without waking it
-                // and would time out without dialing. Serialize the
-                // `Disconnected -> Idle` wake under `lifecycle` so two
-                // concurrent publishers cannot cancel each other's fresh
-                // `Connecting` attempt. For READ-capable relays, immediately
-                // restart `relay.connect()` (`Background` attempt) before
-                // joining via `try_connect`, so a failed dial resumes
-                // `Disconnected` backoff instead of stranding subscriptions
-                // in `Idle`.
+                // and would time out without dialing. Serialize the wake under
+                // `lifecycle` so two concurrent publishers cannot cancel each
+                // other's fresh `Connecting` attempt. For READ-capable relays,
+                // start a `Background` attempt before joining via
+                // `try_connect`, so a failed dial resumes `Disconnected`
+                // backoff instead of stranding subscriptions in `Idle`.
+                // `Redial` does not take `lifecycle`: while this waits, it can
+                // move such a relay from `Disconnected` to `Idle`.
                 let _lifecycle = self.publish_relay_cache.lifecycle.lock().await;
-                if relay.status() == RelayStatus::Disconnected {
-                    relay.disconnect();
-                    if relay.capabilities().can_read() {
-                        relay.connect();
+                if can_read {
+                    if undialed() {
+                        self.frontier.restart(&relay);
                     }
-                }
-            } else if relay.capabilities().can_read()
-                && matches!(relay.status(), RelayStatus::Initialized | RelayStatus::Idle)
-            {
-                let _lifecycle = self.publish_relay_cache.lifecycle.lock().await;
-                if matches!(relay.status(), RelayStatus::Initialized | RelayStatus::Idle) {
-                    relay.connect();
+                } else if relay.status() == RelayStatus::Disconnected {
+                    relay.disconnect();
                 }
             }
             match relay.try_connect().timeout(remaining).await {
@@ -3322,7 +3627,7 @@ impl NostrSdkRelayClient {
                     .await
                     .map_err(|error| {
                         if error.kind() == SdkErrorKind::Timeout {
-                            local_failure("send event timed out")
+                            local_failure(SEND_TIMED_OUT)
                         } else {
                             local_failure("send event failed")
                         }
@@ -3370,7 +3675,7 @@ impl NostrSdkRelayClient {
                         }
                     }
                     Err(error) if error.kind() == SdkErrorKind::Timeout => {
-                        Err(local_failure("send event timed out"))
+                        Err(local_failure(SEND_TIMED_OUT))
                     }
                     // Do not classify local transport errors by their Display,
                     // which may contain a URL or describe an ambiguous send.
@@ -3385,6 +3690,7 @@ impl NostrSdkRelayClient {
         endpoint: RelayUrl,
         event: Event,
         deadline: tokio::time::Instant,
+        sent_on: &SentOn,
     ) -> Result<TransportEndpointReceipt, TransportEndpointFailure> {
         let transport_endpoint = TransportEndpoint(endpoint.to_string());
         let mut last_failure =
@@ -3427,6 +3733,20 @@ impl NostrSdkRelayClient {
                     return Err(failure);
                 }
             }
+            let relay = self.pool_relay(&endpoint).await;
+            // Subscribe before the EVENT goes out, so no answer is missed.
+            let mut updates = relay
+                .as_ref()
+                .map(|relay| crate::with_gaps(relay.notifications()));
+            let connection = relay.as_ref().and_then(current_connection);
+            let note_sent = |unanswered| {
+                let mut sent_on = sent_on.lock().unwrap_or_else(PoisonError::into_inner);
+                let sent = sent_on.entry(endpoint.clone()).or_default();
+                sent.connection = connection.or(sent.connection);
+                sent.unanswered = unanswered;
+            };
+            note_sent(true);
+            let sent_at = tokio::time::Instant::now();
             match timeout(
                 SDK_RELAY_PUBLISH_WAIT,
                 self.send_event_attempt(&endpoint, &event, &transport_endpoint),
@@ -3444,6 +3764,12 @@ impl NostrSdkRelayClient {
                     });
                 }
                 Ok(Err(mut failure)) => {
+                    let timed_out = match self.publication {
+                        SdkPublication::OwnedRelay { .. } => failure.reason == SEND_TIMED_OUT,
+                        // An opaque client's errors have no kind.
+                        SdkPublication::OpaqueClient => sent_at.elapsed() >= SDK_RELAY_SDK_OK_WAIT,
+                    };
+                    note_sent(timed_out && !answered(updates.as_mut(), &event.id, true));
                     let terminal_rejection =
                         failure.kind == TransportEndpointFailureKind::TerminalRejected;
                     earlier_ambiguous_attempt |=
@@ -3488,9 +3814,13 @@ impl NostrSdkRelayClient {
                     last_failure = failure;
                 }
                 Err(_) => {
+                    // An EVENT sent again after a login has not had its whole
+                    // `SDK_RELAY_SDK_OK_WAIT` here, so its silence proves
+                    // nothing yet.
+                    note_sent(!answered(updates.as_mut(), &event.id, false));
                     earlier_ambiguous_attempt = true;
                     last_failure.size_class = None;
-                    last_failure.reason = "send event timed out".to_owned();
+                    last_failure.reason = SEND_TIMED_OUT.to_owned();
                     last_failure.kind = TransportEndpointFailureKind::PossiblyExposed;
                     last_failure.rejection_category = None;
                 }
@@ -3521,6 +3851,7 @@ impl NostrSdkRelayClient {
             .collect::<Vec<_>>();
         let mut accepted = Vec::new();
         let mut failed = Vec::new();
+        let sent_on = Arc::<SentOn>::default();
         let mut publishes = JoinSet::new();
         for endpoint in request.endpoints {
             if let Some(failure) = unavailable.get(&endpoint) {
@@ -3529,6 +3860,7 @@ impl NostrSdkRelayClient {
             }
             let sdk = self.clone();
             let event = request.event.clone();
+            let sent_on = sent_on.clone();
             publishes.spawn(async move {
                 if connect_before_send {
                     let connect_deadline =
@@ -3536,7 +3868,8 @@ impl NostrSdkRelayClient {
                     sdk.connect_publish_relay(endpoint.clone(), connect_deadline)
                         .await?;
                 }
-                sdk.send_event_to_relay(endpoint, event, deadline).await
+                sdk.send_event_to_relay(endpoint, event, deadline, &sent_on)
+                    .await
             });
         }
 
@@ -3608,7 +3941,7 @@ impl NostrSdkRelayClient {
                 }
             }
         }
-        self.reset_ambiguous_publish_relays(&failed).await;
+        self.reset_ambiguous_publish_relays(&failed, &sent_on).await;
         Self::finish_publish_outcome(
             message_id,
             accepted,
@@ -3868,7 +4201,14 @@ impl NostrSdkRelayClient {
             .opts(options)
             .await
         {
-            Ok(true) => Ok(()),
+            Ok(true) => {
+                #[cfg(test)]
+                if self.retry_override.is_some() {
+                    return Ok(());
+                }
+                self.frontier.state().paced.insert(endpoint.clone());
+                Ok(())
+            }
             Ok(false) | Err(_) => Err(()),
         }
     }
@@ -3923,7 +4263,8 @@ impl NostrSdkRelayClient {
         Ok(())
     }
 
-    /// Enable READ for history acquisition within this account's pool.
+    /// Enable READ for history acquisition within this account's pool, and
+    /// start the relay's connection unless its reconnect backoff holds it.
     /// Promoted publication sockets outlive idle WRITE eviction. Request subscriptions remain
     /// SDK-owned and close on finish, cancellation, or dropped work; a newly
     /// registered relay stays in this account's compatible connection pool.
@@ -3936,6 +4277,7 @@ impl NostrSdkRelayClient {
             relay.capabilities().add(RelayCapabilities::READ);
             self.frontier.monitor_shutdown(&self.client);
             self.frontier.attach(&relay, RelayMonitorAttach::Existing);
+            self.frontier.connect(&relay);
             return true;
         }
         let Ok(added) = self
@@ -3969,6 +4311,7 @@ impl NostrSdkRelayClient {
                 RelayMonitorAttach::Existing
             },
         );
+        self.frontier.connect(&relay);
         true
     }
 
@@ -4113,27 +4456,58 @@ impl NostrSdkRelayClient {
     /// Invalidate sockets whose publish result cannot establish whether the
     /// relay accepted the event. On iOS a network transition can leave an
     /// established WebSocket silently dead while the SDK still reports it as
-    /// connected; a later `connect_relay` is then intentionally a no-op. Moving
-    /// that relay to `Terminated` preserves its registration and subscriptions
-    /// while ensuring the next publish starts a fresh connection (mdk#926).
-    async fn reset_ambiguous_publish_relays(&self, failures: &[TransportEndpointFailure]) {
-        let mut reset = HashSet::new();
-        for failure in failures {
-            if failure.kind != TransportEndpointFailureKind::PossiblyExposed {
-                continue;
-            }
-            let Ok(endpoint) = RelayUrl::parse(failure.endpoint.as_str()) else {
+    /// connected; a later `connect_relay` is then intentionally a no-op.
+    /// Disconnecting preserves the relay's registration and subscriptions and
+    /// makes the next publish start a fresh connection (mdk#926).
+    ///
+    /// A relay that can carry subscriptions is reset only when it left the
+    /// event unanswered on the connection it still has, and dialed again at
+    /// once, because nothing else would before the next publish (mdk#4837).
+    /// After any other error its connection works or has dropped by itself. A
+    /// full outbound queue is such an error: it outlives the connection, and a
+    /// new one could not queue its REQs.
+    async fn reset_ambiguous_publish_relays(
+        &self,
+        failures: &[TransportEndpointFailure],
+        sent_on: &SentOn,
+    ) {
+        let endpoints = failures
+            .iter()
+            .filter(|failure| failure.kind == TransportEndpointFailureKind::PossiblyExposed)
+            .filter_map(|failure| RelayUrl::parse(failure.endpoint.as_str()).ok())
+            .collect::<HashSet<_>>();
+        if endpoints.is_empty() {
+            return;
+        }
+        // One reset at a time, so that a second one sees the first one's dial.
+        let _lifecycle = self.publish_relay_cache.lifecycle.lock().await;
+        for endpoint in endpoints {
+            let Some(relay) = self.pool_relay(&endpoint).await else {
                 continue;
             };
-            if !reset.insert(endpoint.clone()) {
+            let can_read = relay.capabilities().can_read();
+            let sent = sent_on
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&endpoint)
+                .copied()
+                .unwrap_or_default();
+            if can_read && !sent.unanswered {
                 continue;
             }
-            if self.client.disconnect_relay(endpoint).await.is_err() {
-                tracing::warn!(
-                    target: "transport_nostr_adapter::sdk_client",
-                    method = "reset_ambiguous_publish_relays",
-                    "failed to reset SDK relay after ambiguous publish failure"
-                );
+            match current_connection(&relay) {
+                // Another failure already replaced the connection that `sent`
+                // names.
+                Some(now) if sent.connection.is_some_and(|sent| sent != now) => continue,
+                // That connection has ended already. A dial or its backoff
+                // brings the next one, and must not be cut short.
+                None if can_read => continue,
+                _ => {}
+            }
+            if can_read {
+                self.frontier.restart(&relay);
+            } else {
+                relay.disconnect();
             }
         }
     }
@@ -6978,6 +7352,30 @@ mod tests {
         sdk.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn connecting_the_pool_respects_relay_removal() {
+        let url = RelayUrl::parse("wss://relay.example").unwrap();
+        let sdk = NostrSdkRelayClient::new(Client::default());
+        sdk.add_subscription_relay(url.clone(), &SubscriptionId::new("startup"))
+            .await
+            .unwrap();
+        let relay = sdk.pool_relay(&url).await.unwrap();
+        let lifecycle = sdk.publish_relay_cache.lifecycle.lock().await;
+        let mut connect = Box::pin(sdk.connect_relays());
+        assert!(futures::poll!(connect.as_mut()).is_pending());
+        assert_eq!(relay.status(), RelayStatus::Initialized);
+        sdk.frontier.detach(&url);
+        sdk.client().remove_relay(url.clone()).await.unwrap();
+        drop(lifecycle);
+        connect.await;
+        assert_eq!(
+            relay.status(),
+            RelayStatus::Idle,
+            "a removed relay must not be dialed again"
+        );
+        sdk.shutdown().await;
+    }
+
     /// Shutting the client down aborts the relay monitors before they can
     /// report their relays leaving `Connected`, so the frontier ends each open
     /// connection itself, once, before the shutdown: otherwise the adapter
@@ -9627,6 +10025,18 @@ mod tests {
             .add_relay(endpoint.as_str())
             .await
             .expect("add durable relay");
+        client.connect().await;
+        let subscribed = client
+            .subscribe(Filter::new().kind(Kind::MlsGroupMessage))
+            .await
+            .expect("subscribe on the durable relay");
+        assert_eq!(subscribed.success.len(), 1);
+        let mut received = client
+            .relay(endpoint.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .notifications();
         let sdk = NostrSdkRelayClient::new(client);
         let dto = signed_group_event_dto();
         let first_sdk = sdk.clone();
@@ -9664,11 +10074,21 @@ mod tests {
             "the first publish must fail ambiguously after reaching the stale socket"
         );
 
-        let health = sdk.relay_health().await;
-        assert_eq!(
-            health.terminated, 1,
-            "an ambiguous timeout must invalidate the SDK's stale Connected status"
-        );
+        let live_message = async {
+            loop {
+                if let Some(RelayNotification::Message { message }) = received.next().await
+                    && let RelayMessage::Event { event, .. } = message.as_ref()
+                {
+                    break event.id;
+                }
+            }
+        };
+        tokio::select! {
+            id = live_message => assert_eq!(id, relay.live_message),
+            () = hold_clock_until_wire_deadline() => {
+                panic!("the subscription must be live again before any other send (mdk#4837)");
+            }
+        }
         relay.stale_connection_closed.notified().await;
         tokio::time::resume();
 
@@ -11931,6 +12351,911 @@ mod tests {
         client.shutdown().await;
     }
 
+    /// What a [`WebSocketStream`] yields; nostr-sdk does not re-export it.
+    type WireMessage = <<WebSocketStream as futures::Stream>::Item as IntoIterator>::Item;
+
+    /// A relay that serves each dial's connection for `.0(dial)`, or refuses
+    /// it, and records when each dial came.
+    #[derive(Debug)]
+    struct DialedRelay {
+        serves: fn(usize) -> Option<Duration>,
+        dials: mpsc::UnboundedSender<tokio::time::Instant>,
+        dialed: AtomicUsize,
+    }
+
+    impl WebSocketTransport for DialedRelay {
+        fn support_ping(&self) -> bool {
+            false
+        }
+
+        fn connect<'a>(
+            &'a self,
+            _: &'a nostr_sdk::prelude::Url,
+            _: Option<std::net::SocketAddr>,
+        ) -> LivenessConnectFuture<'a> {
+            let _ = self.dials.send(tokio::time::Instant::now());
+            let served = (self.serves)(self.dialed.fetch_add(1, Ordering::Relaxed));
+            Box::pin(async move {
+                let served = served.ok_or_else(|| {
+                    nostr_sdk::error::Error::transport(std::io::Error::other("refused"))
+                })?;
+                let sink: WebSocketSink =
+                    Box::pin(futures::sink::drain().sink_map_err(|never| match never {}));
+                // Two messages at a time, late in the connection and at its end:
+                // more than a channel of one keeps for the monitor.
+                let stream: WebSocketStream = Box::pin(
+                    futures::stream::iter([served * 19 / 20, served / 20])
+                        .then(tokio::time::sleep)
+                        .flat_map(|()| {
+                            futures::stream::iter([(); 2])
+                                .map(|()| Ok(WireMessage::Text(r#"["NOTICE","busy"]"#.into())))
+                        }),
+                );
+                Ok((sink, stream))
+            })
+        }
+    }
+
+    /// Subscribe through a [`DialedRelay`] and return the wait before each of
+    /// its first `count` redials, from the end of the connection before it.
+    async fn redial_waits(serves: fn(usize) -> Option<Duration>, count: usize) -> Vec<Duration> {
+        let (dials, mut dialed) = mpsc::unbounded_channel();
+        let sdk =
+            NostrSdkRelayClient::from_builder(Client::builder().websocket_transport(DialedRelay {
+                serves,
+                dials,
+                dialed: AtomicUsize::new(0),
+            }));
+        sdk.add_subscription_relay(
+            RelayUrl::parse("wss://relay.example.com").unwrap(),
+            &SubscriptionId::new("redial"),
+        )
+        .await
+        .unwrap();
+        sdk.client().connect().await;
+        let mut waits = Vec::new();
+        let mut last = dialed.recv().await.unwrap();
+        for dial in 0..count {
+            let next = dialed.recv().await.unwrap();
+            waits.push(next - last - serves(dial).unwrap_or_default());
+            last = next;
+        }
+        sdk.shutdown().await;
+        waits
+    }
+
+    const STABLE_CONNECTION: Duration = Duration::from_secs(10 * 60);
+
+    /// mdk#4838: failed dials count until a connection holds, not for the
+    /// relay object's life.
+    #[tokio::test(start_paused = true)]
+    async fn a_drop_after_a_stable_connection_redials_promptly_despite_an_earlier_outage() {
+        let waits = redial_waits(|dial| (dial >= 22).then_some(STABLE_CONNECTION), 23).await;
+        assert!(waits[21] >= Duration::from_secs(52), "{waits:?}");
+        assert!(waits[22] <= Duration::from_secs(8), "{waits:?}");
+    }
+
+    /// A relay object outlives its monitor: a subscription can return to one
+    /// with any number of dials behind it, successful or not.
+    #[tokio::test(start_paused = true)]
+    async fn a_returning_subscription_does_not_inherit_the_relays_dials() {
+        const EARLIER: usize = 22;
+        let histories: [fn(usize) -> Option<Duration>; 2] = [
+            |_| Some(Duration::ZERO),
+            |dial| (dial >= EARLIER).then_some(Duration::ZERO),
+        ];
+        for serves in histories {
+            let (dials, mut dialed) = mpsc::unbounded_channel();
+            let sdk = NostrSdkRelayClient::from_builder(Client::builder().websocket_transport(
+                DialedRelay {
+                    serves,
+                    dials,
+                    dialed: AtomicUsize::new(0),
+                },
+            ));
+            let url = RelayUrl::parse("wss://relay.example.com").unwrap();
+            assert!(sdk.ensure_read_relay(&url).await);
+            let relay = sdk.client().relay(url.clone()).await.unwrap().unwrap();
+            sdk.frontier.release_receive(&relay);
+            sdk.client().connect().await;
+            for _ in 0..EARLIER {
+                dialed.recv().await.unwrap();
+            }
+            while relay.status() != RelayStatus::Disconnected {
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
+
+            let mut last = tokio::time::Instant::now();
+            assert!(sdk.ensure_read_relay(&url).await);
+            for _ in 0..2 {
+                let dial = dialed.recv().await.unwrap();
+                assert!(dial - last <= Duration::from_secs(8), "{:?}", dial - last);
+                last = dial;
+            }
+            sdk.shutdown().await;
+        }
+    }
+
+    /// The next outage spaces its dials out again, up to the ceiling.
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_after_a_stable_connection_backs_off_to_the_ceiling() {
+        let waits = redial_waits(|dial| (dial == 22).then_some(STABLE_CONNECTION), 60).await;
+        assert_backs_off(&waits[22..]);
+    }
+
+    /// nostr-sdk alone redials such a relay every five seconds.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_that_closes_each_connection_backs_off_to_the_ceiling() {
+        assert_backs_off(&redial_waits(|_| Some(Duration::ZERO), 30).await);
+        // Holding a connection for seconds is not stable either.
+        assert_backs_off(&redial_waits(|_| Some(Duration::from_secs(5)), 30).await);
+    }
+
+    /// A wake can dial just as the backoff takes the relay over, which cancels
+    /// that dial. Its late notice must not drop the scheduled one.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_dials_late_notice_keeps_the_scheduled_dial() {
+        let sdk = NostrSdkRelayClient::from_builder(Client::builder());
+        let url = RelayUrl::parse("wss://relay.example.com").unwrap();
+        sdk.client().add_relay(url.clone()).await.unwrap();
+        let relay = sdk.client().relay(url).await.unwrap().unwrap();
+        relay.connect();
+        relay.disconnect();
+        assert_eq!(relay.status(), RelayStatus::Idle);
+
+        for late in [RelayStatus::Connecting, RelayStatus::Connected] {
+            let mut redial = Redial::new(RelayStatus::Idle, 0);
+            redial.due = Some(tokio::time::Instant::now());
+            redial.observe(&relay, late);
+            assert!(redial.due.is_some(), "{late:?}");
+        }
+        sdk.shutdown().await;
+    }
+
+    /// A lag that hid a replacement connection starts its age anew. Any other
+    /// lag keeps what is known: a connection's age or the scheduled dial.
+    #[tokio::test(start_paused = true)]
+    async fn a_lag_restarts_only_a_replaced_connections_age() {
+        let (dials, mut dialed) = mpsc::unbounded_channel();
+        let sdk =
+            NostrSdkRelayClient::from_builder(Client::builder().websocket_transport(DialedRelay {
+                serves: |_| Some(STABLE_CONNECTION),
+                dials,
+                dialed: AtomicUsize::new(0),
+            }));
+        let url = RelayUrl::parse("wss://relay.example.com").unwrap();
+        assert!(sdk.ensure_read_relay(&url).await);
+        sdk.client().connect().await;
+        dialed.recv().await.unwrap();
+        tokio::time::sleep(2 * SDK_RELAY_STABLE_CONNECTION).await;
+        let relay = sdk.client().relay(url.clone()).await.unwrap().unwrap();
+        assert_eq!(relay.status(), RelayStatus::Connected);
+        let monitor = sdk.frontier.state().relays[&url].monitor_id;
+        let lag = |redial: &mut Redial, connections| {
+            assert!(sdk.frontier.cutover_relay(
+                &relay,
+                &url,
+                monitor,
+                1,
+                connections,
+                Some(redial)
+            ));
+        };
+
+        let now = tokio::time::Instant::now();
+        let earlier = now - 2 * SDK_RELAY_STABLE_CONNECTION;
+        let mut redial = Redial::new(RelayStatus::Connected, 0);
+        redial.connected_since = Some(earlier);
+        lag(&mut redial, 1);
+        assert_eq!(redial.connected_since, Some(earlier));
+        lag(&mut redial, 2);
+        assert_eq!(redial.connected_since, Some(now));
+
+        tokio::time::sleep(STABLE_CONNECTION - Duration::from_secs(2 * 60 - 1)).await;
+        assert_eq!(relay.status(), RelayStatus::Disconnected);
+        let due = tokio::time::Instant::now() + Duration::from_secs(1);
+        redial = Redial::new(RelayStatus::Idle, 0);
+        redial.due = Some(due);
+        lag(&mut redial, 2);
+        assert_eq!(redial.due, Some(due));
+        // Only `due` dials a relay held `Idle`, whatever the lag hid.
+        relay.disconnect();
+        assert_eq!(relay.status(), RelayStatus::Idle);
+        lag(&mut redial, 3);
+        assert_eq!(redial.due, Some(due));
+        sdk.shutdown().await;
+    }
+
+    /// Two sends go unanswered on one connection. The later failure must not
+    /// reset the connection the earlier one already replaced.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_failure_keeps_the_connection_an_earlier_one_replaced() {
+        let (dials, mut dialed) = mpsc::unbounded_channel();
+        let sdk =
+            NostrSdkRelayClient::from_builder(Client::builder().websocket_transport(DialedRelay {
+                serves: |_| Some(STABLE_CONNECTION),
+                dials,
+                dialed: AtomicUsize::new(0),
+            }));
+        let endpoint = TransportEndpoint("wss://relay.example.com".into());
+        sdk.client().add_relay(endpoint.as_str()).await.unwrap();
+        sdk.client().connect().await;
+        dialed.recv().await.unwrap();
+        let dto = signed_group_event_dto();
+        let send = |delay| {
+            let (sdk, endpoint, dto) = (&sdk, &endpoint, &dto);
+            async move {
+                tokio::time::sleep(delay).await;
+                sdk.publish_event(std::slice::from_ref(endpoint), dto, 1)
+                    .await
+                    .unwrap_err();
+            }
+        };
+        tokio::join!(send(Duration::ZERO), send(Duration::from_secs(3)));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        dialed.try_recv().expect("the unanswered send reconnects");
+        assert!(dialed.try_recv().is_err(), "one fresh connection is enough");
+        sdk.shutdown().await;
+    }
+
+    /// A relay that takes no frame, so that its outbound queue fills up.
+    #[derive(Debug)]
+    struct StuckRelay {
+        dialed: Arc<AtomicUsize>,
+    }
+
+    impl WebSocketTransport for StuckRelay {
+        fn support_ping(&self) -> bool {
+            false
+        }
+
+        fn connect<'a>(
+            &'a self,
+            _: &'a nostr_sdk::prelude::Url,
+            _: Option<std::net::SocketAddr>,
+        ) -> LivenessConnectFuture<'a> {
+            self.dialed.fetch_add(1, Ordering::Relaxed);
+            let sink: WebSocketSink = Box::pin(futures::sink::unfold((), |(), _: WireMessage| {
+                std::future::pending()
+            }));
+            let stream: WebSocketStream = Box::pin(futures::stream::pending());
+            Box::pin(std::future::ready(Ok((sink, stream))))
+        }
+    }
+
+    /// The outbound queue outlives a connection. Were a send that finds it full
+    /// to restart the relay, the new connection could not queue the live REQs.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_that_finds_the_queue_full_keeps_the_subscriptions_connection() {
+        let dialed = Arc::new(AtomicUsize::new(0));
+        let sdk =
+            NostrSdkRelayClient::from_builder(Client::builder().websocket_transport(StuckRelay {
+                dialed: Arc::clone(&dialed),
+            }));
+        let endpoint = TransportEndpoint("wss://relay.example.com".into());
+        sdk.client().add_relay(endpoint.as_str()).await.unwrap();
+        sdk.client().connect().await;
+        let relay = sdk.client().relay(endpoint.as_str()).await.unwrap();
+        let relay = relay.unwrap();
+        let id = relay.subscribe(Filter::new()).await.unwrap();
+        while relay.status() != RelayStatus::Connected {
+            tokio::task::yield_now().await;
+        }
+        let filler = nostr_sdk::prelude::ClientMessage::Close(std::borrow::Cow::Owned(
+            SubscriptionId::new("filler"),
+        ));
+        // The connection takes frames off the queue until one is stuck.
+        for _ in 0..8 {
+            while relay.send_msg(filler.clone()).await.is_ok() {}
+            tokio::task::yield_now().await;
+        }
+
+        let error = sdk
+            .publish_event(
+                std::slice::from_ref(&endpoint),
+                &signed_group_event_dto(),
+                1,
+            )
+            .await
+            .unwrap_err();
+        let failure = &error.publish_endpoint_failures()[0];
+        assert_eq!(failure.kind, TransportEndpointFailureKind::PossiblyExposed);
+        assert_eq!(failure.reason, "send event failed");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(dialed.load(Ordering::Relaxed), 1, "no new connection");
+        assert_eq!(relay.status(), RelayStatus::Connected);
+        assert!(!relay.subscription(&id).await.unwrap().is_closed());
+        sdk.shutdown().await;
+    }
+
+    /// A subscribed relay that its backoff holds `Idle`, and its later dials.
+    /// Needs paused time.
+    async fn relay_held_in_backoff() -> (
+        NostrSdkRelayClient,
+        Relay,
+        mpsc::UnboundedReceiver<tokio::time::Instant>,
+    ) {
+        const DIALS: usize = 20;
+        let (dials, mut dialed) = mpsc::unbounded_channel();
+        let sdk =
+            NostrSdkRelayClient::from_builder(Client::builder().websocket_transport(DialedRelay {
+                serves: |_| Some(Duration::ZERO),
+                dials,
+                dialed: AtomicUsize::new(0),
+            }));
+        let url = RelayUrl::parse("wss://relay.example.com").unwrap();
+        assert!(sdk.ensure_read_relay(&url).await);
+        sdk.client().connect().await;
+        for _ in 0..DIALS {
+            dialed.recv().await.unwrap();
+        }
+        let relay = sdk.client().relay(url).await.unwrap().unwrap();
+        // Let the last connection close.
+        while relay.status() != RelayStatus::Idle {
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        (sdk, relay, dialed)
+    }
+
+    /// `Redial` can take a dropped relay over while a publish waits to wake it.
+    /// The publish's dial must still leave the relay reconnecting if it fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_publish_dial_keeps_a_relay_that_backoff_took_over_reconnecting() {
+        let (dials, mut dialed) = mpsc::unbounded_channel();
+        let sdk =
+            NostrSdkRelayClient::from_builder(Client::builder().websocket_transport(DialedRelay {
+                serves: |_| None,
+                dials,
+                dialed: AtomicUsize::new(0),
+            }));
+        let url = RelayUrl::parse("wss://relay.example.com").unwrap();
+        assert!(sdk.ensure_read_relay(&url).await);
+        sdk.client().connect().await;
+        dialed.recv().await.unwrap();
+        let relay = sdk.client().relay(url.clone()).await.unwrap().unwrap();
+        while relay.status() != RelayStatus::Disconnected {
+            tokio::task::yield_now().await;
+        }
+
+        let lifecycle = sdk.publish_relay_cache.lifecycle.lock().await;
+        let deadline = tokio::time::Instant::now() + SDK_RELAY_CONNECT_WAIT;
+        let mut connecting = std::pin::pin!(sdk.connect_publish_relay(url, deadline));
+        assert!(futures::poll!(connecting.as_mut()).is_pending());
+        // `Redial::observe` cancels nostr-sdk's dial.
+        relay.disconnect();
+        drop(lifecycle);
+        connecting.await.expect_err("the relay refuses each dial");
+        dialed.try_recv().expect("the publish dials at once");
+
+        timeout(2 * SDK_RELAY_RETRY_CEILING, dialed.recv())
+            .await
+            .expect("the relay keeps reconnecting");
+        sdk.shutdown().await;
+    }
+
+    /// A publish can dial a relay by itself: `Redial` held the relay `Idle`
+    /// just before, or the relay became a subscription's during the dial. When
+    /// that dial fails, nostr-sdk stops, whether or not the publish still waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscribed_relay_reconnects_after_a_publishs_own_dial_fails() {
+        for (subscribed_first, dropped) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let (dials, mut dialed) = mpsc::unbounded_channel();
+            let sdk = NostrSdkRelayClient::from_builder(Client::builder().websocket_transport(
+                DialedRelay {
+                    serves: |_| None,
+                    dials,
+                    dialed: AtomicUsize::new(0),
+                },
+            ));
+            let url = RelayUrl::parse("wss://relay.example.com").unwrap();
+            if subscribed_first {
+                assert!(sdk.ensure_read_relay(&url).await);
+            } else {
+                sdk.retain_publish_relay(&url, &mut Vec::new())
+                    .await
+                    .unwrap();
+            }
+            let relay = sdk.client().relay(url.clone()).await.unwrap().unwrap();
+            // As `Redial::observe` leaves it.
+            relay.disconnect();
+            let mut dialing = Box::pin(
+                relay
+                    .try_connect()
+                    .timeout(SDK_RELAY_CONNECT_WAIT)
+                    .into_future(),
+            );
+            assert!(futures::poll!(dialing.as_mut()).is_pending());
+            if !subscribed_first {
+                assert!(sdk.ensure_read_relay(&url).await);
+            }
+            assert_eq!(relay.status(), RelayStatus::Connecting);
+            if dropped {
+                drop(dialing);
+            } else {
+                dialing.await.expect_err("the relay refuses each dial");
+            }
+
+            for dial in 0..3 {
+                timeout(2 * SDK_RELAY_RETRY_CEILING, dialed.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("{subscribed_first} {dropped}: no dial {dial}"));
+            }
+            sdk.shutdown().await;
+        }
+    }
+
+    /// Only a failed dial is made again. A caller that closes a connection
+    /// keeps it closed until it connects.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_disconnected_on_purpose_stays_closed() {
+        let (dials, mut dialed) = mpsc::unbounded_channel();
+        let sdk =
+            NostrSdkRelayClient::from_builder(Client::builder().websocket_transport(DialedRelay {
+                serves: |_| Some(Duration::from_secs(60 * 60)),
+                dials,
+                dialed: AtomicUsize::new(0),
+            }));
+        let url = RelayUrl::parse("wss://relay.example.com").unwrap();
+        assert!(sdk.ensure_read_relay(&url).await);
+        let relay = sdk.client().relay(url).await.unwrap().unwrap();
+        for _ in 0..2 {
+            relay.connect();
+            dialed.recv().await.unwrap();
+            while relay.status() != RelayStatus::Connected {
+                tokio::task::yield_now().await;
+            }
+            relay.disconnect();
+            timeout(2 * SDK_RELAY_RETRY_CEILING, dialed.recv())
+                .await
+                .expect_err("nothing dials the relay");
+            assert_eq!(relay.status(), RelayStatus::Idle);
+        }
+        sdk.shutdown().await;
+    }
+
+    /// A scheduled dial can come due while the relay is released, restarted or
+    /// shut down. Only the relay's current monitor may make it, and it must not
+    /// cancel another dial.
+    #[tokio::test(start_paused = true)]
+    async fn a_scheduled_dial_is_made_only_for_the_monitors_own_waiting_relay() {
+        type Before = fn(&SdkNotificationFrontier, &Relay);
+        let cases: [(&str, Before, bool, RelayStatus); 5] = [
+            ("waiting", |_, _| {}, true, RelayStatus::Connecting),
+            (
+                "restarted",
+                |frontier, relay| frontier.restart(relay),
+                true,
+                RelayStatus::Connecting,
+            ),
+            (
+                "released",
+                |frontier, relay| frontier.release_receive(relay),
+                false,
+                RelayStatus::Idle,
+            ),
+            (
+                "detached",
+                |frontier, relay| frontier.detach(relay.url()),
+                false,
+                RelayStatus::Idle,
+            ),
+            (
+                "shut down",
+                |frontier, _| frontier.state().shutdown = true,
+                false,
+                RelayStatus::Idle,
+            ),
+        ];
+        for (case, before, made, status) in cases {
+            let (sdk, relay, mut dialed) = relay_held_in_backoff().await;
+            let monitor = sdk.frontier.state().relays[relay.url()].monitor_id;
+            let mut redial = Redial::new(RelayStatus::Idle, 0);
+            redial.due = Some(tokio::time::Instant::now());
+
+            before(&sdk.frontier, &relay);
+            let changes = relay.notifications();
+            assert_eq!(
+                sdk.frontier.redial(&relay, monitor, &mut redial),
+                made,
+                "{case}"
+            );
+            assert_eq!(relay.status(), status, "{case}");
+            if case == "restarted" {
+                let changed =
+                    futures::FutureExt::now_or_never(futures::StreamExt::into_future(changes));
+                assert!(changed.is_none(), "the restart's dial goes on");
+            }
+            if made {
+                let state = sdk.frontier.state();
+                assert!(!state.relays[relay.url()].redial_due, "{case}");
+            } else {
+                assert!(dialed.try_recv().is_err(), "{case}");
+            }
+            sdk.shutdown().await;
+        }
+    }
+
+    /// An unanswered send says nothing about a relay whose connection has
+    /// ended since: its next dial keeps the time its backoff gave it.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_send_leaves_a_dropped_relay_to_its_backoff() {
+        let (sdk, relay, mut dialed) = relay_held_in_backoff().await;
+        let url = relay.url().clone();
+        let failure = ambiguous_publish_failure(TransportEndpoint(url.to_string()), SEND_TIMED_OUT);
+        let sent = SentAttempt {
+            connection: Some(relay.stats().attempts()),
+            unanswered: true,
+        };
+        let sent_on = SentOn::new(HashMap::from([(url, sent)]));
+
+        sdk.reset_ambiguous_publish_relays(std::slice::from_ref(&failure), &sent_on)
+            .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(relay.status(), RelayStatus::Idle);
+        assert!(
+            dialed.try_recv().is_err(),
+            "no dial before the backoff ends"
+        );
+        timeout(2 * SDK_RELAY_RETRY_CEILING, dialed.recv())
+            .await
+            .expect("the backoff still dials the relay");
+        sdk.shutdown().await;
+    }
+
+    /// Nothing receives on a publish-only relay, so its next send dials it.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_send_leaves_a_publish_only_relay_closed() {
+        let (dials, mut dialed) = mpsc::unbounded_channel();
+        let sdk =
+            NostrSdkRelayClient::from_builder(Client::builder().websocket_transport(DialedRelay {
+                serves: |_| Some(Duration::from_secs(60 * 60)),
+                dials,
+                dialed: AtomicUsize::new(0),
+            }));
+        let url = RelayUrl::parse("wss://relay.example.com").unwrap();
+        sdk.retain_publish_relay(&url, &mut Vec::new())
+            .await
+            .unwrap();
+        let relay = sdk.client().relay(url.clone()).await.unwrap().unwrap();
+        relay.connect();
+        dialed.recv().await.unwrap();
+        while relay.status() != RelayStatus::Connected {
+            tokio::task::yield_now().await;
+        }
+        let failure = ambiguous_publish_failure(TransportEndpoint(url.to_string()), SEND_TIMED_OUT);
+        let sent = SentAttempt {
+            connection: Some(relay.stats().attempts()),
+            unanswered: true,
+        };
+        let sent_on = SentOn::new(HashMap::from([(url, sent)]));
+
+        sdk.reset_ambiguous_publish_relays(std::slice::from_ref(&failure), &sent_on)
+            .await;
+        assert_eq!(relay.status(), RelayStatus::Idle);
+        timeout(2 * SDK_RELAY_RETRY_CEILING, dialed.recv())
+            .await
+            .expect_err("nothing dials the relay");
+        sdk.shutdown().await;
+    }
+
+    /// A relay that answers a second EVENT only after a slow login, and
+    /// refuses every EVENT it answers with a reason that does not settle it.
+    #[derive(Debug)]
+    struct SlowLoginRelay {
+        dialed: Arc<AtomicUsize>,
+        /// How long the login takes. None: it never ends.
+        login: Option<Duration>,
+        /// Leave each EVENT after the login unanswered.
+        silent: bool,
+    }
+
+    impl WebSocketTransport for SlowLoginRelay {
+        fn support_ping(&self) -> bool {
+            false
+        }
+
+        fn connect<'a>(
+            &'a self,
+            _: &'a nostr_sdk::prelude::Url,
+            _: Option<std::net::SocketAddr>,
+        ) -> LivenessConnectFuture<'a> {
+            self.dialed.fetch_add(1, Ordering::Relaxed);
+            let (login, silent) = (self.login, self.silent);
+            let (frames, mut received) = mpsc::unbounded_channel();
+            let (answers, answered) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let mut events = 0;
+                while let Some(message) = received.recv().await {
+                    let WireMessage::Text(text) = message else {
+                        continue;
+                    };
+                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    let id = &frame[1]["id"];
+                    let mut replies = Vec::new();
+                    if frame[0] == "AUTH" {
+                        let Some(login) = login else {
+                            continue;
+                        };
+                        tokio::time::advance(login).await;
+                        replies.push(serde_json::json!(["OK", id, true, ""]));
+                    } else if frame[0] == "EVENT" {
+                        events += 1;
+                        if events == 2 {
+                            replies.push(serde_json::json!(["AUTH", "challenge"]));
+                            replies.push(serde_json::json!(["OK", id, false, "auth-required: "]));
+                        } else if events < 2 || !silent {
+                            if events > 2 {
+                                tokio::time::advance(Duration::from_secs(3)).await;
+                            }
+                            replies.push(serde_json::json!(["OK", id, false, "error: busy"]));
+                        }
+                    }
+                    for reply in replies {
+                        let _ = answers.send(reply.to_string());
+                    }
+                }
+            });
+            let sink: WebSocketSink = Box::pin(futures::sink::unfold(
+                frames,
+                |frames, message: WireMessage| async move {
+                    let _ = frames.send(message);
+                    Ok(frames)
+                },
+            ));
+            let stream: WebSocketStream = Box::pin(futures::stream::unfold(
+                answered,
+                |mut answered| async move {
+                    let text = answered.recv().await?;
+                    Some((Ok(WireMessage::Text(text)), answered))
+                },
+            ));
+            Box::pin(std::future::ready(Ok((sink, stream))))
+        }
+    }
+
+    /// `auth-required:` is an answer, whether the login it asks for ends late
+    /// or not at all. The EVENT sent again after the login needs its own answer,
+    /// once it has had the whole wait for one.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_login_keeps_the_subscriptions_connection() {
+        for (login, silent, category, dials) in [
+            (
+                Some(Duration::from_millis(3_500)),
+                false,
+                Some(TransportEndpointRejectionCategory::Error),
+                1,
+            ),
+            (None, false, None, 1),
+            (Some(Duration::from_millis(3_500)), true, None, 1),
+            (Some(Duration::from_millis(500)), true, None, 2),
+        ] {
+            let dialed = Arc::new(AtomicUsize::new(0));
+            let sdk = NostrSdkRelayClient::from_builder(
+                Client::builder()
+                    .websocket_transport(SlowLoginRelay {
+                        dialed: Arc::clone(&dialed),
+                        login,
+                        silent,
+                    })
+                    .authenticator(nostr_sdk::authenticator::SignerAuthenticator::new(
+                        Keys::generate(),
+                    )),
+            );
+            let endpoint = TransportEndpoint("wss://relay.example.com".into());
+            sdk.client().add_relay(endpoint.as_str()).await.unwrap();
+            sdk.client().connect().await;
+            let relay = physical_relay(&sdk, &endpoint).await;
+            while relay.status() != RelayStatus::Connected {
+                tokio::task::yield_now().await;
+            }
+
+            let started = tokio::time::Instant::now();
+            let error = publish_group_event(&sdk, &endpoint).await.unwrap_err();
+            assert!(started.elapsed() >= SDK_RELAY_SDK_OK_WAIT);
+            let failure = &error.publish_endpoint_failures()[0];
+            assert_eq!(failure.kind, TransportEndpointFailureKind::PossiblyExposed);
+            assert_eq!(failure.rejection_category, category);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(dialed.load(Ordering::Relaxed), dials, "login {login:?}");
+            assert_eq!(relay.status(), RelayStatus::Connected);
+            sdk.shutdown().await;
+        }
+    }
+
+    /// A banned relay never connects again, so its backoff ends and it owes no
+    /// subscription.
+    #[tokio::test(start_paused = true)]
+    async fn a_ban_ends_a_relays_backoff() {
+        let (sdk, relay, _dialed) = relay_held_in_backoff().await;
+        let id = SubscriptionId::new("owed");
+        assert!(sdk.relay_owes(relay.url(), &id).await);
+        relay.ban();
+        assert!(!sdk.relay_owes(relay.url(), &id).await);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!sdk.frontier.state().relays[relay.url()].redial_due);
+        sdk.shutdown().await;
+    }
+
+    /// The host's relay health counts a relay waiting for its next dial as
+    /// disconnected, whoever dials it.
+    #[tokio::test(start_paused = true)]
+    async fn relay_health_counts_a_relay_held_in_backoff_as_disconnected() {
+        let (sdk, relay, _dialed) = relay_held_in_backoff().await;
+        let health = sdk.relay_health().await;
+        assert_eq!((health.disconnected, health.terminated), (1, 0));
+        // Nothing dials a relay left `Idle` by a release.
+        sdk.frontier.release_receive(&relay);
+        let health = sdk.relay_health().await;
+        assert_eq!((health.disconnected, health.terminated), (0, 1));
+        sdk.shutdown().await;
+    }
+
+    /// The host's signal dials a relay at once that its backoff holds `Idle`.
+    #[tokio::test(start_paused = true)]
+    async fn restored_connectivity_dials_a_relay_held_in_backoff() {
+        let (sdk, _relay, mut dialed) = relay_held_in_backoff().await;
+
+        let signaled = tokio::time::Instant::now();
+        assert_eq!(sdk.wake_disconnected_relays().await, 1);
+        assert_eq!(dialed.recv().await, Some(signaled));
+        sdk.shutdown().await;
+    }
+
+    /// `Redial` cancels nostr-sdk's dial under the frontier lock. The host's
+    /// signal waits for it, so its own dial is not the one cancelled.
+    #[tokio::test(start_paused = true)]
+    async fn restored_connectivity_waits_for_redial_to_finish_with_a_drop() {
+        let (sdk, relay, mut dialed) = relay_held_in_backoff().await;
+
+        let (held, holding) = std::sync::mpsc::channel();
+        let (woken, waking) = std::sync::mpsc::channel();
+        let frontier = Arc::clone(&sdk.frontier);
+        let redial = std::thread::spawn(move || {
+            let _state = frontier.state();
+            held.send(()).unwrap();
+            let early = waking.recv_timeout(Duration::from_secs(1));
+            // `Redial::observe` cancels nostr-sdk's dial.
+            relay.disconnect();
+            early
+        });
+        holding.recv().unwrap();
+        let signaled = tokio::time::Instant::now();
+        assert_eq!(sdk.wake_disconnected_relays().await, 1);
+        let _ = woken.send(());
+        redial.join().unwrap().expect_err("the signal waits");
+        assert_eq!(dialed.recv().await, Some(signaled));
+        sdk.shutdown().await;
+    }
+
+    /// A drop whose notice the monitor lost to a full channel still ends the
+    /// stable connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_drop_the_monitor_missed_redials_promptly_after_a_stable_connection() {
+        const REFUSED: usize = 22;
+        let (dials, mut dialed) = mpsc::unbounded_channel();
+        let sdk =
+            NostrSdkRelayClient::from_builder(Client::builder().websocket_transport(DialedRelay {
+                serves: |dial| (dial >= REFUSED).then_some(STABLE_CONNECTION),
+                dials,
+                dialed: AtomicUsize::new(0),
+            }));
+        let url = RelayUrl::parse("wss://relay.example.com").unwrap();
+        // One slot: a drop's notice pushes out the message before it, and the
+        // monitor reads neither.
+        sdk.client()
+            .add_relay(url.clone())
+            .capabilities(RelayCapabilities::READ)
+            .notification_channel_size(1)
+            .await
+            .unwrap();
+        sdk.pin_new_relay_retry_interval(&url).await.unwrap();
+        assert!(sdk.ensure_read_relay(&url).await);
+        sdk.client().connect().await;
+        for _ in 0..REFUSED {
+            dialed.recv().await.unwrap();
+        }
+        let connected = dialed.recv().await.unwrap();
+        let redialed = dialed.recv().await.unwrap();
+        let waited = redialed - connected - STABLE_CONNECTION;
+        assert!(waited <= Duration::from_secs(8), "{waited:?}");
+        assert!(sdk.frontier.state().pending_skipped > 0);
+        sdk.shutdown().await;
+    }
+
+    /// Setting up a subscription dials the relays it adds, not one that waits
+    /// for its next dial, even when it asks that relay too.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_subscription_leaves_a_waiting_relay_its_backoff() {
+        const DIALS: usize = 20;
+        type Serves = fn(usize) -> Option<Duration>;
+        // Either the waiting relay's every dial connected, or too few did for
+        // nostr-sdk to take a REQ for it, which the relay then owes.
+        let serves: [(Serves, usize); 2] = [
+            (
+                |dial| {
+                    Some(if dial < DIALS {
+                        Duration::ZERO
+                    } else {
+                        STABLE_CONNECTION
+                    })
+                },
+                0,
+            ),
+            (
+                |dial| match dial {
+                    0..2 => Some(Duration::ZERO),
+                    2..DIALS => None,
+                    _ => Some(STABLE_CONNECTION),
+                },
+                1,
+            ),
+        ];
+        for (serves, owed) in serves {
+            let (dials, mut dialed) = mpsc::unbounded_channel();
+            let sdk = NostrSdkRelayClient::from_builder(Client::builder().websocket_transport(
+                DialedRelay {
+                    serves,
+                    dials,
+                    dialed: AtomicUsize::new(0),
+                },
+            ));
+            let waiting = RelayUrl::parse("wss://waiting.example.com").unwrap();
+            let added = RelayUrl::parse("wss://added.example.com").unwrap();
+            let subscription =
+                |route, endpoints: &[RelayUrl]| group_subscription(0xA1, route, endpoints);
+            sdk.subscribe(subscription(1, std::slice::from_ref(&waiting)))
+                .await
+                .unwrap();
+            let mut last = dialed.recv().await.unwrap();
+            for _ in 1..DIALS {
+                last = dialed.recv().await.unwrap();
+            }
+            // Let the last connection close.
+            timeout(Duration::from_secs(1), dialed.recv())
+                .await
+                .unwrap_err();
+
+            let report = sdk
+                .subscribe_reporting(subscription(2, std::slice::from_ref(&waiting)))
+                .await
+                .unwrap();
+            assert_eq!((report.owed_relays, report.refused_relays), (owed, 0));
+            assert!(sdk.ensure_read_relay(&waiting).await);
+            timeout(Duration::from_secs(1), dialed.recv())
+                .await
+                .expect_err("the waiting relay keeps its wait");
+
+            let asked = tokio::time::Instant::now();
+            sdk.subscribe(subscription(3, &[waiting, added]))
+                .await
+                .unwrap();
+            assert_eq!(dialed.recv().await, Some(asked), "the added relay");
+            let redialed = dialed.recv().await.unwrap();
+            assert!(
+                redialed - last >= Duration::from_secs(52),
+                "the waiting relay was dialed after {:?}",
+                redialed - last
+            );
+            sdk.shutdown().await;
+        }
+    }
+
+    /// Five seconds, five more after every second dial, 60 at most, each up
+    /// to three seconds off. Dials that connected are one step ahead.
+    #[track_caller]
+    fn assert_backs_off(waits: &[Duration]) {
+        for (dial, wait) in waits.iter().enumerate() {
+            let step = 5 * (dial as u64 / 2 + 1);
+            assert!(
+                (step.min(60) - 3..=(step + 5).min(60) + 3).contains(&wait.as_secs()),
+                "dial {dial} waited {wait:?} of {waits:?}"
+            );
+        }
+        assert!(waits.last().unwrap().as_secs() >= 57, "{waits:?}");
+    }
+
     #[derive(Debug)]
     struct RejectAllWrites;
 
@@ -12384,6 +13709,8 @@ mod tests {
 
     struct StaleThenHealthyRelay {
         url: String,
+        /// The message each connection after the first serves to a REQ.
+        live_message: EventId,
         first_publish_received: Arc<tokio::sync::Notify>,
         publishing_connections: Arc<AtomicUsize>,
         stale_connection_closed: Arc<tokio::sync::Notify>,
@@ -12398,6 +13725,8 @@ mod tests {
         let server_publishing_connections = publishing_connections.clone();
         let stale_connection_closed = Arc::new(tokio::sync::Notify::new());
         let server_stale_connection_closed = stale_connection_closed.clone();
+        let live_event = group_event(0xcc);
+        let live_message = live_event.id;
         tokio::spawn(async move {
             let mut connection_number = 0usize;
             while let Ok((stream, _)) = listener.accept().await {
@@ -12405,12 +13734,26 @@ mod tests {
                 let first_publish_received = server_first_publish_received.clone();
                 let publishing_connections = server_publishing_connections.clone();
                 let stale_connection_closed = server_stale_connection_closed.clone();
+                let live_event = live_event.clone();
                 tokio::spawn(async move {
                     let Ok(mut websocket) = tokio_tungstenite::accept_async(stream).await else {
                         return;
                     };
                     let mut notified_first_publish = false;
-                    while let Some(id) = next_publish_id(&mut websocket).await {
+                    while let Some(Ok(message)) = websocket.next().await {
+                        let Some(frame) = json_frame(message) else {
+                            continue;
+                        };
+                        if frame[0] == "REQ" && connection_number > 1 {
+                            let event = serde_json::json!(["EVENT", frame[1], live_event]);
+                            if websocket.send(event.to_string().into()).await.is_err() {
+                                return;
+                            }
+                        }
+                        if frame[0] != "EVENT" {
+                            continue;
+                        }
+                        let id = &frame[1]["id"];
                         publishing_connections.fetch_max(connection_number, Ordering::AcqRel);
                         if connection_number == 1 && !notified_first_publish {
                             notified_first_publish = true;
@@ -12435,6 +13778,7 @@ mod tests {
         });
         StaleThenHealthyRelay {
             url: format!("ws://{addr}"),
+            live_message,
             first_publish_received,
             publishing_connections,
             stale_connection_closed,

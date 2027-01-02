@@ -122,12 +122,6 @@ pub(crate) async fn read_back(
             return outcome;
         }
     }
-    if timeout_at(deadline, client.client().connect())
-        .await
-        .is_err()
-    {
-        return outcome;
-    }
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return outcome;

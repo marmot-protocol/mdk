@@ -224,19 +224,22 @@ fn subscription_rebuild_since_uses_trusted_past_cursor() {
 }
 
 #[cfg(feature = "test-support")]
-#[test]
-fn subscription_rebuild_since_uses_injected_wall_clock() {
-    struct FixedClock(std::sync::atomic::AtomicU64);
-    impl cgka_traits::WallClock for FixedClock {
-        fn now(&self) -> cgka_traits::Timestamp {
-            cgka_traits::Timestamp(self.0.load(std::sync::atomic::Ordering::SeqCst))
-        }
+struct FixedClock(std::sync::atomic::AtomicU64);
 
-        fn now_ms(&self) -> u64 {
-            self.0.load(std::sync::atomic::Ordering::SeqCst) * 1_000
-        }
+#[cfg(feature = "test-support")]
+impl cgka_traits::WallClock for FixedClock {
+    fn now(&self) -> cgka_traits::Timestamp {
+        cgka_traits::Timestamp(self.0.load(std::sync::atomic::Ordering::SeqCst))
     }
 
+    fn now_ms(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) * 1_000
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn subscription_rebuild_since_uses_injected_wall_clock() {
     let lookback = Duration::from_secs(30);
     let plane = MarmotRelayPlane::with_subscription_rebuild_lookback(lookback);
     let system_now = SystemTime::now()
@@ -6813,6 +6816,96 @@ async fn anonymous_publish_quorum_keeps_slower_connected_relay_warm_and_isolated
         0,
         "anonymous publish relays must never touch the authenticated receive pool"
     );
+    plane.shutdown().await;
+}
+
+/// A relay that withholds its answer must not learn which account sent an
+/// anonymous group message. Replacing the account's signer-bound connection
+/// because of the unanswered send would tell it.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn unanswered_group_send_leaves_the_account_receive_connection_alone() {
+    // Every connection serves REQs and swallows EVENTs.
+    let (listener, endpoint) = loopback_listener().await;
+    let (requests, mut requested) = mpsc::unbounded_channel();
+    let (sends, mut sent) = mpsc::unbounded_channel();
+    let relay = tokio::spawn(async move {
+        for connection in 0..usize::MAX {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (requests, sends) = (requests.clone(), sends.clone());
+            tokio::spawn(async move {
+                let mut socket = accept_async(stream).await.unwrap();
+                while let Some(frame) = next_text_frame(&mut socket).await {
+                    if frame[0] == "REQ" {
+                        send_stored_events(&mut socket, &frame[1], &[])
+                            .await
+                            .unwrap();
+                        requests.send(connection).unwrap();
+                    } else if frame[0] == "EVENT" {
+                        sends
+                            .send(frame[1]["id"].as_str().unwrap().to_owned())
+                            .unwrap();
+                    }
+                }
+            });
+        }
+    });
+    let plane = loopback_plane();
+    let clock = Arc::new(FixedClock(std::sync::atomic::AtomicU64::new(
+        nostr_sdk::prelude::Timestamp::now().as_secs() + 60,
+    )));
+    plane.set_wall_clock_for_test(clock.clone());
+    let (account, _) = register_account(&plane.sdk_relay_client_for_test().unwrap()).await;
+    let adapter = sdk_account_adapter(&plane, &account);
+    adapter
+        .activate_account(group_activation(
+            account.clone(),
+            GroupId::new(vec![0xC3; 32]),
+            vec![0xD4; 32],
+            vec![endpoint.clone()],
+            None,
+        ))
+        .await
+        .unwrap();
+    let receive_socket = requested.recv().await.unwrap();
+    let receive_pool = plane.account_history_relay_client(&account).await.unwrap();
+    receive_pool
+        .relays_heard()
+        .wait_for(|heard| !heard.is_empty())
+        .await
+        .unwrap();
+
+    // The relay has long been quiet on the receive connection.
+    clock.0.fetch_add(60, Ordering::SeqCst);
+
+    let signed = EventBuilder::new(Kind::MlsGroupMessage, "left unanswered")
+        .tag(Tag::custom("h", [hex::encode([0xD4; 32])]))
+        .finalize(&Keys::generate())
+        .unwrap();
+    let mut publish = adapter.publish(group_request(
+        account.clone(),
+        frozen(&signed),
+        vec![endpoint.clone()],
+        1,
+    ));
+    tokio::select! {
+        result = &mut publish => panic!("the relay never answers: {result:?}"),
+        () = async { while sent.recv().await.unwrap() != signed.id.to_hex() {} } => {}
+    }
+    // Only the clock is left to end the wait for the answer.
+    tokio::time::pause();
+    let error = publish.await.unwrap_err();
+    tokio::time::resume();
+    assert_eq!(
+        error.publish_endpoint_failures()[0].kind,
+        TransportEndpointFailureKind::PossiblyExposed
+    );
+    assert_eq!(receive_pool.relay_health().await.connected, 1);
+    while let Ok(socket) = requested.try_recv() {
+        assert_eq!(socket, receive_socket);
+    }
+
+    relay.abort();
     plane.shutdown().await;
 }
 

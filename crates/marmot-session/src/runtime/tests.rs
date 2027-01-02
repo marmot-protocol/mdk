@@ -178,6 +178,8 @@ fn unavailable_fanout_retries_promptly_without_shortening_ambiguous_backoff() {
         ("application message", None),
         ("commit", Some(PendingStateRef::new(7))),
     ] {
+        let mut long_outage = vec![&connect_failure; 10];
+        long_outage.push(&timeout);
         // Each case: its attempts' results, whether they expose the
         // target, and when the last attempt (at 1 s) is due again.
         for (case, results, exposed, due_at_ms) in [
@@ -191,12 +193,20 @@ fn unavailable_fanout_retries_promptly_without_shortening_ambiguous_backoff() {
                 6_000,
             ),
             ("timeout", vec![&timeout], true, 31_000),
-            // The second attempt doubles the backoff.
+            // The second unanswered send in a row doubles the backoff.
+            (
+                "timeout after a timeout",
+                vec![&timeout, &timeout],
+                true,
+                61_000,
+            ),
+            // Failed connections before it do not (mdk#4837).
+            ("timeout after a long outage", long_outage, true, 31_000),
             (
                 "definitive refusal after an answer",
                 vec![&rate_limited, &invalid],
                 true,
-                61_000,
+                31_000,
             ),
         ] {
             let mut fanout = staged_frozen_fanout(pending);

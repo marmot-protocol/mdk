@@ -34,8 +34,10 @@ agnostic; the optional `sdk` feature adds a `nostr-sdk` backed `NostrSdkRelayCli
 - No MLS peeling; that remains in `transport-nostr-peeler`.
 - No CGKA convergence; that remains in `cgka-engine`.
 - No account key custody. The `sdk` client uses the signer already configured on the supplied `nostr-sdk::Client`.
-- No duplicate reconnect/backoff loop. The optional `nostr-sdk` client relies on SDK `RelayOptions` for reconnect, retry
-  interval adjustment, jitter, relay sleep/ban/terminate behavior, and connection stats.
+- No duplicate reconnect/backoff loop. The optional `nostr-sdk` client relies on SDK `RelayOptions` for reconnect, relay
+  sleep/ban/terminate behavior, and connection stats. Because the SDK counts lifetime failed dials, `Redial` is the one
+  exception: it counts dials since the last stable connection and dials or cancels SDK dials only where intervals
+  differ or the SDK has stopped dialing.
 - No full production relay-plane orchestration. Relay auth, relay scoring, full KeyPackage metadata derivation, and
   per-platform lifecycle wiring still need hardening. Runtime-level endpoint safety, bounded subscription replay, group
   fanout, and redacted aggregate relay health live in `marmot-app`'s relay plane.

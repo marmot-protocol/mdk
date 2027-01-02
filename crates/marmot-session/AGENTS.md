@@ -40,6 +40,9 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     commits and accepted application messages use bounded exponential backoff (`5s -> 10s -> 20s -> ... -> 1h`) for
     `RetryableUnavailable` secondary catch-up targets, (`30s -> 60s -> ... -> 1h`) for `PossiblyExposed`, and a 24h
     secondary catch-up retention TTL measured from first acceptance (`OutboundFanout::abandon_secondary_targets`).
+    Below quorum the `PossiblyExposed` backoff counts unanswered sends in a row (mdk#4837). Do not make a send due
+    because the account's relay connection came back: a relay could then link an anonymous send to the account.
+    Opening the account's client and a host connectivity signal still do; a relay causes neither by dropping it.
     A message that gives way (push-token gossip, `OutboundFanout::gives_way`) goes out after its group's other
     retained events, is no barrier for them or for queued sends, and ends its relay wait for a waiting send at any
     quorum.
