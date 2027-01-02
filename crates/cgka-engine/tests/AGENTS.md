@@ -137,6 +137,12 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     marmot#601): after a witnessed branch wins with a lower tip, each pass order and a restart end alike, a branch or
     application that was already too old stays so, and an updated group starts from resolved branches only.
 
+- **File:** `engine/distributed_convergence/orphan_side_branch.rs`
+  - **Owns:** A commit that arrives before its parent on a side branch: every arrival order settles on the same branch,
+    with and without restarts; the parent's own refusal is still final; and a forged orphan holds back no send and no
+    message and expires by the horizon (mdk#962). Under sealed transport such a commit cannot be opened yet, which is
+    `engine/epoch_sealed_transport.rs`.
+
 - **File:** `engine/distributed_convergence/phantom_own_commit_branch.rs`
   - **Owns:** An own-commit checkpoint never restores after a sibling of the parent it was built on (mdk#2657): a
     parked own commit and the canonical rival at its epoch yield one branch per tip commit, and a pass whose tie

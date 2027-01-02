@@ -701,6 +701,25 @@ pub(crate) fn is_parent_dependent_process_message_error<StorageError>(
     )
 }
 
+/// Whether `error` says only that this group state is not the one a Commit or
+/// proposal was made in.
+///
+/// OpenMLS checks the membership tag of a public message before everything else
+/// that depends on the group state, so an error behind that check comes from the
+/// message's real parent and is a verdict on the message. A state that removed
+/// this device refuses every message before the check.
+pub(crate) fn is_foreign_parent_error<StorageError>(
+    error: &ProcessMessageError<StorageError>,
+) -> bool {
+    matches!(
+        error,
+        ProcessMessageError::ValidationError(ValidationError::InvalidMembershipTag)
+            | ProcessMessageError::GroupStateError(
+                openmls::group::MlsGroupStateError::UseAfterEviction
+            )
+    )
+}
+
 /// Terminal classification for direct-ingest OpenMLS `process_message`
 /// rejections. Proposals and Commits use the proposal rejection taxonomy;
 /// Application messages use the input rejection taxonomy (`Ignored`).

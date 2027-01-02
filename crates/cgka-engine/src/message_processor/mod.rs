@@ -4575,6 +4575,7 @@ impl<S: StorageProvider> Engine<S> {
             MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS,
             &mut continuation,
             &mut slice,
+            self.foreign_parents.entry(group_id.clone()).or_default(),
         )
         .map_err(|failure| DeferredPeelCandidateEnumerationFailure {
             error: EngineError::Backend(format!("candidate branch peel: {}", failure.error)),

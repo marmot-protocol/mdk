@@ -514,14 +514,15 @@ owned `GroupContextSnapshot` (exporter secret derived while the state exists) be
   selection independent of arrival order. A parked application is announced to nobody. Terminal
   `AppMessageInvalidationReason::LosingBranch` is reserved for an application no branch it decrypts on can be
   reconsidered, and an already-delivered application a reorg takes back (mdk#965).
-  - The background drain honours the park: while the group holds a parked commit, `pending_canonical_applications`
-    reports no parked application as drainable, so the drain cannot hand it the `UndecryptableInCanonicalState`
-    verdict the pass withheld or rearm on it. Gate on "parked", not "pending": an unadjudicated commit already gates
-    unconditionally (`ConvergenceInputContext::gates_outbound`, `CommitEdge => true`), and widening to any pending
-    commit lets one forged beyond-ceiling row hold every parked application back.
+  - The background drain honours the park: while the group holds a parked commit from an epoch below a parked
+    application's, `pending_canonical_applications` does not report that application as drainable, so the drain cannot
+    hand it the `UndecryptableInCanonicalState` verdict the pass withheld or rearm on it. A parked commit at or above
+    the application's epoch is not on its branch, and any member can forge one, so it withholds nothing. Gate on
+    "parked", not "pending": an unadjudicated commit already gates unconditionally
+    (`ConvergenceInputContext::gates_outbound`, `CommitEdge => true`).
   - Keep in step: `handle_app_message` parks on exactly the materialized/eligible/non-selected branches for which
     `classify_losing_materialized_candidate_commits` answers `NonSelectedEligibleBranch`, so a branch-parked application
-    always has a parked commit beside it. The branchless park `NoCanonicalBranchSelected` (a pass that selected nothing
+    always has a parked commit below it. The branchless park `NoCanonicalBranchSelected` (a pass that selected nothing
     may not answer `UndecryptableInCanonicalState`) is meant to reach the drain.
   - The gate cannot see *why* a row is parked (`FutureEpoch`, `NonSelectedEligibleBranch`, `NoCanonicalBranchSelected`
     share `ConvergenceDeferred`; the only stored epoch authenticator, `OwnApplicationConvergenceStamp`, is on local rows
@@ -552,6 +553,16 @@ owned `GroupContextSnapshot` (exporter secret derived while the state exists) be
   commit deferral, `MissingCandidateParent` (`append_missing_parent_deferred_commits`), only means that no branch of the
   pass reaches the commit. A pass that selected no branch decided nothing and must not tombstone a device's applied
   history — the hazard `emit_superseded_processed_commits` guards with its `selected_tip.is_none()` early return.
+- **Only a commit's own parent may refuse it for good.** `InvalidMembershipTag`, or a state that removed this device,
+  means that the tried state is not the parent (`is_foreign_parent_error`): the commit stays parked as
+  `MissingCandidateParent` until its parent arrives or the horizon passes it. Every later OpenMLS or Marmot failure is
+  the parent's verdict and terminal at once. A parked orphan opens no pass and gates no send. `Engine::foreign_parents`
+  keeps the pairs already tried, by epoch authenticator, so a hopeless commit costs one try per state and process, not
+  one per pass. It only saves work: never read a verdict from it. A try also judges the proposals pending at that state,
+  so while any are pending one try per state still runs. Pinned by
+  `tests/engine/distributed_convergence/orphan_side_branch.rs` and the unit tests
+  `an_orphan_is_not_tried_again_until_a_new_state_could_be_its_parent` and
+  `a_known_orphan_does_not_hide_a_later_proposal_from_its_verdict`.
 - **Announce-once is paid for by derived-state reconciliation, not a durable event queue.** `events_buf` is in-memory,
   so a crash between the convergence apply and the app projection loses an announcement. A commit's branch-selection
   tombstone state is derivable from `cgka_messages.state`, and engine messages and `app_events` share one account

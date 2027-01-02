@@ -2277,6 +2277,7 @@ impl<S: StorageProvider> Engine<S> {
             pass.generation,
             &mut continuation,
             &mut slice,
+            self.foreign_parents.entry(group_id.clone()).or_default(),
         )
         .map_err(ConvergencePassFailure::at(ConvergencePassStep::Select))?;
         if let Some(continuation) = continuation {

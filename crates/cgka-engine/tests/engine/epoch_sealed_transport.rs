@@ -156,6 +156,12 @@ fn ordinary_delivery_still_converges_when_the_transport_seals_per_epoch() {
 
 #[test]
 fn incumbent_adopts_a_deeper_rival_branch_whose_traffic_only_it_can_read() {
+    for follow_on_first in [false, true] {
+        adopt_a_deeper_rival_branch(follow_on_first);
+    }
+}
+
+fn adopt_a_deeper_rival_branch(follow_on_first: bool) {
     // The split-brain shape. Two members commit from the same epoch; the rival
     // then stacks a second commit, making its branch strictly deeper. Every
     // message after the fork is sealed under the SENDER's branch state, so the
@@ -212,6 +218,19 @@ fn incumbent_adopts_a_deeper_rival_branch_whose_traffic_only_it_can_read() {
     let rival_follow_on = commit_and_confirm(&mut rival, invite(&group_id, frank_kp));
     assert_eq!(rival.epoch(&group_id).unwrap().0, 3);
 
+    let rival_follow_on = route_group_message(rival_follow_on, &group_id);
+    if follow_on_first {
+        // Before its parent the follow-on is unreadable, so it waits sealed.
+        let outcome = incumbent.ingest(rival_follow_on.clone()).unwrap();
+        assert!(
+            matches!(outcome, IngestOutcome::TransportDeferred { .. }),
+            "{outcome:?}"
+        );
+        incumbent
+            .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
+            .unwrap();
+    }
+
     // The rival's ROOT shares the incumbent's epoch-1 state, so the retained
     // anchor unseals it and it enters convergence as a same-epoch rival.
     let root_outcome = incumbent
@@ -224,13 +243,13 @@ fn incumbent_adopts_a_deeper_rival_branch_whose_traffic_only_it_can_read() {
     // The follow-on is sealed under a state this device has never entered, so
     // direct ingest cannot read it at all. This is the premise of the test, not
     // a defect: only a pass that materializes the rival branch can unseal it.
-    let follow_on_outcome = incumbent
-        .ingest(route_group_message(rival_follow_on, &group_id))
-        .unwrap();
-    assert!(
-        matches!(follow_on_outcome, IngestOutcome::TransportDeferred { .. }),
-        "the rival follow-on must be unreadable at direct ingest, got {follow_on_outcome:?}"
-    );
+    if !follow_on_first {
+        let outcome = incumbent.ingest(rival_follow_on).unwrap();
+        assert!(
+            matches!(outcome, IngestOutcome::TransportDeferred { .. }),
+            "the rival follow-on must be unreadable at direct ingest, got {outcome:?}"
+        );
+    }
 
     // Drive the production drain past its quiescence window. Each pass may
     // reveal one further commit along the rival branch, so the drain is what

@@ -518,6 +518,10 @@ pub struct Engine<S: StorageProvider> {
     /// Memory-only progress. No transaction survives a slice.
     pub(crate) canonical_replays: HashMap<GroupId, crate::openmls_projection::CanonicalReplay>,
     pub(crate) peel_replays: HashMap<GroupId, crate::openmls_projection::PeelReplay>,
+    /// Which states are not the parent of a waiting Commit, so that a replay
+    /// does not try the same pair again just for the Commit. Permanent facts: no
+    /// state change clears them.
+    pub(crate) foreign_parents: HashMap<GroupId, crate::openmls_projection::ForeignParents>,
     pub(crate) replay_slice_probe_limit: usize,
     /// Account-wide half of the deferred-peel byte budget. Reconstructed from
     /// durable rows on the first capacity-sensitive ingest and maintained with
@@ -1055,6 +1059,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
             deferred_peel: HashMap::new(),
             canonical_replays: HashMap::new(),
             peel_replays: HashMap::new(),
+            foreign_parents: HashMap::new(),
             replay_slice_probe_limit:
                 crate::message_processor::BACKGROUND_CONVERGENCE_REPLAY_PROBES_PER_SLICE,
             deferred_peel_account: crate::message_processor::DeferredPeelAccountState::default(),
@@ -5750,6 +5755,7 @@ impl<S: StorageProvider> Engine<S> {
         self.drop_self_remove_auto_commit_schedules_for_group(group_id);
         self.invalidate_deferred_peel_candidate_cache(group_id);
         self.deferred_peel.remove(group_id);
+        self.foreign_parents.remove(group_id);
         self.engine_metrics.forget_group(group_id);
         self.queued_intent_by_message
             .retain(|_, (queued_group, _)| queued_group != group_id);
