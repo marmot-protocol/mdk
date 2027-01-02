@@ -734,7 +734,8 @@ fn leaf_meets_reinit_capabilities(
 ///   (if `G_old` has `0x8004`), `0x8010` in required `0x0001`, valid `GroupReInitOriginV1` with
 ///   `old_group_epoch == parent.epoch + 1`, and zero `0x800e`.
 /// - Current-profile `GroupContext` structural validity.
-/// - 100% non-blank leaf capability readiness in `parent`.
+/// - 100% non-blank leaf capability readiness in `parent`, including an advertised `0x8011` when the
+///   successor requires it. It does not check that the leaf carries that proof.
 pub(crate) fn validate_reinit_proposal_against_parent(
     parent: &MlsGroup,
     reinit: &ReInitProposal,
@@ -928,23 +929,32 @@ pub(crate) fn validate_reinit_proposal_against_parent(
                 "reinit_leaf_missing_required_capabilities",
             ));
         }
-        if crate::account_identity_proof::validate_leaf_satisfies_group_account_proofs(
-            leaf,
-            parent.ciphersuite(),
-            ProtocolProfile::Current,
-            new_proofs,
-            crate::account_identity_proof::ProofScope::Shared,
-            "ReInit parent leaf",
-        )
-        .is_err()
-        {
-            return Err(ReInitAuthorizationFailed(
-                "reinit_leaf_missing_required_account_proof",
-            ));
-        }
     }
 
     Ok(origin)
+}
+
+/// Creator-only readiness: every leaf of `parent` (`G_old`) already carries
+/// the account proofs the successor will require. Receivers do not check
+/// this: a `G_old` leaf only has to advertise a newly required proof, and
+/// the joiner verifies the proofs on `G_new`'s own tree
+/// (`protocol-core/reinit.md`, "Receiver Commit validation").
+fn require_parent_leaves_prove_accounts(
+    parent: &MlsGroup,
+    proofs: crate::account_identity_proof::AccountProofSet,
+) -> Result<(), EngineError> {
+    for (_, leaf) in group_tree_leaves(parent) {
+        crate::account_identity_proof::validate_leaf_satisfies_group_account_proofs(
+            leaf,
+            parent.ciphersuite(),
+            ProtocolProfile::Current,
+            proofs,
+            crate::account_identity_proof::ProofScope::Shared,
+            "ReInit parent leaf",
+        )
+        .map_err(|_| ReInitAuthorizationFailed("reinit_leaf_missing_required_account_proof"))?;
+    }
+    Ok(())
 }
 
 fn load_or_default_maintenance(
@@ -2706,6 +2716,7 @@ impl<S: StorageProvider> Engine<S> {
             new_extensions,
         );
         validate_reinit_proposal_against_parent(&mls_group, &reinit_proposal)?;
+        require_parent_leaves_prove_accounts(&mls_group, target_proofs)?;
         Ok(ReInitCommitPlan {
             mls_group,
             staged_offers,
@@ -4565,19 +4576,50 @@ mod tests {
             "reinit_leaf_missing_required_capabilities",
         );
 
-        // Requiring the v3 account proof is an upgrade a ReInit may make, but
-        // only when every leaf proves it.
+        // Requiring the v3 account proof is an upgrade a ReInit may make once
+        // every leaf advertises it. Only the creator also needs every leaf of
+        // the old group to prove it.
         let require_v3 = |draft: &mut Draft| {
             draft.edit_required(|ids| ids.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID))
         };
+        let both_proofs = crate::account_identity_proof::AccountProofSet { v2: true, v3: true };
         accepted("newly required v3 proof", &parent, &require_v3);
-        corrupt_own_v3_proof(&alice, &mut parent);
+        require_parent_leaves_prove_accounts(&parent, both_proofs).unwrap();
+        edit_own_leaf(&alice, &mut parent, |leaf| {
+            let mut proof = leaf
+                .get(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+                .unwrap()
+                .to_vec();
+            *proof.last_mut().unwrap() ^= 1;
+            leaf.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, proof);
+        });
         accepted("a proof the successor does not need", &parent, &|_| {});
-        refused(
+        accepted(
             "newly required v3 proof that a leaf fails",
             &parent,
             &require_v3,
-            "reinit_leaf_missing_required_account_proof",
+        );
+        assert!(matches!(
+            require_parent_leaves_prove_accounts(&parent, both_proofs),
+            Err(ReInitAuthorizationFailed(
+                "reinit_leaf_missing_required_account_proof"
+            ))
+        ));
+        edit_own_leaf(&alice, &mut parent, |leaf| {
+            let list = leaf.get(&APP_COMPONENTS_COMPONENT_ID).unwrap();
+            let mut supported = decode_components_list(list).unwrap();
+            assert!(supported.remove(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
+            leaf.insert(
+                APP_COMPONENTS_COMPONENT_ID,
+                encode_components_list(&supported),
+            );
+            leaf.remove(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+        });
+        refused(
+            "newly required v3 proof that a leaf does not advertise",
+            &parent,
+            &require_v3,
+            "reinit_leaf_missing_required_capabilities",
         );
 
         let (alice, gid) = found_group(&mut [ready_member()], vec![]);
@@ -4648,20 +4690,19 @@ mod tests {
     }
 
     /// Advance `parent`, Alice's raw group state, by a Commit whose UpdatePath
-    /// leaf still advertises the v3 account proof but carries a broken one.
-    fn corrupt_own_v3_proof(alice: &Engine<SqliteAccountStorage>, parent: &mut MlsGroup) {
+    /// leaf carries her dictionary as `edit` leaves it.
+    fn edit_own_leaf(
+        alice: &Engine<SqliteAccountStorage>,
+        parent: &mut MlsGroup,
+        edit: impl FnOnce(&mut AppDataDictionary),
+    ) {
         let mut extensions = parent.own_leaf_node().unwrap().extensions().clone();
         let mut dictionary = extensions
             .app_data_dictionary()
             .unwrap()
             .dictionary()
             .clone();
-        let mut proof = dictionary
-            .get(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
-            .unwrap()
-            .to_vec();
-        *proof.last_mut().unwrap() ^= 1;
-        dictionary.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, proof);
+        edit(&mut dictionary);
         extensions
             .add_or_replace(Extension::AppDataDictionary(
                 AppDataDictionaryExtension::new(dictionary),
