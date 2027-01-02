@@ -313,8 +313,8 @@ impl MarmotApp {
         })
     }
 
-    /// Retract, in one timeline rebuild, the group's rows of sends refused
-    /// for a new member. The engine settles a refused queued send in the
+    /// Retract, in one timeline rebuild, the group's rows of sends the engine
+    /// refused. The engine settles a refused queued send in the
     /// transaction that retires it; its row follows here, live when the
     /// refusal is announced and at account open after a crash in between.
     pub(crate) fn retract_refused_local_sends(

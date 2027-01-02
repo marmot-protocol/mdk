@@ -1531,8 +1531,52 @@ impl SqliteAppStorage {
         )
     }
 
-    /// Retract, in one timeline rebuild, the rows of the group's local sends
-    /// refused for a new member (state 4) that are still live.
+    /// Record that a local send's row is owed a retraction, in the transaction
+    /// that retires the engine's queued intent: a live row that already names
+    /// its [`LOCAL_PUBLISH_FAILED_REASON`]. The retraction itself rebuilds the
+    /// group's timeline, so it waits to take every refused send at once.
+    pub(crate) fn owe_refused_local_send_retraction_tx(
+        conn: &Connection,
+        group_id_hex: &str,
+        message_id_hex: &str,
+    ) -> StorageResult<()> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        conn.execute_cached(
+            "UPDATE app_events SET invalidation_reason = ?3
+             WHERE group_id_hex = ?1 AND message_id_hex = ?2
+               AND direction = 'sent' AND source_message_id_hex IS NULL AND invalidated = 0",
+            params![
+                group_id_hex.as_ref(),
+                message_id_hex,
+                LOCAL_PUBLISH_FAILED_REASON
+            ],
+        )
+        .storage()?;
+        Ok(())
+    }
+
+    /// The groups holding a refused send whose retraction is still owed: its row
+    /// says so, or its submission was refused for a new member, which has no
+    /// mark when an earlier version or the host settled it.
+    pub fn groups_with_refused_live_local_sends(&self) -> StorageResult<Vec<String>> {
+        let conn = self.lock()?;
+        crate::app::query_rows(
+            &conn,
+            "SELECT DISTINCT group_id_hex FROM app_events
+             WHERE direction = 'sent' AND source_message_id_hex IS NULL AND invalidated = 0
+               AND invalidation_reason = ?1
+             UNION
+             SELECT local.group_id_hex FROM local_message_submissions local
+             JOIN app_events event ON event.group_id_hex = local.group_id_hex
+              AND event.message_id_hex = local.message_id_hex
+             WHERE local.state = 4 AND event.invalidated = 0",
+            [LOCAL_PUBLISH_FAILED_REASON],
+            |row| row.get(0),
+        )
+    }
+
+    /// Retract, in one timeline rebuild, the group's rows of local sends the
+    /// engine refused.
     pub fn invalidate_refused_local_sends_for_group(
         &self,
         group_id_hex: &str,
@@ -1540,8 +1584,10 @@ impl SqliteAppStorage {
     ) -> StorageResult<Option<TimelineProjectionUpdate>> {
         self.invalidate_group_app_events(
             group_id_hex,
-            "message_id_hex IN (SELECT message_id_hex FROM local_message_submissions
-                WHERE group_id_hex = ?1 AND state = 4)",
+            "((direction = 'sent' AND source_message_id_hex IS NULL
+                AND invalidation_reason = 'local_publish_failed')
+               OR message_id_hex IN (SELECT message_id_hex FROM local_message_submissions
+                WHERE group_id_hex = ?1 AND state = 4))",
             reason,
         )
     }

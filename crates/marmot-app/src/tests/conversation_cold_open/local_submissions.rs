@@ -2491,6 +2491,31 @@ async fn a_queued_send_refused_for_a_new_member_is_settled_durably() {
         "a refused send takes no edit"
     );
 
+    // An earlier version settled the submission alone, so its row has no mark.
+    let (unmarked, _) = h
+        .app
+        .admit_local_message(
+            "alice",
+            &h.group,
+            "unmarked".into(),
+            LocalMessageRequest {
+                content: "unmarked".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    storage
+        .app_storage()
+        .refuse_local_submission(&group_hex, "unmarked")
+        .unwrap();
+    assert!(!retracted(&unmarked.message_id_hex));
+    drop(h.app.client("alice").await.unwrap());
+    assert!(
+        retracted(&unmarked.message_id_hex),
+        "the account open finds it by its submission"
+    );
+
     // Two refused in one drain; its first announcement retracts both rows.
     let (announced, announced_id) = refuse("announced");
     let (_, also_refused) = refuse("also-refused");
@@ -2531,6 +2556,148 @@ async fn a_queued_send_refused_for_a_new_member_is_settled_durably() {
     );
     assert!(retracted(&announced_id));
     assert!(retracted(&also_refused));
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// A queued send the settled group refuses for any other reason fails like one
+/// refused at once: nothing will send it, so its row must not stay pending. It
+/// fails with or without a submission, as a host's direct send has none, when
+/// the refusal is announced, or at the next account open if a crash came first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_send_refused_on_the_settled_state_fails() {
+    use cgka_traits::storage::OutboundIntentStorage;
+    let h = History::new(0).await;
+    let group_hex = hex::encode(h.group.as_slice());
+    let storage = h.app.account_storage("alice").unwrap();
+    let runtime = MarmotAppRuntime::new(h.app.clone());
+    let queue = |payload: Vec<u8>| {
+        let record = cgka_traits::storage::QueuedOutboundIntent {
+            id: cgka_traits::MessageId::new(vec![1; 32]),
+            group_id: h.group.clone(),
+            intent: cgka_traits::SendIntent::AppMessage {
+                group_id: h.group.clone(),
+                payload,
+                expected_epoch: None,
+                only_to_members: None,
+            },
+            created_at_ms: 0,
+            reissue_attempts: 0,
+        };
+        storage.put_queued_outbound_intent(&record).unwrap();
+        record
+    };
+    let refuse = |record| {
+        storage
+            .retire_refused_queued_outbound_intent(&record, "invalid_app_message_payload")
+            .unwrap();
+        record.id
+    };
+    let failed = |message_id_hex: &str| {
+        storage
+            .app_storage()
+            .timeline_message(&group_hex, message_id_hex)
+            .unwrap()
+            .unwrap()
+            .invalidation_status
+            .as_deref()
+            == Some(crate::LOCAL_PUBLISH_FAILED_REASON)
+    };
+    let direct = |content: &str| {
+        let event = crate::messages::build_inner_event(
+            &crate::messages::AppMessageIntent::Chat {
+                content: content.into(),
+            },
+            &h.account,
+            crate::unix_now_seconds(),
+        )
+        .unwrap();
+        h.app
+            .record_account_app_event(
+                "alice",
+                &AppMessageProjection {
+                    message_id_hex: event.id.clone(),
+                    source_message_id_hex: None,
+                    direction: "sent".to_owned(),
+                    group_id_hex: group_hex.clone(),
+                    sender: h.account.clone(),
+                    plaintext: content.to_owned(),
+                    kind: event.kind,
+                    tags: vec![],
+                    source_epoch: None,
+                    authority: None,
+                    retention: None,
+                    recorded_at: Some(event.created_at),
+                    origin_commit_id: None,
+                    moderation_grant: false,
+                },
+            )
+            .unwrap();
+        (
+            crate::messages::encode_inner_event(&event).unwrap(),
+            event.id,
+        )
+    };
+
+    let (payload, crashed) = direct("crashed");
+    refuse(queue(payload));
+    assert!(!failed(&crashed), "no announcement reached the host");
+    drop(h.app.client("alice").await.unwrap());
+    assert!(failed(&crashed), "the account open fails the row");
+
+    let (accepted, _) = h
+        .app
+        .admit_local_message(
+            "alice",
+            &h.group,
+            "submitted".into(),
+            LocalMessageRequest {
+                content: "submitted".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let submission = storage
+        .app_storage()
+        .local_submission(&group_hex, "submitted")
+        .unwrap()
+        .unwrap();
+    let held = queue(submission.payload.clone().unwrap());
+    h.app
+        .finish_local_message(
+            "alice",
+            &submission,
+            &Ok(crate::SendSummary {
+                published: 0,
+                message_ids: vec![],
+                accept_disposition: cgka_traits::SendAcceptDisposition::AcceptedPending,
+                maintenance_disposition: cgka_traits::SendMaintenanceDisposition::Ready,
+            }),
+        )
+        .unwrap();
+    refuse(held);
+    assert_eq!(
+        runtime
+            .local_send_status("alice", &h.group, "submitted")
+            .unwrap(),
+        Some(crate::LocalSendStatus::Rejected)
+    );
+    let (payload, announced) = direct("announced");
+    let (_, waiting) = direct("still waiting");
+    let refusal = cgka_traits::engine::GroupEvent::QueuedIntentRefused {
+        group_id: h.group.clone(),
+        intent_id: refuse(queue(payload)),
+        intent_kind: "app_message".into(),
+        reason: "invalid_app_message_payload".into(),
+        artifact: None,
+        size_class: None,
+    };
+    h.app
+        .projection_update_for_invalidation_event("alice", &refusal)
+        .unwrap();
+    assert!(failed(&announced));
+    assert!(failed(&accepted.message_id_hex));
+    assert!(!failed(&waiting), "a send nobody refused stays pending");
     runtime.shutdown_and_close().await.unwrap();
 }
 
