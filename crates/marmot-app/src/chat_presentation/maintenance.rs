@@ -187,7 +187,7 @@ fn commit_progress(
     let advanced = account.commit_chat_presentation_batch(checkpoint, next, values)?;
     if !advanced {
         tracing::warn!(target: "marmot_app::runtime", method = "chat_presentation_maintenance",
-            "presentation batch made no progress; retrying on the next wakeup or maintenance tick");
+            "presentation batch made no progress; retrying on the next wakeup or scheduled retry");
     }
     Ok(advanced)
 }

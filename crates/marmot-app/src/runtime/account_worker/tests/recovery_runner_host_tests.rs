@@ -2032,9 +2032,10 @@ async fn deferred_epoch_handoff_from_debt_turn_signals_maintenance_due_recalcula
         "recalculated schedule must move off the stale earlier deadline ({after_next_at:?} vs {before_next_at:?})"
     );
     assert!(
-        plan_after.planned_wall.unwrap() > plan_before.planned_wall.unwrap(),
-        "recalculated planned_wall must move later than the stale earlier deadline ({:?} vs {:?})",
-        plan_after.planned_wall,
-        plan_before.planned_wall
+        plan_after
+            .wall
+            .is_some_and(|wall| wall > now_wall + schedule::RETRY_WHILE_OWED.as_secs()),
+        "recalculated wall deadline must move past the 15 s retry window ({:?} vs now={now_wall})",
+        plan_after.wall
     );
 }

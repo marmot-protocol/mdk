@@ -1162,8 +1162,7 @@ impl SendStaging {
             })?;
         uploads.push(token.clone());
         // Wake the account worker's attachment pass as soon as an upload row
-        // exists so the pass arms its polling cadence instead of waiting for
-        // the watchdog tick (mdk#2923).
+        // exists so the pass arms its polling cadence immediately (mdk#2923).
         self.app
             .inner
             .presentation_signals

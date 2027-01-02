@@ -3,7 +3,7 @@
 //!
 //! Moving legacy attachment bodies out of the database, and removing
 //! attachments, frees pages inside the database file, not on the volume.
-//! On each maintenance tick, on the blocking pool:
+//! On each scheduled housekeeping run, on the blocking pool:
 //!
 //! - Before compaction, the database cannot return pages on its own. Once
 //!   enough of it is free, the volume has room and the live database is
@@ -198,13 +198,13 @@ pub(crate) fn compaction_check(
 /// What [`compact_if_due`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CompactionAttempt {
-    /// Not due; check again next tick.
+    /// Not due; check again on the next scheduled housekeeping run.
     NotDue,
     /// Ran (or failed for good): not again this worker ownership.
     Done,
     /// The `VACUUM` rolled back (another connection held the database, the
     /// volume filled, or it failed otherwise): the database is as it was,
-    /// and a later tick may try again.
+    /// and a later scheduled housekeeping retry may try again.
     RolledBack,
 }
 

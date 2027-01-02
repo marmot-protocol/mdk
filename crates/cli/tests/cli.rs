@@ -9688,10 +9688,10 @@ fn devices_link_across_daemon_commands_at_production_timing() {
             );
             // Reset refuses unsettled device-group work as `device_group_busy`
             // and changes nothing; settlement clears it, with no deadline
-            // promised. Each daemon's first 15 s maintenance tick after the
-            // link commits in the device group, which leaves this device's
-            // copy unsettled for the quiescence window; a slow run can reach
-            // reset inside it (mdk#3203).
+            // promised. Each daemon's initial scheduled device-group
+            // maintenance after the link commits in the device group, which
+            // leaves this device's copy unsettled for the quiescence window;
+            // a slow run can reach reset inside it (mdk#3203).
             let reset_args = [
                 "--account",
                 accounts[1].as_str(),

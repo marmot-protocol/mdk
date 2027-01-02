@@ -1,8 +1,8 @@
 //! Moving legacy attachment bodies out of the account database into the
 //! encrypted media store (mdk#2314 step 6).
 //!
-//! The account worker runs one small batch per maintenance tick, after
-//! readiness, on the blocking pool. Each body is admitted against free disk,
+//! The account worker's scheduled housekeeping job runs one small batch per
+//! pass, after readiness, on the blocking pool. Each body is admitted against free disk,
 //! streamed from its rows into the store (identical content already there is
 //! attached instead), and then its rows are deleted in one transaction. A
 //! crash between the publish and the delete leaves both copies: reads prefer
@@ -10,7 +10,8 @@
 //!
 //! When the smallest remaining body does not fit, the move pauses, the usage
 //! summary reports how much more free space it needs, and attachment
-//! observers wake. Each tick checks again. Nothing is ever deleted to make
+//! observers wake. Housekeeping rechecks on its 15 s retry schedule until
+//! settled. Nothing is ever deleted to make
 //! room. A body that fails its digest or cannot be read back as stored is
 //! dropped: its slot shows as unavailable with download-again allowed, as a
 //! lost media file does, and the move continues.
@@ -83,7 +84,7 @@ pub(crate) enum LegacyMigrationBatch {
         moved: usize,
         dropped_corrupt: usize,
     },
-    /// A store, database or free-space failure; the next tick retries.
+    /// A store, database or free-space failure; the next 15 s retry tries again.
     Deferred {
         moved: usize,
         dropped_corrupt: usize,
@@ -258,7 +259,7 @@ fn migrate_body(
         Err(MediaError::InvalidBody(_)) => BodyOutcome::Corrupt,
         Err(MediaError::Io(_)) if reader.body_invalid() => BodyOutcome::Corrupt,
         // The volume filled during the write: pause with what it lacks now.
-        // The next tick measures again before writing anything.
+        // The next 15 s housekeeping retry measures again before writing anything.
         Err(MediaError::Capacity) => match free() {
             Ok(available) => BodyOutcome::Paused(shortfall(available)),
             Err(_) => BodyOutcome::Deferred,

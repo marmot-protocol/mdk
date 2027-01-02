@@ -6,7 +6,9 @@
 //! runs again only once this moves. TEMP objects, created at every open: no
 //! migration, nothing stored, and the triggers fire for this connection
 //! alone; commits from another connection show in `PRAGMA data_version`
-//! instead.
+//! instead. For post-commit worker notifications across every connection to an
+//! account database, see [`crate::cross::storage_work`], which installs
+//! companion TEMP triggers flushed after commit.
 use crate::SqliteResultExt;
 use cgka_traits::storage::StorageResult;
 

@@ -3,10 +3,10 @@
 //!
 //! Each test settles a real account worker until its startup passes and
 //! housekeeping have armed their hourly floors, then performs a storage write
-//! that previously relied on the 15 s watchdog tick (`attachment_worker_demand`
+//! that previously relied on the removed 15 s watchdog (`attachment_worker_demand`
 //! insert/update or off-pass `media_files` / `attachment_partial` delete) and
-//! proves the worker wakes and handles it before any 15 s watchdog tick fires,
-//! with zero `WatchdogMissedWakeAttachmentPass` / `WatchdogMissedWakeHousekeeping`.
+//! proves the worker wakes and handles it immediately (< 2 s) without waiting
+//! for any hourly recheck.
 
 use super::*;
 use crate::media::file_transfer::MediaFileTransferControl;
@@ -170,8 +170,8 @@ impl SettledWorkerFixture {
         }
     }
 
-    /// Runs startup passes/housekeeping across paused 15 s ticks until two
-    /// consecutive ticks run neither `AttachmentPass` nor `Housekeeping`.
+    /// Runs startup passes/housekeeping across paused 15 s advances until two
+    /// consecutive intervals run neither `AttachmentPass` nor `Housekeeping`.
     async fn settle_until_idle(&self) {
         let activity = || {
             (
@@ -201,18 +201,15 @@ impl SettledWorkerFixture {
         for _ in 0..12 {
             self.wait_until_blocking_idle().await;
             let before = activity();
-            let ticks_before = op_count(&self.runtime, RuntimeOp::WorkerMaintenance);
             tokio::time::advance(Duration::from_secs(15)).await;
-            assert!(
-                self.wait_with_paused_steps(
-                    "15 s maintenance watchdog tick",
-                    Duration::from_millis(10),
-                    50,
-                    || op_count(&self.runtime, RuntimeOp::WorkerMaintenance) > ticks_before,
-                )
-                .await,
-                "15 s maintenance watchdog tick must fire"
-            );
+            // Park on strictly later paused timers so Tokio's timer wheel
+            // drains every timer due at or before +15 s before fencing on the
+            // biased worker `select!` (the test runs with `start_paused = true`).
+            tokio::time::sleep_until(tokio::time::Instant::now() + Duration::from_millis(1)).await;
+            tokio::time::sleep_until(tokio::time::Instant::now() + Duration::from_millis(1)).await;
+            crate::worker_fences::worker_round_trip(&self.runtime, "alice")
+                .await
+                .expect("worker round trip during settle");
             self.wait_until_blocking_idle().await;
             quiet = if activity() == before { quiet + 1 } else { 0 };
             if quiet == 2 {
@@ -220,42 +217,17 @@ impl SettledWorkerFixture {
             }
         }
         assert_eq!(quiet, 2, "worker must settle to hourly idle floors");
-        // Advance slightly past the just-completed 15 s watchdog tick so the
-        // next tick is ~14 s away when the test runs its action.
-        tokio::time::advance(Duration::from_millis(500)).await;
         self.wait_until_blocking_idle().await;
-        assert_eq!(
-            op_count(&self.runtime, RuntimeOp::WatchdogMissedWakeAttachmentPass),
-            0,
-            "startup settle must not miss attachment wakes"
-        );
-        assert_eq!(
-            op_count(&self.runtime, RuntimeOp::WatchdogMissedWakeHousekeeping),
-            0,
-            "startup settle must not miss housekeeping wakes: runs={:?}",
-            HOUSEKEEPING_RUNS.lock().unwrap()
-        );
     }
 
     /// Waits until `ready()` holds without advancing paused virtual time across
-    /// in-flight blocking work, asserting zero 15 s watchdog ticks fired in the
-    /// meantime.
-    async fn wait_before_watchdog(&self, what: &str, mut ready: impl FnMut() -> bool) {
-        let ticks_before = op_count(&self.runtime, RuntimeOp::WorkerMaintenance);
-        if self
-            .wait_with_paused_steps(what, Duration::from_millis(20), 100, &mut ready)
-            .await
-        {
-            assert_eq!(
-                op_count(&self.runtime, RuntimeOp::WorkerMaintenance),
-                ticks_before,
-                "{what} must wake before any 15 s watchdog tick fires"
-            );
-            return;
-        }
-        panic!(
-            "{what} did not wake within 2 s (ticks before={ticks_before}, now={})",
-            op_count(&self.runtime, RuntimeOp::WorkerMaintenance)
+    /// in-flight blocking work, proving the post-commit wake fires promptly
+    /// without waiting for an hourly floor.
+    async fn wait_for_prompt_wake(&self, what: &str, mut ready: impl FnMut() -> bool) {
+        assert!(
+            self.wait_with_paused_steps(what, Duration::from_millis(20), 100, &mut ready)
+                .await,
+            "{what} did not wake within 2 s"
         );
     }
 }
@@ -316,7 +288,7 @@ async fn native_automatic_received_attachment_wakes_settled_worker_without_watch
         )
         .expect("record received attachment message");
 
-    f.wait_before_watchdog("received attachment demand", || {
+    f.wait_for_prompt_wake("received attachment demand", || {
         op_count(&f.runtime, RuntimeOp::WorkerAttachmentPass) > pass_before
             && app_storage
                 .attachment_worker_demands(16)
@@ -325,15 +297,6 @@ async fn native_automatic_received_attachment_wakes_settled_worker_without_watch
     })
     .await;
     f.wait_until_blocking_idle().await;
-
-    // Cross a 15 s watchdog tick and confirm zero missed attachment wakes.
-    tokio::time::sleep(Duration::from_secs(16)).await;
-    f.wait_until_blocking_idle().await;
-    assert_eq!(
-        op_count(&f.runtime, RuntimeOp::WatchdogMissedWakeAttachmentPass),
-        0,
-        "received attachment in existing chat must not trip WatchdogMissedWakeAttachmentPass"
-    );
 
     drop(app_storage);
     drop(storage);
@@ -375,7 +338,7 @@ async fn history_import_attachment_wakes_settled_worker_without_watchdog() {
         .expect("import history event with attachment");
     assert_eq!(count, 1);
 
-    f.wait_before_watchdog("imported history attachment demand", || {
+    f.wait_for_prompt_wake("imported history attachment demand", || {
         op_count(&f.runtime, RuntimeOp::WorkerAttachmentPass) > pass_before
             && app_storage
                 .attachment_worker_demands(16)
@@ -384,14 +347,6 @@ async fn history_import_attachment_wakes_settled_worker_without_watchdog() {
     })
     .await;
     f.wait_until_blocking_idle().await;
-
-    tokio::time::sleep(Duration::from_secs(16)).await;
-    f.wait_until_blocking_idle().await;
-    assert_eq!(
-        op_count(&f.runtime, RuntimeOp::WatchdogMissedWakeAttachmentPass),
-        0,
-        "history import attachment must not trip WatchdogMissedWakeAttachmentPass"
-    );
 
     drop(app_storage);
     drop(storage);
@@ -460,7 +415,7 @@ async fn off_pass_media_deletions_wake_housekeeping_and_media_sweep_without_watc
         .await
         .expect("clear avatar cache");
 
-    f.wait_before_watchdog("clear_avatar_cache housekeeping + media sweep", || {
+    f.wait_for_prompt_wake("clear_avatar_cache housekeeping + media sweep", || {
         op_count(&f.runtime, RuntimeOp::WorkerMaintenanceHousekeepingBatch) > batch_before
             && op_count(&f.runtime, RuntimeOp::WorkerMediaSweep) > sweep_before
             && !media.path(&avatar_file_id).exists()
@@ -504,7 +459,7 @@ async fn off_pass_media_deletions_wake_housekeeping_and_media_sweep_without_watc
         .clear_message_draft_if_revision("alice", &staged_draft.revision)
         .expect("clear file-backed draft");
 
-    f.wait_before_watchdog("file-backed draft clear housekeeping + media sweep", || {
+    f.wait_for_prompt_wake("file-backed draft clear housekeeping + media sweep", || {
         op_count(&f.runtime, RuntimeOp::WorkerMaintenanceHousekeepingBatch) > batch_before
             && op_count(&f.runtime, RuntimeOp::WorkerMediaSweep) > sweep_before
     })
@@ -620,26 +575,12 @@ async fn off_pass_media_deletions_wake_housekeeping_and_media_sweep_without_watc
          and storage_work ({sw_before}->{sw_after})"
     );
 
-    f.wait_before_watchdog("partial-only delete housekeeping + media sweep", || {
+    f.wait_for_prompt_wake("partial-only delete housekeeping + media sweep", || {
         op_count(&f.runtime, RuntimeOp::WorkerMaintenanceHousekeepingBatch) > batch_before
             && op_count(&f.runtime, RuntimeOp::WorkerMediaSweep) > sweep_before
     })
     .await;
     f.wait_until_blocking_idle().await;
-
-    // Cross a 15 s watchdog tick and confirm zero missed wakes across all three cases.
-    tokio::time::sleep(Duration::from_secs(16)).await;
-    f.wait_until_blocking_idle().await;
-    assert_eq!(
-        op_count(&f.runtime, RuntimeOp::WatchdogMissedWakeHousekeeping),
-        0,
-        "off-pass media deletions must not trip WatchdogMissedWakeHousekeeping"
-    );
-    assert_eq!(
-        op_count(&f.runtime, RuntimeOp::WatchdogMissedWakeAttachmentPass),
-        0,
-        "off-pass media deletions must not trip WatchdogMissedWakeAttachmentPass"
-    );
 
     drop(app_storage);
     drop(storage);
@@ -675,7 +616,7 @@ async fn self_cleanup_settles_without_spin_loop_and_pause_maintenance_gates_hous
     let sweep_before = op_count(&f.runtime, RuntimeOp::WorkerMediaSweep);
     assert!(catalog.abandon_pending(file_id).expect("abandon pending"));
 
-    f.wait_before_watchdog("abandoned media cleanup wake", || {
+    f.wait_for_prompt_wake("abandoned media cleanup wake", || {
         op_count(&f.runtime, RuntimeOp::WorkerMaintenanceHousekeepingBatch) > batch_before
             && op_count(&f.runtime, RuntimeOp::WorkerMediaSweep) > sweep_before
     })
@@ -706,8 +647,7 @@ async fn self_cleanup_settles_without_spin_loop_and_pause_maintenance_gates_hous
     }
 
     // Now pause maintenance and commit another media delete: Housekeeping must
-    // stay gated while paused and must NOT trip WatchdogMissedWakeHousekeeping,
-    // then run promptly once maintenance resumes.
+    // stay gated while paused, then run promptly once maintenance resumes.
     f.runtime.pause_maintenance("alice").await.expect("pause");
     let compaction_paused = op_count(&f.runtime, RuntimeOp::WorkerMaintenanceCompaction);
     let batch_paused = op_count(&f.runtime, RuntimeOp::WorkerMaintenanceHousekeepingBatch);
@@ -745,23 +685,14 @@ async fn self_cleanup_settles_without_spin_loop_and_pause_maintenance_gates_hous
         batch_paused,
         "pause_maintenance must keep housekeeping reclaim gated across media-cleanup wakes"
     );
-    assert_eq!(
-        op_count(&f.runtime, RuntimeOp::WatchdogMissedWakeHousekeeping),
-        0,
-        "paused media-cleanup wake must not trip WatchdogMissedWakeHousekeeping"
-    );
 
     // Resuming maintenance must promptly run housekeeping for the deferred delete.
     f.runtime.resume_maintenance("alice").await.expect("resume");
-    f.wait_before_watchdog("resume_maintenance deferred media cleanup", || {
+    f.wait_for_prompt_wake("resume_maintenance deferred media cleanup", || {
         op_count(&f.runtime, RuntimeOp::WorkerMaintenanceHousekeepingBatch) > batch_paused
     })
     .await;
     f.wait_until_blocking_idle().await;
-    assert_eq!(
-        op_count(&f.runtime, RuntimeOp::WatchdogMissedWakeHousekeeping),
-        0
-    );
 
     drop(app_storage);
     drop(storage);
@@ -858,7 +789,7 @@ async fn engine_storage_draft_confirm_delete_wakes_housekeeping_and_media_sweep_
         "engine_storage observer must advance per-account storage_work_media_cleanup"
     );
 
-    f.wait_before_watchdog(
+    f.wait_for_prompt_wake(
         "engine_storage draft-confirm housekeeping + media sweep",
         || {
             op_count(&f.runtime, RuntimeOp::WorkerMaintenanceHousekeepingBatch) > batch_before
@@ -867,17 +798,6 @@ async fn engine_storage_draft_confirm_delete_wakes_housekeeping_and_media_sweep_
     )
     .await;
     f.wait_until_blocking_idle().await;
-
-    tokio::time::sleep(Duration::from_secs(16)).await;
-    f.wait_until_blocking_idle().await;
-    assert_eq!(
-        op_count(&f.runtime, RuntimeOp::WatchdogMissedWakeHousekeeping),
-        0
-    );
-    assert_eq!(
-        op_count(&f.runtime, RuntimeOp::WatchdogMissedWakeAttachmentPass),
-        0
-    );
 
     drop(app_storage);
     drop(storage);
@@ -922,7 +842,6 @@ async fn frozen_worker_ignores_storage_work_wakes() {
     crate::worker_fences::worker_startup_finished(&runtime, "alice")
         .await
         .expect("frozen alice finishes startup");
-
     // Wait for the initial startup scheduled AttachmentPass and Housekeeping
     // turns to finish before sampling baselines so delayed startup spans
     // cannot land after the baseline (command fences have higher priority than
@@ -980,22 +899,8 @@ async fn frozen_worker_ignores_storage_work_wakes() {
         "abandoning a pending file must advance storage_work media_cleanup"
     );
 
-    // 2. Trigger an `attachment_worker_demand` insert (attachment demand wake).
-    let (mut reference, _) = crate::media::tests::attachment_worker_fixture(b"frozen-demand");
-    reference.locators = vec![crate::MediaLocator {
-        kind: "blossom-v1".into(),
-        value: format!("https://media.example/{}", reference.ciphertext_sha256),
-    }];
-    let tag = vec![
-        "imeta".into(),
-        format!("v {}", reference.version),
-        format!("locator blossom-v1 {}", reference.locators[0].value),
-        format!("ciphertext_sha256 {}", reference.ciphertext_sha256),
-        format!("plaintext_sha256 {}", reference.plaintext_sha256),
-        format!("nonce {}", reference.nonce_hex),
-        format!("m {}", reference.media_type),
-        format!("filename {}", reference.file_name),
-    ];
+    // 2. Trigger an `attachment_worker_demand` insert (demand wake).
+    let (_, tag) = sample_imeta_tag(b"frozen-worker-ignored-demand");
     app.record_account_app_event(
         "alice",
         &AppMessageProjection {
