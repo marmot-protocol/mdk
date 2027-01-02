@@ -531,6 +531,25 @@ fn is_permanent_unrecoverable_probe_ineligibility(error: &AppError) -> bool {
     )
 }
 
+#[derive(Default)]
+struct SiblingRecoveryAuditDetails {
+    trigger: Option<SiblingRecoveryTrigger>,
+    request_id: Option<[u8; 32]>,
+    corroborated: Option<bool>,
+    clean_fork: Option<bool>,
+    missing_own_count: Option<u64>,
+    outcome_reason: Option<SiblingRecoveryReason>,
+}
+
+#[derive(Clone, Copy)]
+struct GrantSigningDecision<'a> {
+    winner: &'a ProbeCandidateRecord,
+    user_confirmed: bool,
+    confirm_supersede_retained_signer: bool,
+    baseline_intact: bool,
+    delivery_unverified: bool,
+}
+
 impl AppClient {
     /// Host-facing live sibling recovery status for `group_id`, read directly
     /// from durable `sibling_recovery_episodes`.
@@ -545,21 +564,12 @@ impl AppClient {
             .map(|record| episode_to_public_status(&record)))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "audit helper maps directly to AuditEventKind::SiblingRecoveryChanged fields"
-    )]
     fn record_sibling_recovery_audit(
         &self,
         group_id: &GroupId,
         role: SiblingRecoveryRole,
         stage: SiblingRecoveryStage,
-        trigger: Option<SiblingRecoveryTrigger>,
-        request_id: Option<[u8; 32]>,
-        corroborated: Option<bool>,
-        clean_fork: Option<bool>,
-        missing_own_count: Option<u64>,
-        outcome_reason: Option<SiblingRecoveryReason>,
+        details: SiblingRecoveryAuditDetails,
     ) {
         self.record_audit_event(
             Some(group_id),
@@ -567,12 +577,12 @@ impl AppClient {
             AuditEventKind::SiblingRecoveryChanged {
                 role,
                 stage,
-                trigger,
-                request_id: request_id.map(hex::encode),
-                corroborated,
-                clean_fork,
-                missing_own_count,
-                outcome_reason,
+                trigger: details.trigger,
+                request_id: details.request_id.map(hex::encode),
+                corroborated: details.corroborated,
+                clean_fork: details.clean_fork,
+                missing_own_count: details.missing_own_count,
+                outcome_reason: details.outcome_reason,
             },
         );
     }
@@ -588,12 +598,11 @@ impl AppClient {
             group_id,
             SiblingRecoveryRole::Coordinator,
             stage,
-            None,
-            request_id,
-            None,
-            None,
-            None,
-            outcome_reason,
+            SiblingRecoveryAuditDetails {
+                request_id,
+                outcome_reason,
+                ..Default::default()
+            },
         );
     }
 
@@ -609,12 +618,14 @@ impl AppClient {
             group_id,
             SiblingRecoveryRole::Requester,
             stage,
-            Some(map_trigger_to_audit(episode.trigger_kind)),
-            Some(episode.request_id),
-            Some(episode.grant_corroborated),
-            Some(episode.grant_allow_auto_install),
-            missing_own_count,
-            outcome_reason,
+            SiblingRecoveryAuditDetails {
+                trigger: Some(map_trigger_to_audit(episode.trigger_kind)),
+                request_id: Some(episode.request_id),
+                corroborated: Some(episode.grant_corroborated),
+                clean_fork: Some(episode.grant_allow_auto_install),
+                missing_own_count,
+                outcome_reason,
+            },
         );
     }
 
@@ -960,11 +971,13 @@ impl AppClient {
             &storage,
             &group_id,
             &mut episode,
-            &candidate,
-            true,
-            true,
-            baseline_intact,
-            delivery_unverified,
+            GrantSigningDecision {
+                winner: &candidate,
+                user_confirmed: true,
+                confirm_supersede_retained_signer: true,
+                baseline_intact,
+                delivery_unverified,
+            },
             now,
         )
         .await?;
@@ -1483,12 +1496,12 @@ impl AppClient {
                 } else {
                     SiblingRecoveryStage::NoHealthySibling
                 },
-                Some(map_trigger_to_audit(trigger_kind)),
-                Some(request_id),
-                None,
-                None,
-                None,
-                Some(SiblingRecoveryReason::NoEligibleResponder),
+                SiblingRecoveryAuditDetails {
+                    trigger: Some(map_trigger_to_audit(trigger_kind)),
+                    request_id: Some(request_id),
+                    outcome_reason: Some(SiblingRecoveryReason::NoEligibleResponder),
+                    ..Default::default()
+                },
             );
             return Ok(false);
         }
@@ -1569,12 +1582,11 @@ impl AppClient {
                     group_id,
                     SiblingRecoveryRole::Requester,
                     SiblingRecoveryStage::ProbeSent,
-                    Some(map_trigger_to_audit(trigger_kind)),
-                    Some(request_id),
-                    None,
-                    None,
-                    None,
-                    None,
+                    SiblingRecoveryAuditDetails {
+                        trigger: Some(map_trigger_to_audit(trigger_kind)),
+                        request_id: Some(request_id),
+                        ..Default::default()
+                    },
                 );
                 Ok(true)
             }
@@ -1588,12 +1600,12 @@ impl AppClient {
                     group_id,
                     SiblingRecoveryRole::Requester,
                     SiblingRecoveryStage::Failed,
-                    Some(map_trigger_to_audit(trigger_kind)),
-                    Some(request_id),
-                    None,
-                    None,
-                    None,
-                    Some(SiblingRecoveryReason::PublishFailed),
+                    SiblingRecoveryAuditDetails {
+                        trigger: Some(map_trigger_to_audit(trigger_kind)),
+                        request_id: Some(request_id),
+                        outcome_reason: Some(SiblingRecoveryReason::PublishFailed),
+                        ..Default::default()
+                    },
                 );
                 Ok(false)
             }
@@ -1779,12 +1791,12 @@ impl AppClient {
                     &probe.group_id,
                     SiblingRecoveryRole::Coordinator,
                     SiblingRecoveryStage::Refused,
-                    None,
-                    Some(probe.request_id),
-                    Some(corroborated_by_other_account),
-                    None,
-                    None,
-                    Some(SiblingRecoveryReason::CommitCooldown),
+                    SiblingRecoveryAuditDetails {
+                        request_id: Some(probe.request_id),
+                        corroborated: Some(corroborated_by_other_account),
+                        outcome_reason: Some(SiblingRecoveryReason::CommitCooldown),
+                        ..Default::default()
+                    },
                 );
                 return Ok(());
             }
@@ -1793,12 +1805,12 @@ impl AppClient {
                     &probe.group_id,
                     SiblingRecoveryRole::Coordinator,
                     SiblingRecoveryStage::Refused,
-                    None,
-                    Some(probe.request_id),
-                    Some(corroborated_by_other_account),
-                    None,
-                    None,
-                    Some(SiblingRecoveryReason::GroupCommitRateCap),
+                    SiblingRecoveryAuditDetails {
+                        request_id: Some(probe.request_id),
+                        corroborated: Some(corroborated_by_other_account),
+                        outcome_reason: Some(SiblingRecoveryReason::GroupCommitRateCap),
+                        ..Default::default()
+                    },
                 );
                 return Ok(());
             }
@@ -1961,12 +1973,12 @@ impl AppClient {
             &offer.group_id,
             SiblingRecoveryRole::Requester,
             SiblingRecoveryStage::ProbeResponseReceived,
-            Some(map_trigger_to_audit(episode.trigger_kind)),
-            Some(offer.request_id),
-            Some(offer.corroborated_by_other_account),
-            None,
-            None,
-            None,
+            SiblingRecoveryAuditDetails {
+                trigger: Some(map_trigger_to_audit(episode.trigger_kind)),
+                request_id: Some(offer.request_id),
+                corroborated: Some(offer.corroborated_by_other_account),
+                ..Default::default()
+            },
         );
         Ok(())
     }
@@ -2231,12 +2243,13 @@ impl AppClient {
             &rw.group_id,
             SiblingRecoveryRole::Requester,
             SiblingRecoveryStage::WelcomeReceived,
-            Some(map_trigger_to_audit(episode.trigger_kind)),
-            Some(rw.request_id),
-            Some(expected_grant.corroborated_by_other_account),
-            Some(expected_grant.allow_auto_install),
-            None,
-            None,
+            SiblingRecoveryAuditDetails {
+                trigger: Some(map_trigger_to_audit(episode.trigger_kind)),
+                request_id: Some(rw.request_id),
+                corroborated: Some(expected_grant.corroborated_by_other_account),
+                clean_fork: Some(expected_grant.allow_auto_install),
+                ..Default::default()
+            },
         );
         Ok(())
     }
@@ -2832,12 +2845,11 @@ impl AppClient {
                         } else {
                             SiblingRecoveryStage::ProbeResponseSent
                         },
-                        None,
-                        Some(item.request_id),
-                        Some(item.corroborated),
-                        None,
-                        None,
-                        None,
+                        SiblingRecoveryAuditDetails {
+                            request_id: Some(item.request_id),
+                            corroborated: Some(item.corroborated),
+                            ..Default::default()
+                        },
                     );
                 }
                 Ok(false) => {}
@@ -2962,12 +2974,12 @@ impl AppClient {
                 group_id,
                 SiblingRecoveryRole::Requester,
                 SiblingRecoveryStage::Refused,
-                Some(SiblingRecoveryTrigger::Automatic),
-                request_id,
-                None,
-                None,
-                None,
-                Some(SiblingRecoveryReason::AutomaticBudgetExhausted),
+                SiblingRecoveryAuditDetails {
+                    trigger: Some(SiblingRecoveryTrigger::Automatic),
+                    request_id,
+                    outcome_reason: Some(SiblingRecoveryReason::AutomaticBudgetExhausted),
+                    ..Default::default()
+                },
             );
         } else {
             let retry_delay = sample_inclusive_secs(
@@ -3305,31 +3317,24 @@ impl AppClient {
         Ok(true)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "grant signing helper binds exchange, storage, group, episode, candidate, consent flags, baseline continuity, and clock"
-    )]
     async fn sign_and_send_grant_for_candidate(
         &mut self,
         exchange: &Exchange,
         storage: &storage_sqlite::SqliteAppStorage,
         group_id: &GroupId,
         episode: &mut SiblingRecoveryEpisodeRecord,
-        winner: &ProbeCandidateRecord,
-        user_confirmed: bool,
-        confirm_supersede_retained_signer: bool,
-        baseline_intact: bool,
-        delivery_unverified: bool,
+        decision: GrantSigningDecision<'_>,
         now: u64,
     ) -> Result<(), AppError> {
+        let winner = decision.winner;
         let was_superseding = self
             .runtime
             .active_sibling_recovery_grant(group_id)?
             .is_some_and(|existing| existing.request_id != episode.request_id);
-        let allow_auto_install = baseline_intact
+        let allow_auto_install = decision.baseline_intact
             && (episode.unrecoverable
-                || user_confirmed
-                || (winner.corroborated_by_other_account && !delivery_unverified));
+                || decision.user_confirmed
+                || (winner.corroborated_by_other_account && !decision.delivery_unverified));
 
         let (kp, kp_ref) = match self.runtime.issue_sibling_recovery_key_package(
             group_id,
@@ -3359,9 +3364,9 @@ impl AppClient {
             &kp,
             marmot_session::SiblingRecoveryGrantOptions {
                 offer_corroborated: winner.corroborated_by_other_account,
-                user_confirmed,
-                confirm_supersede_retained_signer,
-                probe_baseline_broken: !baseline_intact,
+                user_confirmed: decision.user_confirmed,
+                confirm_supersede_retained_signer: decision.confirm_supersede_retained_signer,
+                probe_baseline_broken: !decision.baseline_intact,
             },
         ) {
             Ok(msg) => msg,
@@ -3387,12 +3392,14 @@ impl AppClient {
                     group_id,
                     SiblingRecoveryRole::Requester,
                     SiblingRecoveryStage::Failed,
-                    Some(map_trigger_to_audit(episode.trigger_kind)),
-                    Some(episode.request_id),
-                    Some(winner.corroborated_by_other_account),
-                    Some(allow_auto_install),
-                    None,
-                    Some(reason),
+                    SiblingRecoveryAuditDetails {
+                        trigger: Some(map_trigger_to_audit(episode.trigger_kind)),
+                        request_id: Some(episode.request_id),
+                        corroborated: Some(winner.corroborated_by_other_account),
+                        clean_fork: Some(allow_auto_install),
+                        outcome_reason: Some(reason),
+                        ..Default::default()
+                    },
                 );
                 return Err(error.into());
             }
@@ -3408,14 +3415,14 @@ impl AppClient {
         episode.phase = SiblingRecoveryEpisodePhase::Granted;
         episode.pending_grant_candidate_json = None;
         episode.settle_deadline_ms = None;
-        episode.probe_baseline_intact = baseline_intact;
+        episode.probe_baseline_intact = decision.baseline_intact;
         episode.grant_coordinator_slot = Some(winner.coordinator_slot);
         episode.grant_coordinator_key_hash = Some(winner.coordinator_key_hash);
         episode.grant_kp_ref = Some(kp_ref);
         episode.grant_expires_at = Some(grant_expires_at);
         episode.grant_corroborated = winner.corroborated_by_other_account;
         episode.grant_allow_auto_install = allow_auto_install;
-        episode.grant_delivery_unverified = delivery_unverified;
+        episode.grant_delivery_unverified = decision.delivery_unverified;
         episode.grant_sent = false;
         episode.grant_payload_json = Some(grant_json.clone());
         episode.updated_at = now;
@@ -3557,12 +3564,14 @@ impl AppClient {
                             &group_id,
                             SiblingRecoveryRole::Requester,
                             SiblingRecoveryStage::Failed,
-                            Some(map_trigger_to_audit(episode.trigger_kind)),
-                            Some(episode.request_id),
-                            Some(winner.corroborated_by_other_account),
-                            Some(false),
-                            None,
-                            Some(SiblingRecoveryReason::BranchMoved),
+                            SiblingRecoveryAuditDetails {
+                                trigger: Some(map_trigger_to_audit(episode.trigger_kind)),
+                                request_id: Some(episode.request_id),
+                                corroborated: Some(winner.corroborated_by_other_account),
+                                clean_fork: Some(false),
+                                outcome_reason: Some(SiblingRecoveryReason::BranchMoved),
+                                ..Default::default()
+                            },
                         );
                         continue;
                     }
@@ -3632,12 +3641,13 @@ impl AppClient {
                         &group_id,
                         SiblingRecoveryRole::Requester,
                         SiblingRecoveryStage::SettleClosed,
-                        Some(map_trigger_to_audit(episode.trigger_kind)),
-                        Some(episode.request_id),
-                        Some(winner.corroborated_by_other_account),
-                        Some(can_auto_grant),
-                        None,
-                        None,
+                        SiblingRecoveryAuditDetails {
+                            trigger: Some(map_trigger_to_audit(episode.trigger_kind)),
+                            request_id: Some(episode.request_id),
+                            corroborated: Some(winner.corroborated_by_other_account),
+                            clean_fork: Some(can_auto_grant),
+                            ..Default::default()
+                        },
                     );
 
                     if !can_auto_grant {
@@ -3687,11 +3697,13 @@ impl AppClient {
                             &storage,
                             &group_id,
                             &mut episode,
-                            &winner,
-                            false,
-                            false,
-                            true,
-                            false,
+                            GrantSigningDecision {
+                                winner: &winner,
+                                user_confirmed: false,
+                                confirm_supersede_retained_signer: false,
+                                baseline_intact: true,
+                                delivery_unverified: false,
+                            },
                             now,
                         )
                         .await;
@@ -3855,12 +3867,11 @@ impl AppClient {
                 group_id,
                 SiblingRecoveryRole::Requester,
                 SiblingRecoveryStage::AlreadyConverged,
-                Some(map_trigger_to_audit(episode.trigger_kind)),
-                Some(episode.request_id),
-                None,
-                None,
-                None,
-                None,
+                SiblingRecoveryAuditDetails {
+                    trigger: Some(map_trigger_to_audit(episode.trigger_kind)),
+                    request_id: Some(episode.request_id),
+                    ..Default::default()
+                },
             );
             return Ok(());
         }
@@ -3929,12 +3940,12 @@ impl AppClient {
             group_id,
             SiblingRecoveryRole::Requester,
             stage,
-            Some(map_trigger_to_audit(episode.trigger_kind)),
-            Some(episode.request_id),
-            None,
-            None,
-            None,
-            Some(reason),
+            SiblingRecoveryAuditDetails {
+                trigger: Some(map_trigger_to_audit(episode.trigger_kind)),
+                request_id: Some(episode.request_id),
+                outcome_reason: Some(reason),
+                ..Default::default()
+            },
         );
         Ok(())
     }
