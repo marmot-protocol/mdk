@@ -2412,6 +2412,18 @@ with `pairing_unsupported`.
   come only from links this device approved; an attempt for a device another device added is omitted unless this device has
   attempt-level evidence about it (it ended, was superseded, or was a move for a slot already listed), so a `Pending` entry
   can disappear once another device adds the new device.
+- On an approving device, `pending_post_link_sender_work(account_ref)` returns `bool` reporting whether outbound
+  post-link sender work is still pending or in flight: owed sibling Welcomes (`kind:461`) or outbound chat history
+  deliveries (unsent, queued or unresolved in-flight sends, or Blossom uploads). Host apps that pause maintenance in
+  the background should keep maintenance resumed while this returns `true`, even after `LinkChatProgressFfi.remaining`
+  drops to `0`; this value can stay `true` for days while a relay or Blossom server is unreachable, so hosts must cap
+  how long they stay awake for it. Always `false` while device groups are off or no device group is trusted (except while an
+  already-started detached Blossom upload is still winding down). Re-read on
+  `MarmotEventFfi::PendingPostLinkSenderWorkChanged`, which when device groups are enabled fires once each time the
+  account's worker opens or reconnects (whatever the answer) and on active/idle transitions (clearing once all owed
+  Welcomes and history deliveries settle); when device groups are disabled, no event is emitted. The answer itself is
+  read from local state without a network round-trip, though a cold read before the account's worker is running
+  reconciles and starts the worker, which activates its relay transport.
 
 ## Backup recovery and background conditions
 

@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 use crate::AppError;
 
 /// A sealed history delivery.
-pub(crate) const KIND_HISTORY_DELIVERY: u64 = 473;
+pub(crate) const KIND_HISTORY_DELIVERY: u64 = cgka_traits::MARMOT_APP_EVENT_KIND_HISTORY_DELIVERY;
 /// The longest content a delivery carries, in bytes: the device-group
 /// message budget small state uses.
 pub const MAX_HISTORY_DELIVERY_CONTENT_BYTES: usize = 32_768;

@@ -875,6 +875,8 @@ account worker and write an owned `MarmotDeviceLinkSnapshot`; free it with `marm
 app must update for post-quantum linking, and `AddedElsewhere` carries both labels. `marmot_link_device` takes the label and two `uint8_t` setting flags. Re-read on
 `MARMOT_EVENT_DEVICE_LINK_CHANGED`. See the [shared contract](../marmot-uniffi/README.md#linking-a-new-device).
 
+`marmot_pending_post_link_sender_work` reads whether outbound post-link sender work is still pending or in flight from local state and writes `bool *out`. Computing the answer performs no network round-trip, though a cold read before the account's worker is running starts the worker and activates its relay transport. Keep maintenance resumed while `*out` is true, even after `MarmotLinkChatProgress.remaining` drops to `0` (this value can stay `true` for days while a relay or Blossom server is unreachable, so hosts must cap how long they stay awake for it), and refresh on `MARMOT_EVENT_PENDING_POST_LINK_SENDER_WORK_CHANGED` (when device groups are enabled, fires once each time the worker opens or reconnects and on active/idle transitions; when device groups are disabled, no event is emitted). See the [shared contract](../marmot-uniffi/README.md#linking-a-new-device).
+
 ## History may be incomplete notices
 
 `marmot_history_notices` blocks on the account worker, reads local durable state only, and writes an owned

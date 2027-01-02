@@ -223,6 +223,18 @@ pub enum MarmotEventFfi {
         account_id_hex: String,
         account_label: String,
     },
+    /// Outbound post-link sender work (`pending_post_link_sender_work`)
+    /// changed: re-read `pending_post_link_sender_work`. When device groups
+    /// are enabled, fires once each time the account's worker opens or
+    /// reconnects (whatever the answer), and on active/idle transitions when
+    /// owed sibling Welcomes (`kind:461`) or outbound chat history deliveries
+    /// (unsent, queued or unresolved in-flight sends, or Blossom uploads)
+    /// become pending or finish and clear. When device groups are disabled, no
+    /// event is emitted. Carries no chat, message, or device identities.
+    PendingPostLinkSenderWorkChanged {
+        account_id_hex: String,
+        account_label: String,
+    },
     /// The account's recovery status may have changed: re-read
     /// `account_recovery_status`. Carries no group identities.
     RecoveryStatusChanged {
@@ -702,6 +714,13 @@ impl From<MarmotAppEvent> for MarmotEventFfi {
                 account_id_hex,
                 account_label,
             } => Self::ChatHistoryImportsChanged {
+                account_id_hex,
+                account_label,
+            },
+            MarmotAppEvent::PendingPostLinkSenderWorkChanged {
+                account_id_hex,
+                account_label,
+            } => Self::PendingPostLinkSenderWorkChanged {
                 account_id_hex,
                 account_label,
             },
@@ -1247,6 +1266,7 @@ mod tests {
         notice!(DeviceLinkChanged);
         notice!(DeviceLinkActivityChanged);
         notice!(ChatHistoryImportsChanged);
+        notice!(PendingPostLinkSenderWorkChanged);
         notice!(DeviceUnlinked);
         assert!(
             matches!(MarmotEventFfi::from(MarmotAppEvent::GroupStateUpdated {

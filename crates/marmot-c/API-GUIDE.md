@@ -2081,6 +2081,12 @@ List the peer key alerts on this device, the earliest first, from the account's 
 
 Free a list returned by this library. NULL is a no-op.
 
+### `marmot_pending_post_link_sender_work`
+
+Read whether outbound post-link sender work is currently pending or in flight on this device from local state and write `bool *out`. Computing the answer performs no network round-trip, though on a cold read where the account's worker is not yet running, acquiring the worker lane reconciles and starts the account worker, which activates its relay transport (and a hydrating fallback blocks on the account worker). Host apps that pause maintenance in the background should keep maintenance resumed while `*out` is true, even after `MarmotLinkChatProgress.remaining` drops to `0`; this value can stay `true` for days while a relay or Blossom server is unreachable, so hosts must cap how long they stay awake for it. Always false while device groups are off or no device group is trusted (except while an already-started detached Blossom upload is still winding down). Re-read on `MARMOT_EVENT_PENDING_POST_LINK_SENDER_WORK_CHANGED` (when device groups are enabled, fires once each time the worker opens or reconnects and on active/idle transitions; when device groups are disabled, no event is emitted).
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotpending_post_link_sender_work)
+
 ### `marmot_publish_relay_lists`
 
 Publish NIP-65 + inbox relay lists for the account. Idempotent.

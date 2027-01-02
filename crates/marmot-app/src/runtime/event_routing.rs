@@ -32,6 +32,7 @@ pub(crate) fn runtime_message_update_from_event(
         | MarmotAppEvent::DeviceLinkChanged { .. }
         | MarmotAppEvent::DeviceLinkActivityChanged { .. }
         | MarmotAppEvent::ChatHistoryImportsChanged { .. }
+        | MarmotAppEvent::PendingPostLinkSenderWorkChanged { .. }
         | MarmotAppEvent::DeviceUnlinked { .. }
         | MarmotAppEvent::AccountError(_) => None,
     }
@@ -62,6 +63,7 @@ pub(crate) fn projection_update_from_event(
         | MarmotAppEvent::DeviceLinkChanged { .. }
         | MarmotAppEvent::DeviceLinkActivityChanged { .. }
         | MarmotAppEvent::ChatHistoryImportsChanged { .. }
+        | MarmotAppEvent::PendingPostLinkSenderWorkChanged { .. }
         | MarmotAppEvent::DeviceUnlinked { .. }
         | MarmotAppEvent::AccountError(_) => None,
     }
@@ -131,6 +133,7 @@ pub(crate) fn runtime_group_event_route(event: &MarmotAppEvent) -> Option<(&str,
         | MarmotAppEvent::DeviceLinkChanged { .. }
         | MarmotAppEvent::DeviceLinkActivityChanged { .. }
         | MarmotAppEvent::ChatHistoryImportsChanged { .. }
+        | MarmotAppEvent::PendingPostLinkSenderWorkChanged { .. }
         | MarmotAppEvent::DeviceUnlinked { .. }
         | MarmotAppEvent::AccountError(_) => None,
     }
@@ -184,6 +187,7 @@ pub(crate) fn chat_list_trigger_from_event(event: &MarmotAppEvent) -> ChatListUp
         | MarmotAppEvent::DeviceLinkChanged { .. }
         | MarmotAppEvent::DeviceLinkActivityChanged { .. }
         | MarmotAppEvent::ChatHistoryImportsChanged { .. }
+        | MarmotAppEvent::PendingPostLinkSenderWorkChanged { .. }
         | MarmotAppEvent::DeviceUnlinked { .. }
         | MarmotAppEvent::AccountError(_) => ChatListUpdateTrigger::SnapshotRefresh,
     }

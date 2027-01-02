@@ -15,8 +15,23 @@ Tier 1 approval gates, and verification reconciliation see [`../../AGENTS.md`](.
   (`owe_added_siblings_history`) before sending anything, never from another trigger. Whether the sibling asks for
   history and carries a history key is read at send time; a history that cannot be sent is forgotten. Record each
   delivery's chat and receiver by app event id before its send, so a withdrawal or a later terminal publish failure
-  (`history_delivery_failed`, from the retained failed-message bookkeeping) owes the history again; keep it owed
-  until every delivery reached a relay. Seal only the bundle's key and hash, to the receiver's history key, with
+  (`history_delivery_failed`, from the retained failed-message bookkeeping) owes the history again via
+  `storage_sqlite::SqliteAppStorage::owe_history_delivery_again_if_unexpired` unless its retention window has already
+  passed (in which case withdrawal or terminal failure forgets the expired owed row instead of restoring it, and
+  consumes the send mapping atomically, with Blossom retry backoff updated inside the same transaction); keep it owed until every delivery reached a relay. All history-delivery
+  expiry decisions (counting, send/upload pre-publish checks, per-carrier checks before each multi-bundle handoff in
+  `send_history_delivery`, withdrawal/failure re-owing, and maintenance cleanup) share `storage-sqlite`'s retention
+  helpers (`HISTORY_DELIVERY_RETENTION_SECS`, `history_delivery_is_expired`, `history_delivery_expires_at`).
+  Maintenance retention cleanup (`expire_history_deliveries_keeping_sends`) preserves `history_delivery_sends`
+  mappings for still-retrying, queued, or unacknowledged terminal-failure carriers until they settle. Terminal 0-ack
+  `kind:473` publish failures keep their durable `OutboundFanout` (`OutboundApplicationMessage::await_failure_projection`
+  / `FanoutRetirement::AwaitFailureProjection`) until `project_retained_bookkeeping` handles `history_delivery_failed`
+  and retires it via `acknowledge_failed_app_messages`, so a crash or storage error cannot drop a failed-send retry
+  across restart; pre-change persisted history fanouts missing `await_failure_projection` are upgraded in place via
+  `history_delivery_sends` during account open (scoped to device groups when `history_delivery_sends` is non-empty so
+  unreadable ordinary-chat fanouts preserve per-group quarantine, while propagating storage/write errors). Detached
+  `HistoryUpload` jobs check expiry/cancellation before each bundle upload (cancelling in-flight requests once expiry
+  is observed) and stay counted in `pending_post_link_sender_work` until cancelled or finished. Seal only the bundle's key and hash, to the receiver's history key, with
   `delivery_context` binding the purpose, both slots and the chat. Read a delivery only in the trusted device group,
   addressed to this device, from a sibling through `ensure_sent_by`, and refuse one that does not open rather than
   park it. Import through 4.2a's `import_history_bundle`, never another path; park a delivery whose chat this device

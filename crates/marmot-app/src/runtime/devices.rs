@@ -46,6 +46,35 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// Whether outbound post-link sender work is currently pending or in
+    /// flight on this device: owed sibling Welcomes (`kind:461`) or outbound
+    /// chat history deliveries (`history_deliveries_owed`, queued/unresolved
+    /// in-flight sends, or Blossom uploads). Host apps that pause maintenance
+    /// in the background should keep maintenance resumed while this returns
+    /// `true`, even after `LinkChatProgress.remaining` drops to `0`, subject
+    /// to a host-side time cap: this value can stay `true` for days while a
+    /// relay or Blossom server is unreachable, so hosts must bound how long
+    /// they stay awake for it. Always `false` while device groups are off or
+    /// no device group is trusted (except while an already-started detached
+    /// Blossom upload is still winding down).
+    /// Refresh on `PendingPostLinkSenderWorkChanged` (when device groups are
+    /// enabled, fires once each time the worker opens or reconnects and on
+    /// active/idle transitions; when device groups are disabled, no event is
+    /// emitted). Computing the answer reads local state without a network
+    /// round-trip, though a cold read before the account's worker is running
+    /// reconciles and starts the worker, activating its relay transport.
+    pub async fn pending_post_link_sender_work(&self, account_ref: &str) -> Result<bool, AppError> {
+        self.accounts
+            .read_from_state_where_held(
+                account_ref,
+                ReadClass::R2,
+                StateRead::DiagnosedLocal,
+                ReadState::pending_post_link_sender_work,
+                |respond| DeviceSyncCommand::PendingPostLinkSenderWork { respond }.into(),
+            )
+            .await
+    }
+
     /// Whether this device's KeyPackage refresh is overdue because its device
     /// group can't take the announcement that must come first. While it is,
     /// the device keeps its old KeyPackage in its slot, and after 30 days

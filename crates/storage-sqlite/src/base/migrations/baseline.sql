@@ -1237,7 +1237,7 @@ CREATE TABLE history_delivery_sends (
             group_id_hex TEXT NOT NULL,
             receiver_slot_hex TEXT NOT NULL,
             recorded_at INTEGER NOT NULL CHECK(recorded_at >= 0)
-        );
+        , owed_at INTEGER, owed_revision INTEGER);
 CREATE TABLE account_recovery_copies (
             group_id BLOB PRIMARY KEY CHECK (typeof(group_id) = 'blob' AND length(group_id) > 0),
             install_epoch INTEGER CHECK (install_epoch >= 0),

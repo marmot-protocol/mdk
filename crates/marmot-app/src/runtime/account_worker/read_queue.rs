@@ -1408,6 +1408,7 @@ host_reads!(
     DeviceSync => DeviceSyncCommand {
         StartedFresh,
         ChatHistoryImports,
+        PendingPostLinkSenderWork,
         LinkedDevices,
         UnrecognizedSignIns,
         RemovedDeviceLeftoverChats,

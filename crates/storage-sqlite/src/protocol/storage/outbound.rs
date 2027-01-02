@@ -597,6 +597,7 @@ mod tests {
                         source_epoch: EpochId(0),
                         retention: AppMessageRetentionDecision::new(100, 30),
                         gives_way: false,
+                        await_failure_projection: false,
                     })
                     .unwrap();
                 let json: serde_json::Value =
@@ -640,6 +641,7 @@ mod tests {
                 source_epoch: EpochId(7),
                 retention: AppMessageRetentionDecision::new(100, 30),
                 gives_way: false,
+                await_failure_projection: false,
             })
             .unwrap();
 
@@ -708,6 +710,34 @@ mod tests {
 
         assert_rejected(&attempting);
         assert_eq!(store.outbound_fanout(&mid(9)).unwrap(), Some(accepted));
+
+        // Pre-change application-message fanouts may monotonically upgrade
+        // `await_failure_projection` from `false` to `true`, preserving all
+        // existing state, while regression back to `false` is rejected.
+        let mut legacy_app = sample_fanout(10);
+        legacy_app
+            .set_application_message(OutboundApplicationMessage {
+                authority: None,
+                group_id: gid(1),
+                app_event_id: "legacy-history-event".into(),
+                source_epoch: EpochId(2),
+                retention: AppMessageRetentionDecision::new(100, 30),
+                gives_way: false,
+                await_failure_projection: false,
+            })
+            .unwrap();
+        legacy_app.mark_attempt_started(0).unwrap();
+        store.put_outbound_fanout(&legacy_app).unwrap();
+
+        let mut upgraded_app = legacy_app.clone();
+        assert!(upgraded_app.enable_await_failure_projection());
+        store.put_outbound_fanout(&upgraded_app).unwrap();
+        assert_eq!(
+            store.outbound_fanout(&mid(10)).unwrap(),
+            Some(upgraded_app.clone())
+        );
+        assert_rejected(&legacy_app);
+        assert_eq!(store.outbound_fanout(&mid(10)).unwrap(), Some(upgraded_app));
     }
 
     #[test]

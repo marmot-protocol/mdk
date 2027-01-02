@@ -1316,6 +1316,7 @@ where
                     retention,
                     authority,
                     gives_way,
+                    await_failure_projection,
                 } => {
                     let status = Box::pin(self.publish_one(
                         msg,
@@ -1327,6 +1328,7 @@ where
                             retention,
                             authority,
                             gives_way,
+                            await_failure_projection,
                         }),
                         output,
                         queue,

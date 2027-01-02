@@ -75,6 +75,11 @@ fn chat_history_imports_change_carries_only_its_account_and_frees_deeply() {
 }
 
 #[test]
+fn pending_post_link_sender_work_change_carries_only_its_account_and_frees_deeply() {
+    assert_account_event!(PendingPostLinkSenderWorkChanged, "ad", "alice");
+}
+
+#[test]
 fn recovery_status_change_carries_only_its_account_and_frees_deeply() {
     assert_account_event!(RecoveryStatusChanged, "af", "erin");
 }

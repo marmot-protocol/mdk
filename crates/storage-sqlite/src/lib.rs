@@ -124,8 +124,9 @@ pub use app::emoji_sets::{
     StoredInstalledEmojiSet,
 };
 pub use app::history_deliveries::{
-    HISTORY_DELIVERY_RETENTION_SECS, OwedHistoryDelivery, ParkedBundle, ParkedHistoryChat,
-    ParkedHistoryDelivery,
+    HISTORY_DELIVERY_RETENTION_SECS, HistoryDeliveryReoweOutcome, OwedHistoryDelivery,
+    ParkedBundle, ParkedHistoryChat, ParkedHistoryDelivery, history_delivery_expires_at,
+    history_delivery_is_expired,
 };
 pub use app::invite_plans::{
     ActiveInvitePlanSchedule, StoredInvitePlan, StoredInvitePlanBatch, StoredInvitePlanHoldReason,

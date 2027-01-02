@@ -1352,7 +1352,14 @@ async fn run_app_runtime_account_worker(
         // companion (e.g. `latest_history_imports`), which would block
         // shutdown behind a long search (mdk#5380).
         if !lifecycle.is_stopping() {
+            client.cancel_expired_or_invalid_active_history_upload();
             client.publish_read_state();
+            publish_published_pending_post_link_sender_work_change(
+                &mut client,
+                &events,
+                &account_id_hex,
+                &account_label,
+            );
         }
         // And announce every Welcome delivery notice it queued, whichever
         // path queued it: the startup pass, a command, a settled wave,
@@ -1648,6 +1655,12 @@ async fn run_app_runtime_account_worker(
         // spill into a plain delivery or pure wake arm (mdk#3805).
         if !lifecycle.is_stopping() {
             client.publish_pending_read_state();
+            publish_published_pending_post_link_sender_work_change(
+                &mut client,
+                &events,
+                &account_id_hex,
+                &account_label,
+            );
         }
         // Reconcile every schedule signal after all pre-select admission,
         // recovery-seam, post-join, and publication steps have finished,
@@ -1660,7 +1673,9 @@ async fn run_app_runtime_account_worker(
             TokioInstant::now(),
         );
         // A changes with no write when a time-bound answer in it expires: wake
-        // then, and the loop top publishes it (mdk#3273).
+        // then to publish it and announce any sender-work change (mdk#3273,
+        // mdk#5232); if another ready arm runs first, the loop-top and
+        // pre-select publish seams announce the change too.
         let read_state_deadline = client.read_state_deadline();
         let submission_woke = local_submission_wakeups.has_changed().unwrap_or(false);
         if submission_woke {
@@ -3174,6 +3189,7 @@ async fn run_app_runtime_account_worker(
                         let preserved_upload_holds = client.upload_holds.clone();
                         let preserved_requested_rotations =
                             std::mem::take(&mut client.requested_rotations);
+                        let preserved_active_history_upload = client.active_history_upload.take();
                         drop(client);
                         client = loop {
                             let reconnect_wait = shared.observer.performance().observe(RuntimeOp::WorkerReconnectWait);
@@ -3306,6 +3322,9 @@ async fn run_app_runtime_account_worker(
                                     reopened.upload_holds = preserved_upload_holds.clone();
                                     reopened.requested_rotations =
                                         preserved_requested_rotations.clone();
+                                    reopened.active_history_upload =
+                                        preserved_active_history_upload.clone();
+                                    reopened.cancel_expired_or_invalid_active_history_upload();
                                     #[cfg(any(test, feature = "app-performance-telemetry"))]
                                     install_storage_telemetry(&reopened, shared.observer.performance());
                                     reopened.runtime_telemetry = Some(shared.observer.performance().clone());
@@ -4141,6 +4160,14 @@ async fn run_app_runtime_account_worker(
                     client.wall_now_seconds(),
                     TokioInstant::now(),
                 );
+                if !schedule.due(schedule::Job::SessionMaintenance, now, now_wall) {
+                    publish_device_group_changes(
+                        &mut client,
+                        &events,
+                        &account_id_hex,
+                        &account_label,
+                    );
+                }
             }
             if schedule.due(schedule::Job::RatchetTreeFetch, now, now_wall) {
                 let step = telemetry.observe(RuntimeOp::WorkerMaintenanceRatchetTreeFetch);
@@ -5452,6 +5479,7 @@ async fn finish_periodic_maintenance(
             schedule_pending_convergence_groups(scheduled_convergence, client);
         }
         Err(err) => {
+            publish_device_group_changes(client, events, account_id_hex, account_label);
             publish.failure(client, "scheduled maintenance failed", &err);
         }
     }
@@ -6859,6 +6887,20 @@ async fn handle_startup_hydration_command(
                 observer,
                 respond,
             );
+        }
+        AccountWorkerCommand::DeviceSync(cmd)
+            if matches!(
+                cmd.as_ref(),
+                DeviceSyncCommand::PendingPostLinkSenderWork { .. }
+            ) =>
+        {
+            let DeviceSyncCommand::PendingPostLinkSenderWork { mut respond } = *cmd else {
+                unreachable!("checked above");
+            };
+            respond.dispatched();
+            let storage_permit = shared.observer.product().permit();
+            let result = client.pending_post_link_sender_work();
+            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
         }
         AccountWorkerCommand::Push(cmd)
             if matches!(cmd.as_ref(), PushCommand::GroupPushDebugInfo { .. }) =>
@@ -8361,6 +8403,26 @@ fn acknowledge_from_published(
     command: AccountWorkerCommand,
     published: Option<&watch::Receiver<Arc<crate::client::read_state::ReadState>>>,
 ) -> Option<AccountWorkerCommand> {
+    if let AccountWorkerCommand::DeviceSync(cmd) = command {
+        let ready_answer = match cmd.as_ref() {
+            DeviceSyncCommand::PendingPostLinkSenderWork { .. } => published
+                .map(|published| Arc::clone(&published.borrow()))
+                .filter(|state| state.version > 0)
+                .and_then(|state| match state.pending_post_link_sender_work() {
+                    Some(Ok(has_pending)) => Some(has_pending),
+                    _ => None,
+                }),
+            _ => None,
+        };
+        let Some(has_pending) = ready_answer else {
+            return Some(AccountWorkerCommand::DeviceSync(cmd));
+        };
+        let DeviceSyncCommand::PendingPostLinkSenderWork { respond } = *cmd else {
+            unreachable!("checked above");
+        };
+        let _ = respond.send_from_published(|| Ok(has_pending));
+        return None;
+    }
     let AccountWorkerCommand::Group(cmd) = command else {
         return Some(command);
     };
@@ -10716,6 +10778,30 @@ fn publish_settled_recovery_copies(client: &mut AppClient, publish: WorkerEvents
     }
 }
 
+/// Emit `PendingPostLinkSenderWorkChanged` whenever the most recently
+/// published `ReadState` moved `pending_post_link_sender_work` with a valid,
+/// wall-clock-current answer (for example on wall-clock expiry or settled
+/// fanout, even while an unrelated account read is unsettled), independent of
+/// which `select!` arm triggered the turn. Strictly O(1) with zero storage
+/// reads.
+fn publish_published_pending_post_link_sender_work_change(
+    client: &mut AppClient,
+    events: &RuntimeEventSender,
+    account_id_hex: &str,
+    account_label: &str,
+) {
+    if client.take_published_pending_post_link_sender_work_changed() {
+        let _ = emit(
+            Emit::Unpublished(Unpublished::ReadStateJustPublished),
+            events,
+            MarmotAppEvent::PendingPostLinkSenderWorkChanged {
+                account_id_hex: account_id_hex.to_owned(),
+                account_label: account_label.to_owned(),
+            },
+        );
+    }
+}
+
 /// One `LinkedDevicesChanged` for a hidden device-group event or a change of
 /// device-group trust since the last call, or a completed deferred device-name
 /// refresh, after giving storage the roster's device names again; one
@@ -10724,16 +10810,19 @@ fn publish_settled_recovery_copies(client: &mut AppClient, publish: WorkerEvents
 /// `DeviceLinkChanged` for a change in linking a new device; one
 /// `DeviceLinkActivityChanged` for a change in incoming link activity not
 /// already announced; one `ChatHistoryImportsChanged` for a change in chat
-/// history from another device; and one `PendingExternalTreeInvitesChanged`
-/// when the consent-pending external ratchet-tree invite list changed. Both the
-/// account-level seam and the applied-summary seam drain them, so startup,
-/// reconnect, maintenance and every command and delivery announce them.
+/// history from another device; one `PendingPostLinkSenderWorkChanged` when
+/// outbound post-link sender work changed; and one
+/// `PendingExternalTreeInvitesChanged` when the consent-pending external
+/// ratchet-tree invite list changed. Both the account-level seam and the
+/// applied-summary seam drain them, so startup, reconnect, maintenance and
+/// every command and delivery announce them.
 pub(crate) fn publish_device_group_changes(
     client: &mut AppClient,
     events: &RuntimeEventSender,
     account_id_hex: &str,
     account_label: &str,
 ) {
+    client.cancel_expired_or_invalid_active_history_upload();
     client.publish_backup_restore_availability();
     client.refresh_device_labels(client.linked_devices_changed);
     if client.take_linked_devices_changed() {
@@ -10772,6 +10861,16 @@ pub(crate) fn publish_device_group_changes(
             Emit::Quiescent(client),
             events,
             MarmotAppEvent::ChatHistoryImportsChanged {
+                account_id_hex: account_id_hex.to_owned(),
+                account_label: account_label.to_owned(),
+            },
+        );
+    }
+    if client.take_pending_post_link_sender_work_changed() {
+        let _ = emit(
+            Emit::Quiescent(client),
+            events,
+            MarmotAppEvent::PendingPostLinkSenderWorkChanged {
                 account_id_hex: account_id_hex.to_owned(),
                 account_label: account_label.to_owned(),
             },
@@ -11149,6 +11248,10 @@ pub(crate) enum Unpublished {
     /// A reconnect dropping its client: A was just published without that
     /// client's incoming link activity, and with no other change.
     LinkActivityWithdrawn,
+    /// `publish_read_state()` just ran on the immediately preceding statement;
+    /// emitting against that published version avoids re-running unrelated
+    /// failing account reads.
+    ReadStateJustPublished,
 }
 
 /// Send one host event from the account worker, publishing A first at a

@@ -1907,6 +1907,8 @@ impl<S: StorageProvider> Engine<S> {
             retention,
             authority,
             gives_way: cgka_traits::push_notifications::is_push_gossip_kind(app_event.kind),
+            await_failure_projection: app_event.kind
+                == cgka_traits::MARMOT_APP_EVENT_KIND_HISTORY_DELIVERY,
         })
     }
 }

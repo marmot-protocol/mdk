@@ -44,6 +44,9 @@ impl AppMessageRetentionDecision {
 
 /// Nostr `kind` values used as Marmot inner app events.
 pub const MARMOT_APP_EVENT_KIND_DELETE: u64 = 5;
+/// Sealed chat history delivery sent between linked sibling devices in the
+/// device group (`mdk#2628` 4.2b/4.2c).
+pub const MARMOT_APP_EVENT_KIND_HISTORY_DELIVERY: u64 = 473;
 pub const MARMOT_APP_EVENT_KIND_REPORT: u64 = 1984;
 /// NIP-32 labels dismissing content reports in the Marmot review namespace.
 pub const MARMOT_APP_EVENT_KIND_REVIEW: u64 = 1985;

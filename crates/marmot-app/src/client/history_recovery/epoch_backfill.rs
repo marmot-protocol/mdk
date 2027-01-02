@@ -487,8 +487,13 @@ impl AppClient {
             if result.is_ok() && before != after {
                 // Writing or replacing an epoch-gap row can change
                 // `epoch_gap_hold_ends()` and therefore when session
-                // maintenance is next due (mdk#5328).
+                // maintenance is next due (mdk#5328), and can affect a
+                // `Standing::Replaced` device-group settings hold read by
+                // `pending_post_link_sender_work` (mdk#5232).
                 self.maintenance_due_dirty_from_client = true;
+                if self.is_device_group(group_id).unwrap_or(true) {
+                    self.mark_read_state_dirty();
+                }
             }
             if before != after
                 || buffered_before
@@ -591,6 +596,13 @@ impl AppClient {
         self.arm_epoch_gap_recovery(&arms)?;
         if !arms.is_empty() {
             self.maintenance_due_dirty_from_client = true;
+            if arms.iter().any(|arm| {
+                hex::decode(&arm.group_id_hex)
+                    .map(GroupId::new)
+                    .is_ok_and(|gid| self.is_device_group(&gid).unwrap_or(true))
+            }) {
+                self.mark_read_state_dirty();
+            }
         }
         self.history_recovery.clear_buffered_epoch_gap_arms();
         for arm in arms {
@@ -665,6 +677,9 @@ impl AppClient {
                 if changed {
                     self.mark_recovery_status_changed(group_id);
                     self.maintenance_due_dirty_from_client = true;
+                    if self.is_device_group(group_id).unwrap_or(true) {
+                        self.mark_read_state_dirty();
+                    }
                 }
                 true
             }
@@ -954,8 +969,13 @@ impl AppClient {
             }])?;
         // Clearing (or replacing via `seed_group_stall_from_rows` above) the
         // epoch-gap row can change `epoch_gap_hold_ends()` after a `Debt` turn
-        // queued this handoff without writing a notice (mdk#5328).
+        // queued this handoff without writing a notice (mdk#5328), and can
+        // release a `Standing::Replaced` device-group settings hold read by
+        // `pending_post_link_sender_work` (mdk#5232).
         self.maintenance_due_dirty_from_client = true;
+        if self.is_device_group(group).unwrap_or(true) {
+            self.mark_read_state_dirty();
+        }
         self.history_recovery
             .state
             .pending_epoch_handoffs

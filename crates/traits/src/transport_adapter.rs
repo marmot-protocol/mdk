@@ -502,6 +502,12 @@ pub struct OutboundApplicationMessage {
     /// back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gives_way: bool,
+    /// Terminal 0-ack publication failure must keep its durable fanout until
+    /// the app explicitly acknowledges handling the failure, so a crash or
+    /// storage error before app retry bookkeeping commits remains replayable
+    /// across restarts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub await_failure_projection: bool,
 }
 
 fn record_once<T: PartialEq<U>, U: Into<T>>(
@@ -682,6 +688,21 @@ impl OutboundFanout {
             "application-message fanout context changed",
         )
         .map(|_| ())
+    }
+
+    /// Upgrade a pre-change persisted application-message fanout so terminal
+    /// 0-ack failure retains the durable record until the app acknowledges
+    /// handling it. Returns whether `await_failure_projection` transitioned
+    /// from `false` to `true`.
+    pub fn enable_await_failure_projection(&mut self) -> bool {
+        let Some(message) = self.application_message.as_mut() else {
+            return false;
+        };
+        if message.await_failure_projection {
+            return false;
+        }
+        message.await_failure_projection = true;
+        true
     }
 
     /// Record the queued intent this fanout's event was drained from
@@ -1548,9 +1569,42 @@ impl OutboundFanout {
     /// so a stale callback or regenerated request cannot reopen terminal state
     /// or silently substitute a new route.
     pub fn validate_successor_of(&self, previous: &Self) -> Result<(), TransportAdapterError> {
+        let application_message_advances =
+            match (&previous.application_message, &self.application_message) {
+                (None, None) => true,
+                (
+                    Some(OutboundApplicationMessage {
+                        group_id: prior_group_id,
+                        app_event_id: prior_app_event_id,
+                        source_epoch: prior_source_epoch,
+                        retention: prior_retention,
+                        authority: prior_authority,
+                        gives_way: prior_gives_way,
+                        await_failure_projection: prior_await_failure_projection,
+                    }),
+                    Some(OutboundApplicationMessage {
+                        group_id,
+                        app_event_id,
+                        source_epoch,
+                        retention,
+                        authority,
+                        gives_way,
+                        await_failure_projection,
+                    }),
+                ) => {
+                    prior_group_id == group_id
+                        && prior_app_event_id == app_event_id
+                        && prior_source_epoch == source_epoch
+                        && prior_retention == retention
+                        && prior_authority == authority
+                        && prior_gives_way == gives_way
+                        && (!*prior_await_failure_projection || *await_failure_projection)
+                }
+                _ => false,
+            };
         let immutable_matches = self.request == previous.request
             && self.group_id == previous.group_id
-            && self.application_message == previous.application_message
+            && application_message_advances
             && self.pending_origin_message_id == previous.pending_origin_message_id
             && self.queued_intent_id == previous.queued_intent_id
             && self.host_change_kind == previous.host_change_kind
@@ -2816,6 +2870,7 @@ mod tests {
             source_epoch: EpochId(7),
             retention: AppMessageRetentionDecision::new(100, 30),
             gives_way: true,
+            await_failure_projection: false,
         }
     }
 
@@ -4031,21 +4086,38 @@ mod tests {
     #[test]
     fn frozen_fanout_round_trip_preserves_application_message_context() {
         let mut fanout = OutboundFanout::stage(fanout_request(), None, None, 55).unwrap();
-        let application = application();
+        let application = OutboundApplicationMessage {
+            await_failure_projection: true,
+            ..application()
+        };
         fanout.set_application_message(application.clone()).unwrap();
 
         let encoded = serde_json::to_vec(&fanout).unwrap();
         let restored: OutboundFanout = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(restored.application_message(), Some(&application));
 
-        // A record stored before the mark existed gives way to nothing.
+        // A record stored before the marks existed defaults both flags to false.
         let mut unmarked = serde_json::to_value(&fanout).unwrap();
-        unmarked["application_message"]
-            .as_object_mut()
-            .unwrap()
-            .remove("gives_way");
+        let unmarked_app = unmarked["application_message"].as_object_mut().unwrap();
+        unmarked_app.remove("gives_way");
+        unmarked_app.remove("await_failure_projection");
         let unmarked: OutboundFanout = serde_json::from_value(unmarked).unwrap();
         assert!(restored.gives_way() && !unmarked.gives_way());
+        assert!(
+            restored
+                .application_message()
+                .is_some_and(|message| message.await_failure_projection)
+                && !unmarked
+                    .application_message()
+                    .is_some_and(|message| message.await_failure_projection)
+        );
+        // Upgrading `await_failure_projection` from `false` to `true` is
+        // monotonic; regressing it back to `false` is rejected.
+        let mut upgraded = unmarked.clone();
+        assert!(upgraded.enable_await_failure_projection());
+        assert!(!upgraded.enable_await_failure_projection());
+        upgraded.validate_successor_of(&unmarked).unwrap();
+        assert!(unmarked.validate_successor_of(&upgraded).is_err());
 
         let mut legacy = serde_json::to_value(fanout).unwrap();
         legacy

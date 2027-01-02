@@ -1253,6 +1253,14 @@ link (`new_device`) and the prompts for sign-ins this device can link (`prompts`
   roster (`AddedElsewhere`) is omitted unless this device has attempt-level evidence about it (it already ended, was
   superseded as `CancelledElsewhere`, or arrived for a slot already listed in the roster such as a move request); a
   `Pending` entry can therefore disappear once another device adds the new device.
+- On an approving device, `pending_post_link_sender_work` returns whether outbound post-link sender work is still
+  pending or in flight (owed `kind:461` sibling Welcomes or outbound `history_deliveries_owed`, queued or unresolved
+  in-flight history sends, or Blossom uploads). Host apps that pause maintenance in the background should keep
+  maintenance resumed while this returns `true`, even after `LinkChatProgress.remaining` drops to `0`, subject to a
+  host-side time cap (the value can stay `true` for days while a relay or Blossom server is unreachable, so hosts must
+  bound how long they stay awake for it), and re-check on
+  `MarmotAppEvent::PendingPostLinkSenderWorkChanged` (when device groups are enabled, fires once each time the worker
+  opens or reconnects and on active/idle transitions; when device groups are disabled, no event is emitted).
 
 Starting that same linking flow while this device already trusts a device group moves only this device. The snapshot's
 `moves` distinguishes WaitingForWelcome, Joining and Made: the old trust remains until the destination's first selected

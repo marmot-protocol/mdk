@@ -905,6 +905,32 @@ without starting a worker, requesting signing, advancing pairing, or sending
 anything. It reports observations retained by the worker. The list can change
 or disappear when the worker restarts or reconnects.
 
+### `Marmot::pending_post_link_sender_work`
+
+**Current.**
+
+Return `true` while outbound post-link sender work is pending or in flight on
+this device — owed sibling Welcomes (`kind:461`) awaiting send or relay
+delivery confirmation, or outbound chat history deliveries
+(`history_deliveries_owed`, queued or unresolved in-flight sends, or Blossom
+uploads) awaiting delivery — and `false` once all such work settles.
+Host apps that pause MDK maintenance in the background for battery life should
+keep maintenance resumed while this returns `true`, even after
+`LinkChatProgressFfi.remaining` drops to `0`, so owed sibling Welcomes and
+Blossom history uploads finish instead of stalling. This value can stay `true`
+for days while a relay or Blossom server is unreachable, so hosts must cap how
+long they stay awake for it. Always `false` while
+device groups are off or no device group is trusted (except while an
+already-started detached Blossom upload is still winding down). Refresh on
+`MarmotEventFfi::PendingPostLinkSenderWorkChanged`, which when device groups
+are enabled fires once each time the account's worker opens or reconnects
+(whatever the answer) and on active/idle transitions, clearing once all owed
+Welcomes and history deliveries settle; when device groups are disabled, no
+event is emitted. Computing the answer reads local state only and performs no
+network round-trip, though on a cold read where the account's worker is not yet
+running, acquiring the worker lane reconciles and starts the account worker,
+which activates its relay transport.
+
 ### `Marmot::device_link_snapshot`
 
 **Current.**

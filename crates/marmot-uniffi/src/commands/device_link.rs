@@ -162,4 +162,31 @@ impl Marmot {
             .await?
             .map(convert_vec))
     }
+
+    /// Whether outbound post-link sender work is currently pending or in
+    /// flight on this device: owed sibling Welcomes (`kind:461`) or outbound
+    /// chat history deliveries (unsent, queued/unresolved in-flight sends, or
+    /// Blossom uploads). Host apps that pause maintenance in the background
+    /// should keep maintenance resumed while this returns `true`, even after
+    /// `LinkChatProgressFfi.remaining` drops to `0`, subject to a host-side
+    /// time cap: this value can stay `true` for days while a relay or Blossom
+    /// server is unreachable, so hosts must bound how long they stay awake
+    /// for it. Always `false` while device groups are off or no device group
+    /// is trusted (except while an already-started detached Blossom upload is
+    /// still winding down). Refresh on
+    /// `PendingPostLinkSenderWorkChanged` (when device groups are enabled,
+    /// fires once each time the worker opens or reconnects and on active/idle
+    /// transitions; when device groups are disabled, no event is emitted). The
+    /// answer itself is read from local state without a network round-trip,
+    /// though a cold read before the account's worker is running starts the
+    /// worker and activates its relay transport.
+    pub async fn pending_post_link_sender_work(
+        &self,
+        account_ref: String,
+    ) -> Result<bool, MarmotKitError> {
+        Ok(self
+            .runtime
+            .pending_post_link_sender_work(&account_ref)
+            .await?)
+    }
 }

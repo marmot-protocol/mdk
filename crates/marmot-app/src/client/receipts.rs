@@ -52,6 +52,14 @@ impl AppClient {
         storage: &SqliteAccountStorage,
     ) -> Result<HashSet<String>, AppError> {
         let released = storage.consume_released_transport_receipts()?;
+        if !released.is_empty() {
+            // Releasing transport receipts can arm or reopen
+            // `account_recovery_epoch_gaps` rows, affecting maintenance due
+            // timing and any `Standing::Replaced` device-group settings hold
+            // read by `pending_post_link_sender_work` (mdk#5232).
+            self.maintenance_due_dirty_from_client = true;
+            self.mark_read_state_dirty();
+        }
         self.history_recovery
             .note_released_receipts(!released.is_empty());
         if !self.history_recovery.released_backfill_reload_pending() {

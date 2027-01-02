@@ -1416,6 +1416,16 @@ pub struct AppClient {
     pub(crate) history_imports_inputs: Option<(u64, u64)>,
     /// The chat history imports last announced.
     pub(crate) listed_history_imports: Vec<history_imports::ChatHistoryImport>,
+    /// The client just opened, so the device-group seams announce
+    /// `PendingPostLinkSenderWorkChanged` once whatever the answer.
+    pub(crate) pending_post_link_sender_work_changed: bool,
+    /// The outbound post-link sender work boolean last announced.
+    pub(crate) last_pending_post_link_sender_work: Option<bool>,
+    /// Currently running detached Blossom history upload, if any, so expiry
+    /// can cancel it before starting another bundle and keep it counted until
+    /// it stops. Stored behind `Arc` so relay reconnect preserves ownership
+    /// across client replacement retries.
+    pub(crate) active_history_upload: Option<Arc<history_delivery::ActiveHistoryUpload>>,
     /// The device group removed this device after its link was made, and the
     /// account is marked unlinked (mdk#2628 D67). The account worker stops at
     /// its next turn and asks the runtime to deactivate the account.
@@ -9130,6 +9140,26 @@ impl AppClient {
         Ok(self
             .epoch_gap_open_since(group_id, epoch)?
             .is_some_and(|since| self_update_waits_for_epoch_gap(since, now_ms)))
+    }
+
+    /// Wall-clock second at which `group_id`'s active epoch-gap self-update
+    /// hold expires, or `None` when `group_id` is not currently held. Checks
+    /// only `group_id` (which must already be hydrated) without reading any
+    /// other group's hydration state.
+    pub(crate) fn epoch_gap_hold_until_for_group(
+        &self,
+        group_id: &GroupId,
+        now_ms: u64,
+    ) -> Result<Option<cgka_traits::Timestamp>, AppError> {
+        let epoch = self.runtime.group_record(group_id)?.epoch;
+        let Some(since) = self.epoch_gap_open_since(group_id, epoch)? else {
+            return Ok(None);
+        };
+        if !self_update_waits_for_epoch_gap(since, now_ms) {
+            return Ok(None);
+        }
+        let expiry_ms = since.saturating_add(EPOCH_GAP_SELF_UPDATE_HOLD_MS);
+        Ok(Some(cgka_traits::Timestamp(expiry_ms.div_ceil(1_000))))
     }
 
     /// Every group currently held by the same bounded epoch-gap predicate.

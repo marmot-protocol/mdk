@@ -1598,7 +1598,7 @@ impl AppClient {
         Ok(())
     }
 
-    fn sendable_sibling_welcome(
+    pub(super) fn sendable_sibling_welcome(
         owed: &marmot_session::OwedSiblingWelcome,
         exchange: &Exchange,
         excluded: &std::collections::HashSet<DeviceSlotId>,
