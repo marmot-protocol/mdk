@@ -1344,11 +1344,15 @@ mod pq_suite_selection {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pq_same_account_disjoint_devices_refuses_instead_of_dropping_classical_device() {
+    async fn pq_account_with_disjoint_devices_is_invited_with_the_covered_device() {
         let alice_dir = tempfile::tempdir().unwrap();
         let bob_dir = tempfile::tempdir().unwrap();
-        let alice = AccountHome::open(alice_dir.path())
+        let carol_dir = tempfile::tempdir().unwrap();
+        AccountHome::open(alice_dir.path())
             .create_account("alice")
+            .unwrap();
+        let carol = AccountHome::open(carol_dir.path())
+            .create_account("carol")
             .unwrap();
         let bob_home = AccountHome::open(bob_dir.path());
         let bob = bob_home.create_account("bob").unwrap();
@@ -1368,20 +1372,19 @@ mod pq_suite_selection {
             .import_account("bob", &bob_keys.secret_key().to_secret_hex())
             .unwrap();
         let bob_d2_app = test_app(&bob_d2_dir, &relay, classical_config());
+        let carol_app = test_app(&carol_dir, &relay, dual_config());
         remember_test_member_inbox(&alice_app, &bob.account_id_hex, RELAY);
+        remember_test_member_inbox(&alice_app, &carol.account_id_hex, RELAY);
+        let mut carol_c = published_client(&carol_app, "carol").await;
 
-        let d1_kp = bob_d1_app
-            .client("bob")
-            .await
-            .unwrap()
+        let mut bob_d1 = bob_d1_app.client("bob").await.unwrap();
+        let mut bob_d2 = bob_d2_app.client("bob").await.unwrap();
+        let d1_kp = bob_d1
             .runtime
             .session_mut()
             .fresh_key_package_for_ciphersuite(PQ_128_ID)
             .unwrap();
-        let d2_kp = bob_d2_app
-            .client("bob")
-            .await
-            .unwrap()
+        let d2_kp = bob_d2
             .runtime
             .session_mut()
             .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
@@ -1415,40 +1418,34 @@ mod pq_suite_selection {
         );
         publish_signed_inbox_lists(&bob_keys, &relay, RELAY);
 
-        let mut alice_c = alice_app.client("alice").await.unwrap();
-        assert!(
-            alice_c
-                .create_group_with_options(
-                    "disjoint bob atomic",
-                    &[&bob.account_id_hex],
-                    crate::AppCreateGroupOptions {
-                        member_resolution: MemberResolutionPolicy::Atomic,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .is_err(),
-            "atomic create_group_with_options must fail rather than silently dropping Bob's 0x0001 device"
-        );
-        let partial = alice_c
+        let mut alice = alice_app.client("alice").await.unwrap();
+        let created = alice
             .create_group_with_options(
-                "disjoint bob partial",
-                &[&bob.account_id_hex],
+                "disjoint bob",
+                &[&bob.account_id_hex, &carol.account_id_hex],
                 crate::AppCreateGroupOptions {
-                    member_resolution: MemberResolutionPolicy::Partial,
+                    member_resolution: MemberResolutionPolicy::Atomic,
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
+        for outcome in &created.member_outcomes {
+            assert_eq!(outcome.status, MemberResolutionStatus::Selected);
+            assert_eq!(outcome.selected_device_count, 1);
+        }
+        let gid = created.operation.expect("group created");
+        assert_suite(&alice, &gid, PQ_128_ID);
+
+        for member in [&mut bob_d1, &mut carol_c] {
+            deliver_to(member, &relay).await;
+            let _ = member.drive_ratchet_tree_fetches_for_test().await;
+            assert_suite(member, &gid, PQ_128_ID);
+        }
+        deliver_to(&mut bob_d2, &relay).await;
         assert!(
-            partial.operation.is_none(),
-            "partial create_group must not form a group that silently omits a reachable device; account={}",
-            alice.account_id_hex
-        );
-        assert_eq!(
-            partial.member_outcomes[0].status,
-            MemberResolutionStatus::IncompatibleKeyPackage
+            bob_d2.runtime.group_ciphersuite_id(&gid).is_err(),
+            "the device the suite does not cover is left out"
         );
     }
 

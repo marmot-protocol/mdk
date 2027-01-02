@@ -18,7 +18,9 @@ MDK that host is [`marmot-app`](../marmot-app), which re-exports the directory's
   cancellable; paged reads use that account's encrypted cache plus shared per-slot replacement metadata.
 - **Member KeyPackage resolution.** Resolving a whole roster before a group create or invite: canonical ids, relay
   discovery, and every valid, fresh KeyPackage of each account (one per device, at most 20), skipping those the
-  account asked to delete, with bounded recovery when the first relays don't answer.
+  account asked to delete, with bounded recovery when the first relays don't answer. A new group uses one ciphersuite:
+  one that covers every device if there is one, otherwise one that reaches every account, leaving out devices without
+  a usable KeyPackage in it. An account no common suite reaches is not selected.
 - **Search.** Streaming web-of-trust search with optional Open Ranking discovery, and network-free search over cached
   data. Cached search filters public fields in SQL, resolves the newest profiles across stores, and ranks matches
   before decoding at most the requested limit of profiles (10,000 maximum). Unicode lowercase matching treats
