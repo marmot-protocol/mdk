@@ -2693,59 +2693,77 @@ async fn store_events_at(database: &MemoryDatabase, timestamps: impl IntoIterato
     }
 }
 
-/// A change of routes repacks the family it touches in full, here every
-/// route on the one relay and floor: the new batches go out and then the
-/// ones they replace close. A left group leaves the filters at once, and the
-/// batch count stays the packed count however routes change.
+/// A change of routes preserves untouched full and settled batches on joins
+/// when spare REQ capacity allows (#5271), compacts excess partial batches
+/// when needed, removes left routes from live filters at once, and keeps the
+/// batch count packed across joins and leaves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_group_sync_repacks_its_family_in_full() {
     let fx = Fixture::new(LimitConfig::default()).await;
     let url = fx.limit.url();
     let all = groups(GROUP_BATCH_ROUTES + 10, &url);
     fx.activate_groups(&url, all.clone()).await;
-    let mut stats = fx.wait_quiet().await;
+    let stats = fx.wait_quiet().await;
     assert_eq!(stats.active_now(), live_reqs(all.len()));
-    let mut step = async |label: &str, desired: Vec<TransportGroupSubscription>| {
-        let before = stats.clone();
-        let count = desired.len();
-        fx.sync_groups(desired).await;
-        let after = fx.wait_quiet().await;
-        let replaced = before.active_now() - 1;
-        assert_eq!(
-            after.total_reqs - before.total_reqs,
-            live_reqs(count) - 1,
-            "{label}: the packed batches go out"
-        );
-        assert_eq!(
-            after.closes - before.closes,
-            replaced,
-            "{label}: the old ones close"
-        );
-        assert_eq!(after.active_now(), live_reqs(count), "{label}");
-        assert_eq!(after.rejections_total(), 0, "{label}");
-        stats = after;
-    };
 
+    // Joining one group preserves both the full 50-route batch and the settled
+    // 10-route partial batch, opening only one standalone batch REQ.
     let joined = groups(GROUP_BATCH_ROUTES + 11, &url);
-    step("join", joined.clone()).await;
+    fx.sync_groups(joined.clone()).await;
+    let after_join = fx.wait_quiet().await;
+    assert_eq!(
+        after_join.total_reqs - stats.total_reqs,
+        1,
+        "join: only the new route's batch goes out"
+    );
+    assert_eq!(
+        after_join.closes - stats.closes,
+        0,
+        "join: established batches stay live"
+    );
+    assert_eq!(after_join.active_now(), live_reqs(all.len()) + 1);
+    assert_eq!(after_join.rejections_total(), 0);
+
+    // Leaving route 0 replaces the 50-route batch (49 surviving routes) and
+    // compacts the 1-route tail into a full 50-route batch while leaving the
+    // 10-route batch untouched.
     let mut left = joined;
     left.remove(0);
-    step("leave", left.clone()).await;
+    fx.sync_groups(left.clone()).await;
+    let after_leave = fx.wait_quiet().await;
+    assert_eq!(
+        after_leave.total_reqs - after_join.total_reqs,
+        1,
+        "leave: replaces only the dirty batch compacted with the 1-route tail"
+    );
+    assert_eq!(
+        after_leave.closes - after_join.closes,
+        2,
+        "leave: closes the dirty 50-route batch and the compacted 1-route tail"
+    );
+    assert_eq!(after_leave.active_now(), live_reqs(left.len()));
+    assert_eq!(after_leave.rejections_total(), 0);
+
+    // Leaving a batch's worth drops the left routes at once and repacks cleanly.
     let remaining = left.split_off(GROUP_BATCH_ROUTES);
-    step("leave a batch's worth", remaining.clone()).await;
+    fx.sync_groups(remaining.clone()).await;
+    let after_batch_leave = fx.wait_quiet().await;
+    assert_eq!(after_batch_leave.active_now(), live_reqs(remaining.len()));
+    assert_eq!(after_batch_leave.rejections_total(), 0);
+
     // Unchanged routes repack nothing.
     let unchanged = fx.limit.stats();
     fx.sync_groups(remaining).await;
     let after = fx.wait_quiet().await;
     assert_eq!(after.total_reqs, unchanged.total_reqs);
+    assert_eq!(after.closes, unchanged.closes);
     fx.shutdown().await;
 }
 
-/// A group sync re-sends only the family it changes, so during the repack a
-/// relay holds the live REQs plus that family's new batches alone. Joining
-/// a current group re-sends the current routes' two batches, and the two
-/// batches of retained routes at their own floor on the same relay stay
-/// live as they are, replay complete or not.
+/// A group sync leaves unrelated families untouched AND preserves established
+/// batches within the changed family on joins when spare REQ capacity allows
+/// (#5271): joining a current group opens only 1 new REQ for the joined route,
+/// keeping both retained batches and both established current batches live.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_group_sync_resends_only_the_changed_family() {
     const ROUTES: usize = GROUP_BATCH_ROUTES + 10;
@@ -2798,18 +2816,18 @@ async fn a_group_sync_resends_only_the_changed_family() {
         .await
         .unwrap();
     let after = fx.wait_quiet().await;
-    eprintln!("[h] one family re-sent {}", after.summary());
+    eprintln!("[h] one family join preserved {}", after.summary());
     assert_eq!(
         after.total_reqs - before.total_reqs,
-        FAMILY_BATCHES,
-        "only the current family's batches go out"
+        1,
+        "only the newly joined route's batch goes out"
     );
     assert_eq!(
         after.closes - before.closes,
-        FAMILY_BATCHES,
-        "and only its old batches close"
+        0,
+        "no established retained or current batch closes"
     );
-    assert_eq!(after.active_now(), live);
+    assert_eq!(after.active_now(), live + 1);
     let relay = fx.sdk.client().relay(url.as_str()).await.unwrap().unwrap();
     let subscriptions = relay.subscriptions().await;
     assert!(retained_ids.iter().all(|id| subscriptions.contains_key(id)));
@@ -2824,16 +2842,16 @@ async fn a_group_sync_resends_only_the_changed_family() {
     assert!(delivery.group_id_hint == Some(group_id(ROUTES)));
     assert!(delivery.message.id.as_slice() == event.id.as_bytes());
     assert!(
-        after.peak_active() <= live + FAMILY_BATCHES,
-        "the repack holds the changed family's batches twice, no other"
+        after.peak_active() <= live + 1,
+        "preserving established batches adds at most one REQ"
     );
     assert_eq!(after.rejections_total(), 0);
     fx.shutdown().await;
 }
 
 /// Groups joined one sync at a time stay packed: 199 joins on top of an
-/// inbox hold the same few REQs one activation of 199 groups would, far
-/// from the relay's limit. Each repack briefly holds both packings.
+/// inbox hold the packed batch count (at most one spare partial batch), far
+/// from the relay's limit. Each compaction briefly holds the replacement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn groups_joined_one_at_a_time_stay_packed() {
     const G: usize = 199;
@@ -2845,7 +2863,13 @@ async fn groups_joined_one_at_a_time_stay_packed() {
     }
     let stats = fx.wait_quiet().await;
     eprintln!("[b] joined one at a time G={G} {}", stats.summary());
-    assert_eq!(stats.active_now(), live_reqs(G));
+    assert!(
+        (live_reqs(G)..=live_reqs(G) + 1).contains(&stats.active_now()),
+        "active_now={} expected in {}..={}",
+        stats.active_now(),
+        live_reqs(G),
+        live_reqs(G) + 1
+    );
     assert!(stats.peak_active() <= 1 + 2 * G.div_ceil(GROUP_BATCH_ROUTES));
     assert_eq!(stats.rejections_total(), 0);
     fx.shutdown().await;
@@ -2986,6 +3010,1628 @@ async fn prompt_relay_refusals_fail_in_round_trips() {
             .iter()
             .all(|pass| (30..250).contains(&pass.elapsed.as_millis())),
         "{full_socket:?}"
+    );
+    fx.shutdown().await;
+}
+
+fn group_event_at(keys: &Keys, group_idx: usize, body: String, timestamp: u64) -> Event {
+    EventBuilder::new(Kind::MlsGroupMessage, body)
+        .tags([Tag::custom("h", [hex::encode(route(group_idx))])])
+        .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(timestamp))
+        .finalize(keys)
+        .unwrap()
+}
+
+fn established_group_routes(
+    count: usize,
+    url: &str,
+    floor: u64,
+) -> Vec<TransportGroupSubscription> {
+    (0..count)
+        .map(|index| TransportGroupSubscription {
+            group_id: group_id(index),
+            transport_group_id: route(index),
+            endpoints: vec![TransportEndpoint(url.to_owned())],
+            retained_since: Some(cgka_traits::Timestamp(floor)),
+        })
+        .collect()
+}
+
+fn fresh_group_route(index: usize, url: &str) -> TransportGroupSubscription {
+    TransportGroupSubscription {
+        group_id: group_id(index),
+        transport_group_id: route(index),
+        endpoints: vec![TransportEndpoint(url.to_owned())],
+        retained_since: None,
+    }
+}
+
+async fn drain_and_ack_ids(fx: &Fixture, expected_ids: &HashSet<String>) -> HashSet<String> {
+    let mut ingress = open_ingress(&fx.adapter, &fx.account).await;
+    let mut changes = fx.adapter.replay_changes(&fx.account).await.unwrap();
+    let mut seen = HashSet::new();
+    let deadline = tokio::time::Instant::now() + SETTLE_TIMEOUT;
+    while !expected_ids.is_subset(&seen) {
+        changes.borrow_and_update();
+        while let ReplayBatchTake::Ready(mut batch) = ingress.take_batch(None).await {
+            while let Some(delivery) = batch.delivery() {
+                seen.insert(hex::encode(delivery.message.id.as_slice()));
+                batch.acknowledge().await;
+            }
+        }
+        if expected_ids.is_subset(&seen) {
+            break;
+        }
+        tokio::time::timeout_at(deadline, changes.changed())
+            .await
+            .expect("timed out waiting for expected ingress deliveries")
+            .expect("account remained active");
+    }
+    seen
+}
+
+/// Count `(total_bytes, dup_count, dup_bytes, matched_control_count)` for
+/// forwarded downstream `EVENT` frames starting at `start_idx`.
+fn window_event_accounting(
+    stats: &LimitStats,
+    start_idx: usize,
+    old_ids: &HashSet<String>,
+    control_id: Option<&str>,
+) -> (usize, usize, usize, usize) {
+    let mut total_bytes = 0usize;
+    let mut dup_count = 0usize;
+    let mut dup_bytes = 0usize;
+    let mut control_count = 0usize;
+    for record in &stats.event_log[start_idx..] {
+        total_bytes += record.bytes;
+        if old_ids.contains(&record.event_id) {
+            dup_count += 1;
+            dup_bytes += record.bytes;
+        }
+        if control_id.is_some_and(|id| record.event_id == id) {
+            control_count += 1;
+        }
+    }
+    (total_bytes, dup_count, dup_bytes, control_count)
+}
+
+/// Regression for mdk#5271: 48 established settled groups (8 historical events
+/// each = 384 acknowledged events) plus 1 joining group with spare REQ
+/// capacity must download 0 duplicate old EVENT bytes by ID, deliver the
+/// new-group marker, keep live delivery working for established groups, pass
+/// unchanged-sync and below-floor controls, and preserve original lower floors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joining_a_group_preserves_established_batch_with_zero_duplicate_bytes() {
+    const FLOOR: u64 = 1_700_000_000;
+    const ESTABLISHED: usize = 48;
+    const EVENTS_PER_GROUP: usize = 8;
+
+    let fx = Fixture::new(LimitConfig::default()).await;
+    let url = fx.limit.url();
+    let keys = Keys::generate();
+    let payload = "m".repeat(1_024);
+    let mut old_ids = HashSet::new();
+    for g in 0..ESTABLISHED {
+        for i in 1..=EVENTS_PER_GROUP {
+            let ev = group_event_at(&keys, g, format!("{payload}-{g}-{i}"), FLOOR + i as u64);
+            old_ids.insert(ev.id.to_hex());
+            fx.database.save_event(&ev).await.unwrap();
+        }
+    }
+    let below_floor = group_event_at(&keys, 0, "below-floor-control".into(), FLOOR - 10);
+    let below_floor_id = below_floor.id.to_hex();
+    fx.database.save_event(&below_floor).await.unwrap();
+    let marker = group_event_at(&keys, ESTABLISHED, "marker-group-49".into(), FLOOR + 9);
+    let marker_id = marker.id.to_hex();
+    fx.database.save_event(&marker).await.unwrap();
+
+    let initial = established_group_routes(ESTABLISHED, &url, FLOOR);
+    fx.adapter
+        .activate_account(TransportAccountActivation {
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+            ..fx.activation(&url, initial.clone())
+        })
+        .await
+        .unwrap();
+    let acked = drain_and_ack_ids(&fx, &old_ids).await;
+    assert_eq!(acked.len(), ESTABLISHED * EVENTS_PER_GROUP);
+    assert!(!acked.contains(&below_floor_id));
+    let settled = fx.wait_quiet().await;
+    assert!(settled.forwarded_event_bytes > 0);
+    let established_sub_id = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(0))
+        .await
+        .expect("established batch id exists");
+
+    // Unchanged-sync control: 0 REQs, 0 CLOSEs, 0 event bytes, 0 below-floor.
+    let ev_mark_0 = settled.event_log.len();
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: initial.clone(),
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let after_unchanged = fx.wait_quiet().await;
+    assert_eq!(after_unchanged.total_reqs - settled.total_reqs, 0);
+    assert_eq!(after_unchanged.closes - settled.closes, 0);
+    let (unch_bytes, unch_dup, _, unch_below) =
+        window_event_accounting(&after_unchanged, ev_mark_0, &old_ids, Some(&below_floor_id));
+    assert_eq!((unch_bytes, unch_dup, unch_below), (0, 0, 0));
+
+    // Join group 49 at the SAME floor (`FLOOR`), matching #5271's exact
+    // baseline: the settled 48-group batch stays untouched at its original
+    // lower floor, downloads 0 duplicate old bytes, delivers the marker, and
+    // excludes the below-floor control.
+    let ev_mark_1 = after_unchanged.event_log.len();
+    let mut joined = initial;
+    joined.push(fresh_group_route(ESTABLISHED, &url));
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: joined.clone(),
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let got_marker = drain_and_ack_ids(&fx, &HashSet::from([marker_id.clone()])).await;
+    assert!(got_marker.contains(&marker_id));
+    let after_join = fx.wait_quiet().await;
+    let (join_bytes, dup_cnt, dup_bytes, below_cnt) =
+        window_event_accounting(&after_join, ev_mark_1, &old_ids, Some(&below_floor_id));
+    assert_eq!(dup_cnt, 0, "must not re-download established group history");
+    assert_eq!(dup_bytes, 0, "zero duplicate old EVENT bytes");
+    assert_eq!(below_cnt, 0, "below-floor control stays excluded");
+    assert!(join_bytes > 0, "new group marker was downloaded");
+    assert_eq!(after_join.total_reqs - after_unchanged.total_reqs, 1);
+    assert_eq!(after_join.closes - after_unchanged.closes, 0);
+    assert_eq!(after_join.rejections_total(), 0);
+
+    // Original lower floor is preserved on the wire for the established batch,
+    // even if a subsequent sync carries a later account floor (FLOOR + 5).
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: joined,
+            since: Some(cgka_traits::Timestamp(FLOOR + 5)),
+        })
+        .await
+        .unwrap();
+    let after_later_floor = fx.wait_quiet().await;
+    assert_eq!(after_later_floor.total_reqs - after_join.total_reqs, 0);
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(0))
+            .await
+            .as_deref(),
+        Some(established_sub_id.as_str())
+    );
+    let relay = fx.sdk.client().relay(url.as_str()).await.unwrap().unwrap();
+    let subs = relay.subscriptions().await;
+    assert!(
+        subs.contains_key(&SubscriptionId::new(&established_sub_id)),
+        "established batch remains subscribed on the relay"
+    );
+    let established_since = fx
+        .adapter
+        .take_replay_status(&fx.account)
+        .await
+        .sources()
+        .find(|source| source.id() == established_sub_id)
+        .expect("established batch remains in replay status")
+        .since();
+    assert_eq!(
+        established_since, FLOOR,
+        "established batch retains its original lower floor"
+    );
+
+    // Continued live delivery to an established group after the join.
+    let publisher = fx.publisher().await;
+    let live_ev = group_event_at(&keys, 17, "live-established".into(), FLOOR + 20);
+    let live_id = live_ev.id.to_hex();
+    publisher.send_event(&live_ev).await.unwrap();
+    let got_live = drain_and_ack_ids(&fx, &HashSet::from([live_id.clone()])).await;
+    assert!(got_live.contains(&live_id));
+    publisher.shutdown().await;
+    fx.shutdown().await;
+}
+
+/// Regression for mdk#5271: 148 established groups (two complete 50-route
+/// batches plus a 48-route tail) with a tail join re-download 0 old bytes from
+/// either complete batch or the settled tail, and a second join compacts only
+/// the 1-route tail while keeping both complete batches and the 48-route batch
+/// untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joining_a_group_preserves_complete_batches_in_148_plus_1_and_compacts_tail() {
+    const FLOOR: u64 = 1_700_000_000;
+    const ESTABLISHED: usize = 2 * GROUP_BATCH_ROUTES + 48;
+    const EVENTS_PER_GROUP: usize = 4;
+
+    let fx = Fixture::new(LimitConfig::default()).await;
+    let url = fx.limit.url();
+    let keys = Keys::generate();
+    let mut all_old_ids = HashSet::new();
+    let mut complete_batch_ids = HashSet::new();
+    for g in 0..ESTABLISHED {
+        for i in 1..=EVENTS_PER_GROUP {
+            let ev = group_event_at(&keys, g, format!("hist-{g}-{i}"), FLOOR + i as u64);
+            let id_hex = ev.id.to_hex();
+            if g < 2 * GROUP_BATCH_ROUTES {
+                complete_batch_ids.insert(id_hex.clone());
+            }
+            all_old_ids.insert(id_hex);
+            fx.database.save_event(&ev).await.unwrap();
+        }
+    }
+    let marker_149 = group_event_at(&keys, ESTABLISHED, "marker-149".into(), FLOOR + 9);
+    let marker_149_id = marker_149.id.to_hex();
+    fx.database.save_event(&marker_149).await.unwrap();
+    let marker_150 = group_event_at(&keys, ESTABLISHED + 1, "marker-150".into(), FLOOR + 10);
+    let marker_150_id = marker_150.id.to_hex();
+    fx.database.save_event(&marker_150).await.unwrap();
+
+    let mut current = established_group_routes(ESTABLISHED, &url, FLOOR);
+    fx.adapter
+        .activate_account(TransportAccountActivation {
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+            ..fx.activation(&url, current.clone())
+        })
+        .await
+        .unwrap();
+    let acked = drain_and_ack_ids(&fx, &all_old_ids).await;
+    assert_eq!(acked.len(), ESTABLISHED * EVENTS_PER_GROUP);
+    let settled = fx.wait_quiet().await;
+    let full_batch_0 = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(0))
+        .await
+        .unwrap();
+    let full_batch_1 = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(GROUP_BATCH_ROUTES))
+        .await
+        .unwrap();
+    let tail_48_batch = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(2 * GROUP_BATCH_ROUTES))
+        .await
+        .unwrap();
+
+    // First join (148 -> 149): 0 duplicate old bytes across all 3 established batches.
+    let mark_1 = settled.event_log.len();
+    current.push(fresh_group_route(ESTABLISHED, &url));
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current.clone(),
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let _ = drain_and_ack_ids(&fx, &HashSet::from([marker_149_id])).await;
+    let after_149 = fx.wait_quiet().await;
+    let (_, dup_all, dup_all_bytes, _) =
+        window_event_accounting(&after_149, mark_1, &all_old_ids, None);
+    let (_, dup_full, dup_full_bytes, _) =
+        window_event_accounting(&after_149, mark_1, &complete_batch_ids, None);
+    assert_eq!((dup_all, dup_all_bytes), (0, 0));
+    assert_eq!((dup_full, dup_full_bytes), (0, 0));
+    assert_eq!(after_149.total_reqs - settled.total_reqs, 1);
+    assert_eq!(after_149.closes - settled.closes, 0);
+
+    // Second join (149 -> 150): exceeds the per-family spare cap and compacts
+    // ONLY the 1-route tail [149] with 150, keeping both 50-route batches and
+    // the 48-route batch untouched with 0 repeated old bytes.
+    let mark_2 = after_149.event_log.len();
+    current.push(fresh_group_route(ESTABLISHED + 1, &url));
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current,
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let _ = drain_and_ack_ids(&fx, &HashSet::from([marker_150_id])).await;
+    let after_150 = fx.wait_quiet().await;
+    let (_, dup_all_2, dup_all_bytes_2, _) =
+        window_event_accounting(&after_150, mark_2, &all_old_ids, None);
+    assert_eq!(
+        (dup_all_2, dup_all_bytes_2),
+        (0, 0),
+        "compacting the small tail must not touch either 50-route batch or the 48-route batch"
+    );
+    assert_eq!(after_150.total_reqs - after_149.total_reqs, 1);
+    assert_eq!(after_150.closes - after_149.closes, 1);
+    assert_eq!(after_150.active_now(), 1 + 4);
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(0))
+            .await
+            .as_deref(),
+        Some(full_batch_0.as_str())
+    );
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(GROUP_BATCH_ROUTES))
+            .await
+            .as_deref(),
+        Some(full_batch_1.as_str())
+    );
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(2 * GROUP_BATCH_ROUTES))
+            .await
+            .as_deref(),
+        Some(tail_48_batch.as_str())
+    );
+    fx.shutdown().await;
+}
+
+/// Regression for mdk#5271: repeated joins and departures keep the established
+/// 48-group batch untouched (0 duplicate old bytes), drop left routes from
+/// live filters promptly, and stay within live/peak REQ bounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_joins_and_departures_preserve_established_batch_and_prompt_leaves() {
+    const FLOOR: u64 = 1_700_000_000;
+    const ESTABLISHED: usize = 48;
+
+    let fx = Fixture::new(LimitConfig::default()).await;
+    let url = fx.limit.url();
+    let keys = Keys::generate();
+    let mut old_ids = HashSet::new();
+    for g in 0..ESTABLISHED {
+        for i in 1..=2 {
+            let ev = group_event_at(&keys, g, format!("hist-{g}-{i}"), FLOOR + i as u64);
+            old_ids.insert(ev.id.to_hex());
+            fx.database.save_event(&ev).await.unwrap();
+        }
+    }
+    let mut markers = Vec::new();
+    for g in ESTABLISHED..ESTABLISHED + 4 {
+        let ev = group_event_at(&keys, g, format!("marker-{g}"), FLOOR + 9);
+        markers.push(ev.id.to_hex());
+        fx.database.save_event(&ev).await.unwrap();
+    }
+
+    let mut current = established_group_routes(ESTABLISHED, &url, FLOOR);
+    fx.adapter
+        .activate_account(TransportAccountActivation {
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+            ..fx.activation(&url, current.clone())
+        })
+        .await
+        .unwrap();
+    let _ = drain_and_ack_ids(&fx, &old_ids).await;
+    let settled = fx.wait_quiet().await;
+    let mark = settled.event_log.len();
+
+    // 4 sequential joins, then 2 departures of newly joined groups.
+    for (idx, g) in (ESTABLISHED..ESTABLISHED + 4).enumerate() {
+        current.push(fresh_group_route(g, &url));
+        fx.adapter
+            .sync_account_groups(TransportGroupSync {
+                account_id: fx.account.clone(),
+                group_subscriptions: current.clone(),
+                since: Some(cgka_traits::Timestamp(FLOOR)),
+            })
+            .await
+            .unwrap();
+        let _ = drain_and_ack_ids(&fx, &HashSet::from([markers[idx].clone()])).await;
+    }
+    // Leave groups 51 and 50 (from the tail batch).
+    let left_51 = current.pop().unwrap();
+    let _left_50 = current.pop().unwrap();
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current.clone(),
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let after = fx.wait_quiet().await;
+    let (_, dup_cnt, dup_bytes, _) = window_event_accounting(&after, mark, &old_ids, None);
+    assert_eq!((dup_cnt, dup_bytes), (0, 0));
+    assert_eq!(after.active_now(), 1 + 2);
+    assert!(after.peak_active() <= 1 + 3);
+    assert_eq!(after.rejections_total(), 0);
+
+    // Drain any buffered tail-compaction deliveries for remaining groups 48..49
+    // before checking that left group 51 receives nothing.
+    let _ = delivered_groups(&fx, 2, Duration::from_millis(300)).await;
+
+    // Prompt leave: an event published to group 51 while left is NOT delivered,
+    // and rejoining group 51 recovers it.
+    let publisher = fx.publisher().await;
+    let while_left = group_event_at(&keys, ESTABLISHED + 3, "while-left".into(), FLOOR + 30);
+    let while_left_id = while_left.id.to_hex();
+    publisher.send_event(&while_left).await.unwrap();
+    let unexpected = delivered_groups(&fx, 1, Duration::from_millis(500)).await;
+    assert!(
+        !unexpected.contains(group_id(ESTABLISHED + 3).as_slice()),
+        "left group 51 must not route events"
+    );
+
+    current.push(left_51);
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current,
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let recovered = drain_and_ack_ids(&fx, &HashSet::from([while_left_id.clone()])).await;
+    assert!(recovered.contains(&while_left_id));
+    let final_stats = fx.wait_quiet().await;
+    let (_, dup_final, dup_final_bytes, _) =
+        window_event_accounting(&final_stats, mark, &old_ids, None);
+    assert_eq!((dup_final, dup_final_bytes), (0, 0));
+    assert_eq!(final_stats.rejections_total(), 0);
+    publisher.shutdown().await;
+    fx.shutdown().await;
+}
+
+/// Regression for mdk#5271: limited relay subscription capacity (`SMALL_REQ_LIMIT = 5`
+/// for 148+1, and `max_subscriptions = 6` across repeated joins) stays strictly
+/// within the relay budget with 0 rejections and 0 duplicate established bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn limited_subscription_budget_stays_within_cap_across_joins() {
+    const FLOOR: u64 = 1_700_000_000;
+    const ESTABLISHED: usize = 2 * GROUP_BATCH_ROUTES + 48;
+
+    // 1. SMALL_REQ_LIMIT = 5: inbox + [50, 50, 48] = 4 live REQs; joining 149
+    //    uses the 5th slot cleanly (0 rejections, 0 duplicate old bytes).
+    {
+        let fx = Fixture::new(small_limit()).await;
+        let url = fx.limit.url();
+        let keys = Keys::generate();
+        let mut old_ids = HashSet::new();
+        for g in 0..ESTABLISHED {
+            let ev = group_event_at(&keys, g, format!("hist-{g}"), FLOOR + 1);
+            old_ids.insert(ev.id.to_hex());
+            fx.database.save_event(&ev).await.unwrap();
+        }
+        let marker = group_event_at(&keys, ESTABLISHED, "marker-149".into(), FLOOR + 9);
+        let marker_id = marker.id.to_hex();
+        fx.database.save_event(&marker).await.unwrap();
+
+        let mut current = established_group_routes(ESTABLISHED, &url, FLOOR);
+        fx.adapter
+            .activate_account(TransportAccountActivation {
+                since: Some(cgka_traits::Timestamp(FLOOR)),
+                ..fx.activation(&url, current.clone())
+            })
+            .await
+            .unwrap();
+        let _ = drain_and_ack_ids(&fx, &old_ids).await;
+        let settled = fx.wait_quiet().await;
+        let mark = settled.event_log.len();
+
+        current.push(fresh_group_route(ESTABLISHED, &url));
+        fx.adapter
+            .sync_account_groups(TransportGroupSync {
+                account_id: fx.account.clone(),
+                group_subscriptions: current,
+                since: Some(cgka_traits::Timestamp(FLOOR)),
+            })
+            .await
+            .unwrap();
+        let _ = drain_and_ack_ids(&fx, &HashSet::from([marker_id])).await;
+        let after = fx.wait_quiet().await;
+        let (_, dup_cnt, dup_bytes, _) = window_event_accounting(&after, mark, &old_ids, None);
+        assert_eq!((dup_cnt, dup_bytes), (0, 0));
+        assert_eq!(after.active_now(), SMALL_REQ_LIMIT);
+        assert_eq!(after.peak_active(), SMALL_REQ_LIMIT);
+        assert_eq!(after.rejections_total(), 0);
+        fx.shutdown().await;
+    }
+
+    // 2. max_subscriptions = 6: repeated joins (149, 150, 151) compact the
+    //    small tail under add-before-close without ever exceeding 6 peak REQs.
+    {
+        let fx = Fixture::new(LimitConfig {
+            max_subscriptions: SMALL_REQ_LIMIT + 1,
+            ..LimitConfig::default()
+        })
+        .await;
+        let url = fx.limit.url();
+        let keys = Keys::generate();
+        let mut old_ids = HashSet::new();
+        for g in 0..ESTABLISHED {
+            let ev = group_event_at(&keys, g, format!("hist-{g}"), FLOOR + 1);
+            old_ids.insert(ev.id.to_hex());
+            fx.database.save_event(&ev).await.unwrap();
+        }
+        let mut marker_ids = Vec::new();
+        for g in ESTABLISHED..ESTABLISHED + 3 {
+            let ev = group_event_at(&keys, g, format!("marker-{g}"), FLOOR + 9);
+            marker_ids.push(ev.id.to_hex());
+            fx.database.save_event(&ev).await.unwrap();
+        }
+
+        let mut current = established_group_routes(ESTABLISHED, &url, FLOOR);
+        fx.adapter
+            .activate_account(TransportAccountActivation {
+                since: Some(cgka_traits::Timestamp(FLOOR)),
+                ..fx.activation(&url, current.clone())
+            })
+            .await
+            .unwrap();
+        let _ = drain_and_ack_ids(&fx, &old_ids).await;
+        let settled = fx.wait_quiet().await;
+        let mark = settled.event_log.len();
+
+        for (idx, g) in (ESTABLISHED..ESTABLISHED + 3).enumerate() {
+            current.push(fresh_group_route(g, &url));
+            fx.adapter
+                .sync_account_groups(TransportGroupSync {
+                    account_id: fx.account.clone(),
+                    group_subscriptions: current.clone(),
+                    since: Some(cgka_traits::Timestamp(FLOOR)),
+                })
+                .await
+                .unwrap();
+            let _ = drain_and_ack_ids(&fx, &HashSet::from([marker_ids[idx].clone()])).await;
+            let _ = fx.wait_quiet().await;
+        }
+        let after = fx.wait_quiet().await;
+        let (_, dup_cnt, dup_bytes, _) = window_event_accounting(&after, mark, &old_ids, None);
+        assert_eq!((dup_cnt, dup_bytes), (0, 0));
+        assert_eq!(after.active_now(), SMALL_REQ_LIMIT);
+        assert!(after.peak_active() <= SMALL_REQ_LIMIT + 1);
+        assert_eq!(after.rejections_total(), 0);
+        fx.shutdown().await;
+    }
+}
+
+/// Regression for mdk#5271: live messages published to established groups
+/// concurrently with joining a new group all deliver gap-free with 0 duplicate
+/// historical event bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_live_messages_during_group_join_deliver_with_zero_duplicate_history() {
+    const FLOOR: u64 = 1_700_000_000;
+    const ESTABLISHED: usize = 48;
+
+    let fx = Fixture::new(LimitConfig::default()).await;
+    let url = fx.limit.url();
+    let keys = Keys::generate();
+    let mut old_ids = HashSet::new();
+    for g in 0..ESTABLISHED {
+        for i in 1..=2 {
+            let ev = group_event_at(&keys, g, format!("hist-{g}-{i}"), FLOOR + i as u64);
+            old_ids.insert(ev.id.to_hex());
+            fx.database.save_event(&ev).await.unwrap();
+        }
+    }
+    let marker = group_event_at(&keys, ESTABLISHED, "marker-49".into(), FLOOR + 9);
+    let marker_id = marker.id.to_hex();
+    fx.database.save_event(&marker).await.unwrap();
+
+    let mut current = established_group_routes(ESTABLISHED, &url, FLOOR);
+    fx.adapter
+        .activate_account(TransportAccountActivation {
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+            ..fx.activation(&url, current.clone())
+        })
+        .await
+        .unwrap();
+    let _ = drain_and_ack_ids(&fx, &old_ids).await;
+    let settled = fx.wait_quiet().await;
+    let mark = settled.event_log.len();
+
+    let publisher = fx.publisher().await;
+    let live_events: Vec<Event> = (0..10)
+        .map(|i| group_event_at(&keys, i * 4, format!("live-{i}"), FLOOR + 20 + i as u64))
+        .collect();
+    let expected_ids: HashSet<String> = live_events
+        .iter()
+        .map(|ev| ev.id.to_hex())
+        .chain(std::iter::once(marker_id))
+        .collect();
+
+    current.push(fresh_group_route(ESTABLISHED, &url));
+    let pub_task = tokio::spawn({
+        let publisher = publisher.clone();
+        let live_events = live_events.clone();
+        async move {
+            for ev in live_events {
+                publisher.send_event(&ev).await.unwrap();
+            }
+        }
+    });
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current,
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    pub_task.await.unwrap();
+
+    let got = drain_and_ack_ids(&fx, &expected_ids).await;
+    assert!(expected_ids.is_subset(&got));
+    let after = fx.wait_quiet().await;
+    let (_, dup_cnt, dup_bytes, _) = window_event_accounting(&after, mark, &old_ids, None);
+    assert_eq!((dup_cnt, dup_bytes), (0, 0));
+    assert_eq!(after.rejections_total(), 0);
+    publisher.shutdown().await;
+    fx.shutdown().await;
+}
+
+/// Regression for mdk#5271: genuine replay debt (a capped 500-event reply
+/// delegated to recovery) is preserved untouched across an unrelated group
+/// join, while explicit floor widening and `reissue_routes` still trigger
+/// genuine historical replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_replay_debt_and_genuine_replay_triggers_are_preserved_across_joins() {
+    const FLOOR: u64 = 1_700_000_000;
+    const STORED: usize = RELAY_REPLAY_PAGE_LIMIT + 10;
+
+    let fx = Fixture::new(LimitConfig::default()).await;
+    let url = fx.limit.url();
+    let keys = Keys::generate();
+    let mut capped_ids = HashSet::new();
+    for i in 0..STORED {
+        let ev = group_event_at(&keys, 0, format!("capped-{i}"), FLOOR + 1 + i as u64);
+        capped_ids.insert(ev.id.to_hex());
+        fx.database.save_event(&ev).await.unwrap();
+    }
+    let deeper_ev = group_event_at(&keys, 2, "deeper-history".into(), FLOOR - 100);
+    let deeper_id = deeper_ev.id.to_hex();
+    fx.database.save_event(&deeper_ev).await.unwrap();
+    let marker = group_event_at(&keys, 1, "marker-group-2".into(), FLOOR + 1_000);
+    let marker_id = marker.id.to_hex();
+    fx.database.save_event(&marker).await.unwrap();
+
+    let group0 = TransportGroupSubscription {
+        group_id: group_id(0),
+        transport_group_id: route(0),
+        endpoints: vec![TransportEndpoint(url.clone())],
+        retained_since: Some(cgka_traits::Timestamp(FLOOR)),
+    };
+    let mut group2 = TransportGroupSubscription {
+        group_id: group_id(2),
+        transport_group_id: route(2),
+        endpoints: vec![TransportEndpoint(url.clone())],
+        retained_since: Some(cgka_traits::Timestamp(FLOOR - 10)),
+    };
+    fx.adapter
+        .activate_account(TransportAccountActivation {
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+            ..fx.activation(&url, vec![group0.clone(), group2.clone()])
+        })
+        .await
+        .unwrap();
+    let delivered_initial = distinct_deliveries(&fx, SETTLE_TIMEOUT).await;
+    assert_eq!(delivered_initial, RELAY_REPLAY_PAGE_LIMIT);
+    // Capped reply delegates to recovery (complete() == false).
+    assert!(
+        !fx.adapter
+            .account_subscription_eose(&fx.account)
+            .await
+            .complete(),
+        "capped reply must remain delegated/incomplete"
+    );
+    let capped_sub_id = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(0))
+        .await
+        .unwrap();
+    let group2_sub_id = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(2))
+        .await
+        .unwrap();
+    let settled = fx.wait_quiet().await;
+    let mark_join = settled.event_log.len();
+
+    // Joining group 1 preserves the capped batch untouched: 0 duplicate capped
+    // bytes, replay debt remains incomplete, and group 1 receives its marker.
+    let group1 = fresh_group_route(1, &url);
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: vec![group0.clone(), group2.clone(), group1.clone()],
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let got_marker = drain_and_ack_ids(&fx, &HashSet::from([marker_id.clone()])).await;
+    assert!(got_marker.contains(&marker_id));
+    let after_join = fx.wait_quiet().await;
+    let (_, dup_capped, dup_capped_bytes, _) =
+        window_event_accounting(&after_join, mark_join, &capped_ids, Some(&deeper_id));
+    assert_eq!((dup_capped, dup_capped_bytes), (0, 0));
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(0))
+            .await
+            .as_deref(),
+        Some(capped_sub_id.as_str()),
+        "capped batch stays live with its replay debt intact"
+    );
+    assert!(
+        !fx.adapter
+            .account_subscription_eose(&fx.account)
+            .await
+            .complete(),
+        "joining another group must not clear existing replay debt"
+    );
+
+    // Genuine replay trigger: widening group 2's retained floor below FLOOR - 100
+    // forces replacement of ONLY group 2's batch and fetches the deeper event,
+    // while leaving group 0's capped batch and group 1's batch untouched.
+    let group1_sub_id = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(1))
+        .await
+        .unwrap();
+    group2.retained_since = Some(cgka_traits::Timestamp(FLOOR - 200));
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: vec![group0.clone(), group2.clone(), group1.clone()],
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let got_deeper = drain_and_ack_ids(&fx, &HashSet::from([deeper_id.clone()])).await;
+    assert!(
+        got_deeper.contains(&deeper_id),
+        "widening floor must replay newly needed deeper history"
+    );
+    let group2_widened_sub_id = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(2))
+        .await
+        .unwrap();
+    assert_ne!(
+        group2_widened_sub_id, group2_sub_id,
+        "widened batch was replaced"
+    );
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(0))
+            .await
+            .as_deref(),
+        Some(capped_sub_id.as_str()),
+        "capped group 0 batch stayed untouched during group 2 floor widening"
+    );
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(1))
+            .await
+            .as_deref(),
+        Some(group1_sub_id.as_str()),
+        "unrelated group 1 batch stayed untouched during group 2 floor widening"
+    );
+
+    // Genuine replay trigger: explicit `mark_group_routes_for_reissue` replaces
+    // ONLY group 1's live batch while leaving group 0 and group 2 untouched.
+    let route1_id: [u8; 32] = route(1).as_slice().try_into().unwrap();
+    fx.adapter
+        .mark_group_routes_for_reissue(&fx.account, &[route1_id])
+        .await;
+    let before_reissue = fx.wait_quiet().await;
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: vec![group0, group2, group1],
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let after_reissue = fx.wait_quiet().await;
+    assert_eq!(after_reissue.total_reqs - before_reissue.total_reqs, 1);
+    assert_eq!(after_reissue.closes - before_reissue.closes, 1);
+    assert_ne!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(1))
+            .await
+            .as_deref(),
+        Some(group1_sub_id.as_str()),
+        "marked route's batch was re-issued"
+    );
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(0))
+            .await
+            .as_deref(),
+        Some(capped_sub_id.as_str()),
+        "group 0 capped batch stayed untouched during group 1 reissue"
+    );
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(2))
+            .await
+            .as_deref(),
+        Some(group2_widened_sub_id.as_str()),
+        "group 2 widened batch stayed untouched during group 1 reissue"
+    );
+    fx.shutdown().await;
+}
+
+/// Regression for mdk#5271 review findings: sequential joins across advancing
+/// `sync.since` floors and equivalent relay URL spellings (`ws://host:port` vs
+/// `ws://host:port/`) share one canonical relay spare budget and stay strictly
+/// within a tight relay subscription limit without rejections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn advancing_floors_and_equivalent_relay_urls_stay_within_subscription_cap() {
+    const FLOOR: u64 = 1_700_000_000;
+    // Budget: 1 inbox + 5 distinct retained-floor base batches + 4 spare
+    // partials + 1 add-before-close transient slot = 11 max live REQs.
+    const CAP: usize = 11;
+
+    let fx = Fixture::new(LimitConfig {
+        max_subscriptions: CAP,
+        ..LimitConfig::default()
+    })
+    .await;
+    let url_plain = fx.limit.url();
+    let url_slash = format!("{url_plain}/");
+    let keys = Keys::generate();
+
+    // Activate 5 distinct families sharing the same physical relay:
+    // 4 families on `url_plain` (retained floors FLOOR..FLOOR+30) and 1 family
+    // on equivalent spelling `url_slash` (current routes, no retained_since).
+    let mut current = Vec::new();
+    for i in 0..4usize {
+        current.push(TransportGroupSubscription {
+            group_id: group_id(i),
+            transport_group_id: route(i),
+            endpoints: vec![TransportEndpoint(url_plain.clone())],
+            retained_since: Some(cgka_traits::Timestamp(FLOOR + i as u64 * 10)),
+        });
+    }
+    current.push(TransportGroupSubscription {
+        group_id: group_id(10),
+        transport_group_id: route(10),
+        endpoints: vec![TransportEndpoint(url_slash.clone())],
+        retained_since: None,
+    });
+    fx.adapter
+        .activate_account(TransportAccountActivation {
+            since: Some(cgka_traits::Timestamp(FLOOR + 100)),
+            ..fx.activation(&url_plain, current.clone())
+        })
+        .await
+        .unwrap();
+    let after_init = fx.wait_quiet().await;
+    assert_eq!(after_init.active_now(), 1 + 5);
+
+    // Sync 1 (since = FLOOR + 101): join 1 route into each of the 4 `url_plain`
+    // families -> fills all 4 spare partial slots on the shared relay (10 live REQs).
+    for i in 0..4usize {
+        let g = 20 + i;
+        let ev = group_event_at(&keys, g, format!("m-{g}"), FLOOR + 105);
+        fx.database.save_event(&ev).await.unwrap();
+        current.push(TransportGroupSubscription {
+            group_id: group_id(g),
+            transport_group_id: route(g),
+            endpoints: vec![TransportEndpoint(url_plain.clone())],
+            retained_since: Some(cgka_traits::Timestamp(FLOOR + i as u64 * 10)),
+        });
+    }
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current.clone(),
+            since: Some(cgka_traits::Timestamp(FLOOR + 101)),
+        })
+        .await
+        .unwrap();
+    let after_s1 = fx.wait_quiet().await;
+    assert_eq!(after_s1.active_now(), 1 + 5 + 4);
+    assert_eq!(after_s1.rejections_total(), 0);
+
+    // Syncs 2..5 with advancing `sync.since` (FLOOR + 102..105): join routes on
+    // `url_slash` (equivalent spelling to `url_plain`). Each join must compact
+    // the `url_slash` batch instead of opening a 5th spare, staying at 10 active
+    // REQs and <= CAP peak with 0 rejections.
+    for step in 0..4usize {
+        let g = 30 + step;
+        let since = FLOOR + 102 + step as u64;
+        let ev = group_event_at(&keys, g, format!("adv-{g}"), since + 1);
+        let ev_id = ev.id.to_hex();
+        fx.database.save_event(&ev).await.unwrap();
+        current.push(TransportGroupSubscription {
+            group_id: group_id(g),
+            transport_group_id: route(g),
+            endpoints: vec![TransportEndpoint(url_slash.clone())],
+            retained_since: None,
+        });
+        fx.adapter
+            .sync_account_groups(TransportGroupSync {
+                account_id: fx.account.clone(),
+                group_subscriptions: current.clone(),
+                since: Some(cgka_traits::Timestamp(since)),
+            })
+            .await
+            .unwrap();
+        let got = drain_and_ack_ids(&fx, &HashSet::from([ev_id.clone()])).await;
+        assert!(got.contains(&ev_id));
+        let stats = fx.wait_quiet().await;
+        assert_eq!(
+            stats.active_now(),
+            1 + 5 + 4,
+            "step {step}: equivalent URL spelling and advancing since must not open a 5th spare"
+        );
+        assert!(
+            stats.peak_active() <= CAP,
+            "step {step}: peak {} exceeded cap {CAP}",
+            stats.peak_active()
+        );
+        assert_eq!(stats.rejections_total(), 0);
+    }
+    fx.shutdown().await;
+}
+
+/// Regression for mdk#5271 review blocker 1: when existing partial batches
+/// remain permanently unsettled due to `RelayReplay::Delegated` (500-event
+/// capped relay replies), repeated joins at advancing `sync.since` values
+/// must compact at the existing older recovery floor rather than bypassing
+/// per-family / per-relay subscription limits or clearing replay debt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delegated_capped_partial_batches_stay_within_subscription_cap_on_repeated_joins() {
+    const FLOOR: u64 = 1_700_000_000;
+    const CAPPED_EVENTS: usize = RELAY_REPLAY_PAGE_LIMIT + 5;
+    // Budget: 1 inbox + 1 base batch + 1 spare partial + 1 add-before-close
+    // transient slot = 4 max concurrent live REQs on this relay.
+    const CAP: usize = 4;
+
+    let fx = Fixture::new(LimitConfig {
+        max_subscriptions: CAP,
+        ..LimitConfig::default()
+    })
+    .await;
+    let url = fx.limit.url();
+    let keys = Keys::generate();
+
+    // Seed 505 stored events for group 0 and 505 for group 1 so BOTH initial
+    // partial batches hit the 500-event cap (`RelayReplay::Delegated`, never
+    // settled).
+    for g in [0usize, 1usize] {
+        for j in 0..CAPPED_EVENTS {
+            let ev = group_event_at(
+                &keys,
+                g,
+                format!("cap-{g}-{j}"),
+                FLOOR + 1 + (j as u64 % 50),
+            );
+            fx.database.save_event(&ev).await.unwrap();
+        }
+    }
+
+    // Activate with group 0 at FLOOR -> 1 inbox + 1 delegated partial batch.
+    let mut current = vec![fresh_group_route(0, &url)];
+    fx.adapter
+        .activate_account(TransportAccountActivation {
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+            ..fx.activation(&url, current.clone())
+        })
+        .await
+        .unwrap();
+    let delivered_g0 = distinct_deliveries(&fx, SETTLE_TIMEOUT).await;
+    assert_eq!(delivered_g0, RELAY_REPLAY_PAGE_LIMIT);
+    let after_init = fx.wait_quiet().await;
+    assert_eq!(
+        after_init.active_now(),
+        2,
+        "after_init stats: {after_init:?}"
+    );
+    assert!(
+        !fx.adapter
+            .account_subscription_eose(&fx.account)
+            .await
+            .complete(),
+        "capped group 0 must remain unsettled (RelayReplay::Delegated)"
+    );
+
+    // Join group 1 at FLOOR -> allowed as the 1 spare partial (3 live REQs:
+    // inbox + group 0 + group 1), and group 1 also hits the 500-event cap.
+    current.push(fresh_group_route(1, &url));
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current.clone(),
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let delivered_g1 = distinct_deliveries(&fx, SETTLE_TIMEOUT).await;
+    assert_eq!(delivered_g1, RELAY_REPLAY_PAGE_LIMIT);
+    let after_g1 = fx.wait_quiet().await;
+    assert_eq!(after_g1.active_now(), 3);
+    assert_eq!(after_g1.rejections_total(), 0);
+
+    // Repeated joins (groups 2..6) at advancing `sync.since` while BOTH live
+    // partials stay unsettled (`Delegated`): must compact at floor `FLOOR`,
+    // keeping active REQs at 3, peak <= CAP (4), 0 rejections, replay debt
+    // preserved, and every new group's marker delivered.
+    for step in 0..4usize {
+        let g = 2 + step;
+        let since = FLOOR + 100 + step as u64;
+        let marker = group_event_at(&keys, g, format!("marker-{g}"), since + 1);
+        let marker_id = marker.id.to_hex();
+        fx.database.save_event(&marker).await.unwrap();
+        current.push(fresh_group_route(g, &url));
+        fx.adapter
+            .sync_account_groups(TransportGroupSync {
+                account_id: fx.account.clone(),
+                group_subscriptions: current.clone(),
+                since: Some(cgka_traits::Timestamp(since)),
+            })
+            .await
+            .unwrap();
+        let got = drain_and_ack_ids(&fx, &HashSet::from([marker_id.clone()])).await;
+        assert!(
+            got.contains(&marker_id),
+            "step {step}: newly joined group {g} must receive its marker event"
+        );
+        let stats = fx.wait_quiet().await;
+        assert_eq!(
+            stats.active_now(),
+            3,
+            "step {step}: unsettled delegated partials must compact rather than exceed 1 spare"
+        );
+        assert!(
+            stats.peak_active() <= CAP,
+            "step {step}: peak {} exceeded cap {CAP}",
+            stats.peak_active()
+        );
+        assert_eq!(stats.rejections_total(), 0);
+        let compacted_sub_id = fx
+            .adapter
+            .group_route_subscription_id(&fx.account, &route(g))
+            .await
+            .expect("newly joined route has a live batch");
+        let compacted_since = fx
+            .adapter
+            .take_replay_status(&fx.account)
+            .await
+            .sources()
+            .find(|source| source.id() == compacted_sub_id)
+            .expect("compacted batch present in replay status")
+            .since();
+        assert_eq!(
+            compacted_since, FLOOR,
+            "step {step}: compacted replacement REQ must retain FLOOR"
+        );
+        assert!(
+            !fx.adapter
+                .account_subscription_eose(&fx.account)
+                .await
+                .complete(),
+            "step {step}: compacting delegated batches must preserve incomplete replay debt"
+        );
+    }
+    fx.shutdown().await;
+}
+
+/// Regression for mdk#5271 review findings (Datawav #6582617239 & Danny
+/// r5116811240): with an inbox and two unsettled 49-route batches on a relay
+/// capped at `max_subscriptions = 4`, joining two new routes at a newer
+/// `sync.since` must skip folding either 49-route batch (`2 + 49 = 51 > 50`)
+/// and issue a single 2-route REQ, fitting under the cap of 4 with 0 relay
+/// rejections and 0 replayed events from the 98 established routes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsettled_49_49_batches_with_two_joins_fit_under_cap_of_four() {
+    const FLOOR: u64 = 1_700_000_000;
+    const CAPPED_EVENTS: usize = RELAY_REPLAY_PAGE_LIMIT + 5;
+    const CAP: usize = 4;
+
+    let fx = Fixture::new(LimitConfig {
+        max_subscriptions: CAP,
+        ..LimitConfig::default()
+    })
+    .await;
+    let url = fx.limit.url();
+    let keys = Keys::generate();
+
+    // Seed capped 505-event history for one route in each 49-route batch
+    // (group 0 in batch 0, group 49 in batch 1) so BOTH 49-route batches stay
+    // unsettled (`RelayReplay::Delegated`), plus 2 historical events on another
+    // route in each batch to assert 0 duplicate bytes on join.
+    let mut old_ids = HashSet::new();
+    for g in [0usize, 49usize] {
+        for j in 0..CAPPED_EVENTS {
+            let ev = group_event_at(
+                &keys,
+                g,
+                format!("cap-{g}-{j}"),
+                FLOOR + 1 + (j as u64 % 50),
+            );
+            old_ids.insert(ev.id.to_hex());
+            fx.database.save_event(&ev).await.unwrap();
+        }
+    }
+    let marker_a = group_event_at(&keys, 98, "join-marker-98".into(), FLOOR + 120);
+    let marker_b = group_event_at(&keys, 99, "join-marker-99".into(), FLOOR + 121);
+    let marker_a_id = marker_a.id.to_hex();
+    let marker_b_id = marker_b.id.to_hex();
+    fx.database.save_event(&marker_a).await.unwrap();
+    fx.database.save_event(&marker_b).await.unwrap();
+
+    // Activate batch 0 (49 routes: 0..49) at FLOOR -> 1 inbox + 1 delegated 49-route batch.
+    let mut current: Vec<_> = (0..49).map(|i| fresh_group_route(i, &url)).collect();
+    fx.adapter
+        .activate_account(TransportAccountActivation {
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+            ..fx.activation(&url, current.clone())
+        })
+        .await
+        .unwrap();
+    let d0 = distinct_deliveries(&fx, SETTLE_TIMEOUT).await;
+    assert_eq!(d0, RELAY_REPLAY_PAGE_LIMIT);
+    let batch0_id = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(0))
+        .await
+        .unwrap();
+
+    // Join batch 1 (49 routes: 49..98) at FLOOR -> allowed as 1 spare partial
+    // (3 live REQs: inbox + 49 + 49), also delegated.
+    current.extend((49..98).map(|i| fresh_group_route(i, &url)));
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current.clone(),
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let d1 = distinct_deliveries(&fx, SETTLE_TIMEOUT).await;
+    assert_eq!(d1, RELAY_REPLAY_PAGE_LIMIT);
+    let batch1_id = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(49))
+        .await
+        .unwrap();
+    assert_ne!(batch0_id, batch1_id);
+    let before_join = fx.wait_quiet().await;
+    assert_eq!(before_join.active_now(), 3);
+    assert_eq!(before_join.rejections_total(), 0);
+    let ev_mark = before_join.event_log.len();
+
+    // Join 2 new routes (98, 99) at advancing floor FLOOR + 100 under CAP = 4.
+    current.push(fresh_group_route(98, &url));
+    current.push(fresh_group_route(99, &url));
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current,
+            since: Some(cgka_traits::Timestamp(FLOOR + 100)),
+        })
+        .await
+        .expect("49/49 + 2 joins must succeed under max_subscriptions = 4 without rejection");
+    let got = drain_and_ack_ids(
+        &fx,
+        &HashSet::from([marker_a_id.clone(), marker_b_id.clone()]),
+    )
+    .await;
+    assert!(got.contains(&marker_a_id));
+    assert!(got.contains(&marker_b_id));
+
+    let after_join = fx.wait_quiet().await;
+    let (_, dup_cnt, dup_bytes, _) = window_event_accounting(&after_join, ev_mark, &old_ids, None);
+    assert_eq!((dup_cnt, dup_bytes), (0, 0));
+    assert_eq!(after_join.rejections_total(), 0);
+    assert_eq!(after_join.total_reqs - before_join.total_reqs, 1);
+    assert_eq!(after_join.closes - before_join.closes, 0);
+    assert_eq!(after_join.active_now(), 4);
+    assert!(
+        after_join.peak_active() <= CAP,
+        "peak {} exceeded cap {CAP}",
+        after_join.peak_active()
+    );
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(0))
+            .await
+            .as_deref(),
+        Some(batch0_id.as_str())
+    );
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(49))
+            .await
+            .as_deref(),
+        Some(batch1_id.as_str())
+    );
+
+    // Live delivery continues on both untouched 49-route batches and the new 2-route batch.
+    let publisher = fx.publisher().await;
+    let live_old = group_event_at(&keys, 12, "live-old-12".into(), FLOOR + 130);
+    let live_new = group_event_at(&keys, 98, "live-new-98".into(), FLOOR + 131);
+    let live_old_id = live_old.id.to_hex();
+    let live_new_id = live_new.id.to_hex();
+    publisher.send_event(&live_old).await.unwrap();
+    publisher.send_event(&live_new).await.unwrap();
+    let live_got = drain_and_ack_ids(
+        &fx,
+        &HashSet::from([live_old_id.clone(), live_new_id.clone()]),
+    )
+    .await;
+    assert!(live_got.contains(&live_old_id));
+    assert!(live_got.contains(&live_new_id));
+    publisher.shutdown().await;
+    fx.shutdown().await;
+}
+
+/// Regression for mdk#5271 review finding (Danny r5116811240): with three
+/// settled batches of 50, 40, and 30 routes, leaving one group in the full
+/// batch must reissue only the 49 survivors without folding the 30-route
+/// batch (`49 + 30 = 79 > 50`), preserving the 40- and 30-route subscription
+/// IDs and re-downloading 0 historical bytes for those unaffected groups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leaving_full_batch_in_50_40_30_preserves_unaffected_partials_and_avoids_replay() {
+    const FLOOR: u64 = 1_700_000_000;
+    const EVENTS_PER_GROUP: usize = 4;
+
+    let fx = Fixture::new(LimitConfig::default()).await;
+    let url = fx.limit.url();
+    let keys = Keys::generate();
+    let mut initial_90_ids = HashSet::new();
+    let mut joined_30_ids = HashSet::new();
+    let mut unaffected_ids = HashSet::new();
+    for g in 0..120usize {
+        for i in 1..=EVENTS_PER_GROUP {
+            let ev = group_event_at(&keys, g, format!("hist-{g}-{i}"), FLOOR + i as u64);
+            let id_hex = ev.id.to_hex();
+            if g < 90 {
+                initial_90_ids.insert(id_hex.clone());
+            } else {
+                joined_30_ids.insert(id_hex.clone());
+            }
+            if g >= 50 {
+                unaffected_ids.insert(id_hex);
+            }
+            fx.database.save_event(&ev).await.unwrap();
+        }
+    }
+
+    // Activate 50 + 40 routes (batch 0 = 50, batch 1 = 40), then join 30 routes
+    // (batch 2 = 30, allowed as the 1 spare partial).
+    let mut current: Vec<_> = (0..90).map(|i| fresh_group_route(i, &url)).collect();
+    fx.adapter
+        .activate_account(TransportAccountActivation {
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+            ..fx.activation(&url, current.clone())
+        })
+        .await
+        .unwrap();
+    let acked_90 = drain_and_ack_ids(&fx, &initial_90_ids).await;
+    assert_eq!(acked_90.len(), 90 * EVENTS_PER_GROUP);
+    let _ = fx.wait_quiet().await;
+
+    current.extend((90..120).map(|i| fresh_group_route(i, &url)));
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current.clone(),
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let acked_30 = drain_and_ack_ids(&fx, &joined_30_ids).await;
+    assert_eq!(acked_30.len(), 30 * EVENTS_PER_GROUP);
+    let settled = fx.wait_quiet().await;
+    assert_eq!(settled.active_now(), 1 + 3);
+    let batch_40_id = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(50))
+        .await
+        .unwrap();
+    let batch_30_id = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(90))
+        .await
+        .unwrap();
+    let ev_mark = settled.event_log.len();
+
+    // Leave group 0 (from the full 50-route batch).
+    current.remove(0);
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current,
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let after_leave = fx.wait_quiet().await;
+    let (_, dup_unaffected, dup_unaffected_bytes, _) =
+        window_event_accounting(&after_leave, ev_mark, &unaffected_ids, None);
+    assert_eq!(
+        (dup_unaffected, dup_unaffected_bytes),
+        (0, 0),
+        "40- and 30-route batches must not replay stored events on leave from the 50-route batch"
+    );
+    assert_eq!(after_leave.total_reqs - settled.total_reqs, 1);
+    assert_eq!(after_leave.closes - settled.closes, 1);
+    assert_eq!(after_leave.active_now(), 1 + 3);
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(50))
+            .await
+            .as_deref(),
+        Some(batch_40_id.as_str()),
+        "40-route batch keeps its exact subscription ID"
+    );
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(90))
+            .await
+            .as_deref(),
+        Some(batch_30_id.as_str()),
+        "30-route batch keeps its exact subscription ID"
+    );
+    fx.shutdown().await;
+}
+
+/// Regression for mdk#5271 Datawav review 6588050087: with an inbox, an
+/// unsettled 45-route batch, and an unsettled 10-route batch at floor `FLOOR`
+/// on a relay capped at `max_subscriptions = 4`, removing 1 route from the
+/// 45-route batch and simultaneously joining 1 new route at advancing
+/// `FLOOR + 100` must fit the new route into the 44 survivors (`[45]@FLOOR`),
+/// leaving the untouched 10-route batch live with peak `<= 4`, 0 rejections,
+/// 0 duplicate bytes for the 10-route batch, preserved replay debt, and
+/// continued live delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_unsettled_45_10_leave_and_join_fits_under_cap_of_four() {
+    const FLOOR: u64 = 1_700_000_000;
+    const CAPPED_EVENTS: usize = RELAY_REPLAY_PAGE_LIMIT + 5;
+    const CAP: usize = 4;
+
+    let fx = Fixture::new(LimitConfig {
+        max_subscriptions: CAP,
+        ..LimitConfig::default()
+    })
+    .await;
+    let url = fx.limit.url();
+    let keys = Keys::generate();
+
+    // Seed capped 505-event history in batch 0 (group 1, retained survivor) and
+    // batch 1 (group 45, untouched 10-route batch) so both batches stay
+    // unsettled (`RelayReplay::Delegated`).
+    let mut batch10_ids = HashSet::new();
+    for g in [1usize, 45usize] {
+        for j in 0..CAPPED_EVENTS {
+            let ev = group_event_at(
+                &keys,
+                g,
+                format!("cap-{g}-{j}"),
+                FLOOR + 1 + (j as u64 % 50),
+            );
+            if g == 45 {
+                batch10_ids.insert(ev.id.to_hex());
+            }
+            fx.database.save_event(&ev).await.unwrap();
+        }
+    }
+    let marker = group_event_at(&keys, 55, "join-marker-55".into(), FLOOR + 120);
+    let marker_id = marker.id.to_hex();
+    fx.database.save_event(&marker).await.unwrap();
+
+    // Activate 45-route unsettled batch (groups 0..45) at FLOOR.
+    let mut current: Vec<_> = (0..45).map(|i| fresh_group_route(i, &url)).collect();
+    fx.adapter
+        .activate_account(TransportAccountActivation {
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+            ..fx.activation(&url, current.clone())
+        })
+        .await
+        .unwrap();
+    let d0 = distinct_deliveries(&fx, SETTLE_TIMEOUT).await;
+    assert_eq!(d0, RELAY_REPLAY_PAGE_LIMIT);
+
+    // Join 10-route unsettled batch (groups 45..55) at FLOOR -> 3 live REQs.
+    current.extend((45..55).map(|i| fresh_group_route(i, &url)));
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current.clone(),
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let d1 = distinct_deliveries(&fx, SETTLE_TIMEOUT).await;
+    assert_eq!(d1, RELAY_REPLAY_PAGE_LIMIT);
+    let batch10_id = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(45))
+        .await
+        .unwrap();
+    let before = fx.wait_quiet().await;
+    assert_eq!(before.active_now(), 3);
+    assert_eq!(before.rejections_total(), 0);
+    let ev_mark = before.event_log.len();
+
+    // Mixed leave-and-join at advancing floor FLOOR + 100: remove group 0 from
+    // the 45-route batch and add group 55 simultaneously under max_subscriptions = 4.
+    current.remove(0);
+    current.push(fresh_group_route(55, &url));
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current,
+            since: Some(cgka_traits::Timestamp(FLOOR + 100)),
+        })
+        .await
+        .expect("mixed 45/10 leave+join must succeed under max_subscriptions = 4");
+    let got = drain_and_ack_ids(&fx, &HashSet::from([marker_id.clone()])).await;
+    assert!(got.contains(&marker_id));
+
+    let after = fx.wait_quiet().await;
+    let (_, dup10_cnt, dup10_bytes, _) =
+        window_event_accounting(&after, ev_mark, &batch10_ids, None);
+    assert_eq!(
+        (dup10_cnt, dup10_bytes),
+        (0, 0),
+        "untouched 10-route batch must not be replayed"
+    );
+    assert_eq!(after.rejections_total(), 0);
+    assert_eq!(after.total_reqs - before.total_reqs, 1);
+    assert_eq!(after.closes - before.closes, 1);
+    assert_eq!(after.active_now(), 3);
+    assert!(
+        after.peak_active() <= CAP,
+        "peak {} exceeded cap {CAP}",
+        after.peak_active()
+    );
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(45))
+            .await
+            .as_deref(),
+        Some(batch10_id.as_str()),
+        "untouched 10-route batch retains its exact subscription ID"
+    );
+    let merged_id = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(55))
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(1))
+            .await
+            .as_deref(),
+        Some(merged_id.as_str()),
+        "new route 55 joined the 44 survivors in one replacement batch"
+    );
+    let merged_since = fx
+        .adapter
+        .take_replay_status(&fx.account)
+        .await
+        .sources()
+        .find(|source| source.id() == merged_id)
+        .expect("merged replacement batch present in replay status")
+        .since();
+    assert_eq!(
+        merged_since, FLOOR,
+        "merged replacement batch preserves the unsettled survivors' older floor"
+    );
+    assert!(
+        !fx.adapter
+            .account_subscription_eose(&fx.account)
+            .await
+            .complete(),
+        "replay debt remains intact"
+    );
+
+    // Verify live delivery on both the untouched 10-route batch and the merged batch.
+    let publisher = fx.publisher().await;
+    let live_10 = group_event_at(&keys, 46, "live-10".into(), FLOOR + 130);
+    let live_new = group_event_at(&keys, 55, "live-55".into(), FLOOR + 131);
+    let live_10_id = live_10.id.to_hex();
+    let live_new_id = live_new.id.to_hex();
+    publisher.send_event(&live_10).await.unwrap();
+    publisher.send_event(&live_new).await.unwrap();
+    let live_got = drain_and_ack_ids(
+        &fx,
+        &HashSet::from([live_10_id.clone(), live_new_id.clone()]),
+    )
+    .await;
+    assert!(live_got.contains(&live_10_id));
+    assert!(live_got.contains(&live_new_id));
+    publisher.shutdown().await;
+    fx.shutdown().await;
+}
+
+/// Regression for mdk#5271 CodeRabbit r5120621325: five retained-floor
+/// families on one relay with `max_subscriptions = 20`, each adding 26 routes
+/// across 4 rounds (520 routes total), stay strictly within the 20-REQ limit
+/// with 0 rejections and 16 committed REQs (1 inbox + 15 group batches) via
+/// bounded multi-victim compaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_families_repeated_26_route_joins_stay_within_20_req_limit() {
+    const BASE_FLOOR: u64 = 1_700_000_000;
+    const CAP: usize = 20;
+
+    let fx = Fixture::new(LimitConfig {
+        max_subscriptions: CAP,
+        ..LimitConfig::default()
+    })
+    .await;
+    let url = fx.limit.url();
+    let keys = Keys::generate();
+
+    let mut current = Vec::new();
+    let mut next_group = 0usize;
+    for f in 0..5usize {
+        let floor = BASE_FLOOR + f as u64 * 10;
+        for _ in 0..26 {
+            current.push(TransportGroupSubscription {
+                group_id: group_id(next_group),
+                transport_group_id: route(next_group),
+                endpoints: vec![TransportEndpoint(url.clone())],
+                retained_since: Some(cgka_traits::Timestamp(floor)),
+            });
+            next_group += 1;
+        }
+    }
+    fx.adapter
+        .activate_account(TransportAccountActivation {
+            since: Some(cgka_traits::Timestamp(BASE_FLOOR + 100)),
+            ..fx.activation(&url, current.clone())
+        })
+        .await
+        .unwrap();
+    let after_r1 = fx.wait_quiet().await;
+    assert_eq!(after_r1.active_now(), 1 + 5);
+    assert_eq!(after_r1.rejections_total(), 0);
+
+    let mut final_markers = HashSet::new();
+    for round in 2..=4usize {
+        for f in 0..5usize {
+            let floor = BASE_FLOOR + f as u64 * 10;
+            let first_in_batch = next_group;
+            for _ in 0..26 {
+                current.push(TransportGroupSubscription {
+                    group_id: group_id(next_group),
+                    transport_group_id: route(next_group),
+                    endpoints: vec![TransportEndpoint(url.clone())],
+                    retained_since: Some(cgka_traits::Timestamp(floor)),
+                });
+                next_group += 1;
+            }
+            if round == 4 {
+                let ev = group_event_at(
+                    &keys,
+                    first_in_batch,
+                    format!("r4-f{f}"),
+                    BASE_FLOOR + 200 + f as u64,
+                );
+                final_markers.insert(ev.id.to_hex());
+                fx.database.save_event(&ev).await.unwrap();
+            }
+            fx.adapter
+                .sync_account_groups(TransportGroupSync {
+                    account_id: fx.account.clone(),
+                    group_subscriptions: current.clone(),
+                    since: Some(cgka_traits::Timestamp(BASE_FLOOR + 100 + round as u64)),
+                })
+                .await
+                .expect("26-route join round must stay within 20-REQ limit");
+            let _ = fx.wait_quiet().await;
+        }
+    }
+
+    let got = drain_and_ack_ids(&fx, &final_markers).await;
+    assert_eq!(got.len(), final_markers.len());
+    let final_stats = fx.wait_quiet().await;
+    assert_eq!(final_stats.rejections_total(), 0);
+    assert_eq!(final_stats.active_now(), 1 + 15);
+    assert!(
+        final_stats.peak_active() <= CAP,
+        "peak {} exceeded cap {CAP}",
+        final_stats.peak_active()
     );
     fx.shutdown().await;
 }

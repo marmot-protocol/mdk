@@ -192,6 +192,35 @@ const REPLAY_BUFFER_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// each 500-event replay reply; a full one delegates to the recovery runner.
 pub const GROUP_BATCH_ROUTES: usize = 50;
 
+/// Extra partial batches allowed per `(endpoints, since)` family so joining
+/// routes do not force established batches to be replaced and re-download
+/// already-acknowledged history (#5271).
+const MAX_SPARE_PARTIAL_BATCHES_PER_FAMILY: usize = 1;
+
+/// Total extra partial batches allowed across all families sharing any one
+/// canonical relay before compaction folds smaller partial batches instead of
+/// opening another REQ on that relay (#5271).
+///
+/// Production relays typically cap concurrent live REQs per connection at
+/// 20–200 (200 on strfry), while tight budget tests use `SMALL_REQ_LIMIT = 5`
+/// (1 inbox + 4 batches). Capping spare partials at 4 per canonical relay keeps
+/// overhead negligible (~2% of a 200-REQ cap) and preserves headroom for inbox,
+/// full batches, and one-shot recovery fetches while allowing up to 4 distinct
+/// endpoint/floor families on a shared relay to absorb a join without replacing
+/// their established batches.
+const MAX_SPARE_PARTIAL_BATCHES_PER_RELAY: usize = 4;
+
+/// Maximum extra transient add-before-close REQs per canonical relay per sync
+/// allowed by multi-victim compaction of settled partial batches (#5271).
+///
+/// Multi-victim compaction (e.g., folding two settled 26-route partials with a
+/// 26-route join into `[50, 28]`) reduces steady-state REQs by 1 while briefly
+/// opening 1 extra REQ before the old batches close. Bounding that per-sync
+/// transient surge to 3 per canonical relay keeps simultaneous multi-family
+/// syncs safely within tight 20-REQ relay limits while preventing unbounded
+/// mid-size partial accumulation.
+const MAX_MULTI_VICTIM_EXTRA_REQS_PER_RELAY: usize = 3;
+
 /// How long a source may wait for its stored reply before expiry releases
 /// its peers without it. Delivery draining does not spend that allowance.
 const REPLAY_WAIT_LIMIT: Duration = Duration::from_secs(30);
@@ -2105,9 +2134,11 @@ impl NostrTransportAdapter {
         self.state.read().await.activation_attempt(account_id)
     }
 
-    /// Force the next [`TransportAdapter::sync_account_groups`] call to repack
-    /// and re-issue only the live batch families carrying `transport_group_ids`,
-    /// leaving the inbox and unrelated group batch families untouched.
+    /// Force the next [`TransportAdapter::sync_account_groups`] call to
+    /// re-issue the live batches carrying `transport_group_ids` (compacting
+    /// other partial batches only as needed to stay within the subscription
+    /// budget), leaving the inbox, untouched full batches, and unrelated
+    /// batches untouched.
     pub async fn mark_group_routes_for_reissue(
         &self,
         account_id: &MemberId,
@@ -2240,20 +2271,13 @@ impl NostrTransportAdapter {
                 // Nothing to repack: only the teardown retries below run.
                 None
             } else {
-                // A change of routes repacks only the batch families it
-                // touches (#2266): appending batches fragmented them past the
-                // relay's REQ limit, kept a removed route's events arriving to
-                // be dropped, and left sync-made batches outside replay
-                // coverage, while repacking every family re-sent and coupled
-                // relay sets the change never touched.
-                let repacks = plan_family_repacks(
-                    &sync,
-                    routes,
-                    &to_add,
-                    &to_remove,
-                    state.account_subscription_eose(&sync.account_id).complete(),
-                    target,
-                );
+                // Preserve untouched full batches and (within the spare-partial
+                // budget) established partial batches on joins (#5271), while
+                // keeping prompt leaves, floor widening, reissue_routes, safe
+                // compaction, and replay coverage intact (#2266, #2583).
+                let hints = state.repack_plan_hints(&sync.account_id, routes);
+                let repacks =
+                    plan_family_repacks(&sync, routes, &to_add, &to_remove, &hints, target);
                 (!unchanged || !repacks.is_empty()).then_some(repacks)
             };
             (to_add, repacks)
@@ -3513,10 +3537,11 @@ struct AccountRoutes {
     /// failed families are tried again even when no route changed shape: a
     /// route re-added to widen its floor can be equal to the one it replaces.
     retry_repacks: bool,
-    /// Group `transport_group_id`s whose live batch families must be repacked
-    /// into fresh generations on the next group sync (e.g., after a rejoin
-    /// replaced a copy on an already-subscribed route) without forcing an
-    /// account-wide activation teardown.
+    /// Group `transport_group_id`s whose live batches must be re-issued into
+    /// fresh generations on the next group sync (compacting other partial
+    /// batches only as needed to stay within the subscription budget), e.g.,
+    /// after a rejoin replaced a copy on an already-subscribed route, without
+    /// forcing an account-wide activation teardown.
     reissue_routes: HashSet<[u8; 32]>,
     /// True only once `activate_account`'s `subscribe_all` has committed and
     /// while neither a reactivation nor `deactivate_account` is tearing the
@@ -5313,6 +5338,77 @@ impl AccountReplayCoverage {
         })
     }
 
+    /// Whether `id` finished stored replay cleanly on every relay, admitted
+    /// every stored event at adapter ingress, and still has a live non-withheld
+    /// subscription on the same connection (when the relay client tracks it).
+    ///
+    /// Note that `request_admitted` treats fence-held claims
+    /// (`group.holds_id(claim)`) as range-complete even before `ack_placement`.
+    /// That is safe for compaction because `remove_subscription` transfers
+    /// `stream.claims` into `group.ready_history` and `transport-nostr` caps
+    /// `sync.since` at `fence_held_since`, so compaction neither drops held
+    /// frames nor advances past them.
+    fn batch_settled(&self, state: &AdapterState, account_id: &MemberId, id: &str) -> bool {
+        let Some(relays) = self.subscriptions.get(id) else {
+            return false;
+        };
+        if relays.is_empty() {
+            return false;
+        }
+        if self.request_groups.get(id).is_some_and(|req_groups| {
+            self.unplaced
+                .values()
+                .any(|groups| groups.iter().any(|group_id| req_groups.contains(group_id)))
+        }) {
+            return false;
+        }
+        relays.iter().all(|(relay, replay)| {
+            if *replay != RelayReplay::Eose || !self.request_admitted(id, Some(*relay)) {
+                return false;
+            }
+            let Some(endpoint) = self
+                .endpoint_deadlines
+                .get(id)
+                .and_then(|endpoints| endpoints.get(relay))
+            else {
+                return false;
+            };
+            endpoint.boundary_admitted
+                && endpoint.live_count.is_some_and(|count| !count.withheld)
+                && endpoint.connection.is_none_or(|connection| {
+                    state.relay_connection(account_id, *relay) == Some(connection)
+                })
+        })
+    }
+
+    /// Whether `id` is still awaiting its first stored event or EOSE on every
+    /// relay (so folding it into a replacement batch re-downloads zero stored
+    /// events).
+    fn batch_empty_awaiting(&self, id: &str) -> bool {
+        let Some(relays) = self.subscriptions.get(id) else {
+            return false;
+        };
+        if relays.is_empty() {
+            return false;
+        }
+        relays.iter().all(|(relay, replay)| {
+            if *replay != RelayReplay::Awaiting {
+                return false;
+            }
+            let no_stored = self
+                .stored
+                .get(id)
+                .and_then(|stored| stored.get(relay))
+                .is_none_or(|stored| stored.tally().events == 0);
+            let no_live_count = self
+                .endpoint_deadlines
+                .get(id)
+                .and_then(|endpoints| endpoints.get(relay))
+                .is_none_or(|endpoint| endpoint.live_count.is_none());
+            no_stored && no_live_count
+        })
+    }
+
     fn group_input_snapshots(&self) -> HashMap<GroupId, AccountSubscriptionInput> {
         let mut snapshots = HashMap::with_capacity(self.groups.len());
         for (group_id, group) in &self.groups {
@@ -6462,6 +6558,22 @@ impl AdapterState {
             })
     }
 
+    fn repack_plan_hints(&self, account_id: &MemberId, routes: &AccountRoutes) -> RepackPlanHints {
+        let Some(coverage) = self.account_replay_coverage.get(account_id) else {
+            return RepackPlanHints::default();
+        };
+        let mut hints = RepackPlanHints::default();
+        for batch in &routes.batches {
+            let id = batch.subscription_id();
+            if coverage.batch_settled(self, account_id, &id) {
+                hints.settled_batches.insert(id);
+            } else if coverage.batch_empty_awaiting(&id) {
+                hints.empty_awaiting_batches.insert(id);
+            }
+        }
+        hints
+    }
+
     fn account_group_subscription_inputs(
         &self,
         account_id: &MemberId,
@@ -6803,35 +6915,334 @@ fn batch_family(route: &NostrSubscription) -> Option<BatchFamily> {
     }
 }
 
-/// Repack only the batch families a changed group sync touches, and leave
-/// every other family's live batches as they are.
+/// Per-account replay state consulted by [`plan_family_repacks`] to decide
+/// which untouched partial batches can stay live and which can safely fold or
+/// advance their floor on compaction.
+#[derive(Debug, Default)]
+struct RepackPlanHints {
+    /// Live batch ids whose stored replay finished with `RelayReplay::Eose`,
+    /// was range-admitted at adapter ingress (`request_admitted`, including
+    /// fence-held claims whose floor `transport-nostr` caps via
+    /// `fence_held_since` and whose claims transfer into `ready_history` on
+    /// retirement), and is still live and non-withheld on a matching
+    /// connection.
+    settled_batches: HashSet<String>,
+    /// Live batch ids still awaiting their first stored event or EOSE on every
+    /// relay (so folding them re-downloads zero stored events).
+    empty_awaiting_batches: HashSet<String>,
+}
+
+/// Canonical per-relay budget keys (matching [`RelayUrl`] identity) for a
+/// batch's endpoints, deduplicated so equivalent URL spellings (`wss://r`,
+/// `wss://r/`, `wss://R:443`) share one spare-partial budget without mutating
+/// the original signed route endpoints.
+fn canonical_relay_keys(endpoints: &[TransportEndpoint]) -> Vec<TransportEndpoint> {
+    let mut keys = endpoints
+        .iter()
+        .map(telemetry::relay_index_key)
+        .collect::<Vec<_>>();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// The wider (earlier) of two subscription floors; `None` is unfloored and
+/// therefore widest.
+fn min_floor(a: Option<Timestamp>, b: Option<Timestamp>) -> Option<Timestamp> {
+    a.zip(b).map(|(a, b)| a.min(b))
+}
+
+/// Number of `GROUP_BATCH_ROUTES`-sized REQs required to carry `routes`.
+fn batches_needed(routes: usize) -> usize {
+    routes.div_ceil(GROUP_BATCH_ROUTES)
+}
+
+struct PlanLiveBatch {
+    subscription: NostrSubscription,
+    family: BatchFamily,
+    member_keys: Vec<NostrSubscriptionRouteKey>,
+    is_full: bool,
+    settled: bool,
+    empty_awaiting: bool,
+}
+
+struct PlanWantedRoute {
+    key: NostrSubscriptionRouteKey,
+    carrier: Option<usize>,
+    issue: NostrSubscription,
+    target: BatchFamily,
+    fresh_family: BatchFamily,
+    always: bool,
+}
+
+/// Pre-commit spare partial batch budget across effective families and
+/// canonical relays (#5271).
 ///
-/// A family is repacked when a route leaves it (removed, or added again to
-/// widen its floor), when a route the sync issues joins it, or when its
-/// routes, issued again, would join a family the sync issues: the routes it
-/// re-sends must not leave a fragment of their family behind. A repacked
-/// family's routes are issued at the floor they were issued at, or at the
-/// sync's floor once the activation's replay coverage is complete, since
-/// their live REQs then served everything up to now; an added route takes
-/// its diff's floor. Completed coverage alone changes no family: a family
-/// nothing touches keeps its issued floor and is not re-sent.
+/// Reservations are derived from committed pre-sync routing state
+/// (`routes.groups`, including routes that a pending removal would restore on
+/// rollback) and never decremented during planning, so an uncommitted
+/// compaction or removal in one [`FamilyRepack`] can never lend spare relay
+/// capacity to an unrelated independent [`FamilyRepack`].
+struct SpareBudgetReservation {
+    batch_acct_family: Vec<BatchFamily>,
+    reserved_spares_by_family: HashMap<BatchFamily, usize>,
+    planned_wire_targets_by_family: HashMap<BatchFamily, HashSet<BatchFamily>>,
+    relay_spare_partials: HashMap<TransportEndpoint, usize>,
+    multi_victim_surge_by_relay: HashMap<TransportEndpoint, usize>,
+}
+
+impl SpareBudgetReservation {
+    fn from_live_batches(
+        account_id: &MemberId,
+        sync_since: Option<Timestamp>,
+        committed_groups: &[TransportGroupSubscription],
+        live_batches: &[PlanLiveBatch],
+        wanted: &[PlanWantedRoute],
+        wanted_idx_by_key: &HashMap<NostrSubscriptionRouteKey, usize>,
+    ) -> Self {
+        let committed_prior = prior_group_route_keys(account_id, committed_groups);
+        let committed_fresh_by_key = committed_groups
+            .iter()
+            .map(|group| {
+                let key = group_route_key(account_id, group);
+                let (_, fresh) =
+                    group_route_since(group, committed_prior.contains(&key), sync_since);
+                (key, (normalized_endpoints(&group.endpoints), fresh))
+            })
+            .collect::<HashMap<_, _>>();
+
+        fn effective_family<'a>(
+            batch: &PlanLiveBatch,
+            lookup: impl Fn(&NostrSubscriptionRouteKey) -> Option<&'a BatchFamily>,
+        ) -> BatchFamily {
+            if batch.member_keys.is_empty() {
+                return batch.family.clone();
+            }
+            let mut uniform: Option<&'a BatchFamily> = None;
+            for key in &batch.member_keys {
+                let Some(fresh) = lookup(key) else {
+                    return batch.family.clone();
+                };
+                match uniform {
+                    None => uniform = Some(fresh),
+                    Some(prev) if prev == fresh => {}
+                    Some(_) => return batch.family.clone(),
+                }
+            }
+            uniform.cloned().unwrap_or_else(|| batch.family.clone())
+        }
+
+        let count_relay_spares = |families: &[BatchFamily]| {
+            let mut partials_by_family = HashMap::<BatchFamily, usize>::new();
+            for (b_idx, batch) in live_batches.iter().enumerate() {
+                if !batch.is_full && !batch.member_keys.is_empty() {
+                    *partials_by_family
+                        .entry(families[b_idx].clone())
+                        .or_default() += 1;
+                }
+            }
+            let mut relay_spares = HashMap::<TransportEndpoint, usize>::new();
+            for (family, &count) in &partials_by_family {
+                let spare = count.saturating_sub(1);
+                if spare > 0 {
+                    for relay_key in canonical_relay_keys(&family.0) {
+                        *relay_spares.entry(relay_key).or_default() += spare;
+                    }
+                }
+            }
+            (partials_by_family, relay_spares)
+        };
+
+        // Purely committed pre-sync accounting (immune to pending removals,
+        // additions, or role shifts that a failed repack would restore).
+        let committed_acct_family = live_batches
+            .iter()
+            .map(|batch| effective_family(batch, |key| committed_fresh_by_key.get(key)))
+            .collect::<Vec<_>>();
+        let (_, committed_relay_spares) = count_relay_spares(&committed_acct_family);
+
+        // Sync-aware accounting that preserves removed members' committed fresh
+        // families so pending removals cannot re-bucket a dirty batch into a
+        // newer family and release relay capacity before commit.
+        let batch_acct_family = live_batches
+            .iter()
+            .map(|batch| {
+                effective_family(batch, |key| {
+                    wanted_idx_by_key
+                        .get(key)
+                        .map(|&idx| &wanted[idx].fresh_family)
+                        .or_else(|| committed_fresh_by_key.get(key))
+                })
+            })
+            .collect::<Vec<_>>();
+        let (initial_partials_by_family, post_sync_relay_spares) =
+            count_relay_spares(&batch_acct_family);
+
+        let reserved_spares_by_family = initial_partials_by_family
+            .into_iter()
+            .filter_map(|(family, count)| {
+                let spares = count.saturating_sub(1);
+                (spares > 0).then_some((family, spares))
+            })
+            .collect();
+
+        let mut relay_spare_partials = committed_relay_spares;
+        for (relay_key, post_sync_spares) in post_sync_relay_spares {
+            let entry = relay_spare_partials.entry(relay_key).or_default();
+            *entry = (*entry).max(post_sync_spares);
+        }
+
+        Self {
+            batch_acct_family,
+            reserved_spares_by_family,
+            planned_wire_targets_by_family: HashMap::new(),
+            relay_spare_partials,
+            multi_victim_surge_by_relay: HashMap::new(),
+        }
+    }
+
+    fn batch_family(&self, b_idx: usize) -> &BatchFamily {
+        &self.batch_acct_family[b_idx]
+    }
+
+    fn family_reserved_spares(&self, family: &BatchFamily) -> usize {
+        self.reserved_spares_by_family
+            .get(family)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn planned_wire_targets(&self, family: &BatchFamily) -> Option<&HashSet<BatchFamily>> {
+        self.planned_wire_targets_by_family.get(family)
+    }
+
+    fn remove_planned_wire_target(&mut self, family: &BatchFamily, wire_target: &BatchFamily) {
+        if let Some(targets) = self.planned_wire_targets_by_family.get_mut(family) {
+            targets.remove(wire_target);
+        }
+    }
+
+    fn relay_exceeds_cap(
+        &self,
+        relay_keys: &[TransportEndpoint],
+        additional_spares: usize,
+    ) -> bool {
+        additional_spares > 0
+            && relay_keys.iter().any(|relay_key| {
+                self.relay_spare_partials
+                    .get(relay_key)
+                    .copied()
+                    .unwrap_or(0)
+                    + additional_spares
+                    > MAX_SPARE_PARTIAL_BATCHES_PER_RELAY
+            })
+    }
+
+    fn can_absorb_multi_victim_surge(
+        &self,
+        relay_keys: &[TransportEndpoint],
+        surge: usize,
+    ) -> bool {
+        surge == 0
+            || relay_keys.iter().all(|relay_key| {
+                self.multi_victim_surge_by_relay
+                    .get(relay_key)
+                    .copied()
+                    .unwrap_or(0)
+                    + surge
+                    <= MAX_MULTI_VICTIM_EXTRA_REQS_PER_RELAY
+            })
+    }
+
+    fn record_multi_victim_surge(&mut self, relay_keys: &[TransportEndpoint], surge: usize) {
+        if surge > 0 {
+            for relay_key in relay_keys {
+                *self
+                    .multi_victim_surge_by_relay
+                    .entry(relay_key.clone())
+                    .or_default() += surge;
+            }
+        }
+    }
+
+    fn record_planned_partial(
+        &mut self,
+        family: &BatchFamily,
+        final_wire_target: BatchFamily,
+        relay_keys: &[TransportEndpoint],
+        projected_spares: usize,
+    ) {
+        let prev = self.family_reserved_spares(family);
+        let additional_spares = projected_spares.saturating_sub(prev);
+        if additional_spares > 0 {
+            self.reserved_spares_by_family
+                .insert(family.clone(), projected_spares);
+            for relay_key in relay_keys {
+                *self
+                    .relay_spare_partials
+                    .entry(relay_key.clone())
+                    .or_default() += additional_spares;
+            }
+        }
+        self.planned_wire_targets_by_family
+            .entry(family.clone())
+            .or_default()
+            .insert(final_wire_target);
+    }
+}
+
+/// Plan the minimal set of batch replacements and additions for a changed
+/// group sync (#2266, #2583, #5271).
 ///
-/// Families that share a route or a family key change together, so each
-/// returned repack is a connected set of them, numbered in the order the
-/// sync lists their routes from the account's next batch.
+/// Only live batches that directly carry a removed route, a widened route, or
+/// a route marked in `reissue_routes` are forced dirty. Untouched full
+/// (`GROUP_BATCH_ROUTES`) batches are never replaced. Untouched partial
+/// batches are preserved when spare REQ capacity allows (up to
+/// [`MAX_SPARE_PARTIAL_BATCHES_PER_FAMILY`] extra partial per effective family
+/// and [`MAX_SPARE_PARTIAL_BATCHES_PER_RELAY`] across all families sharing any
+/// canonical relay), avoiding redundant historical replays of established
+/// groups on joins.
+///
+/// Every live partial batch is reserved from committed pre-sync routing state
+/// (`SpareBudgetReservation`) — including routes that a pending removal would
+/// restore on rollback — and reservations are never decremented during
+/// planning, so uncommitted dirtying, removals, or compaction on one family
+/// never release spare capacity for an unrelated independent [`FamilyRepack`].
+///
+/// When a partial batch is still awaiting its first event/EOSE on every relay
+/// (`empty_awaiting_batches`), it folds at zero replay cost. When adding a new
+/// partial batch would exceed the per-family or per-relay spare cap, compaction
+/// matches live partial batches in the incoming batch's effective accounting
+/// family (counting each already-dirty/planned replacement once by final wire
+/// target), first merges into any fitting already-dirty/planned same-family
+/// replacement so untouched batches stay live, then prefers uniform settled
+/// partials (Tier 0, smallest-first) and mixed-target partials absorbable at
+/// `target`'s floor (Tier 1), and falls back to debt-preserving compaction of
+/// unsettled/delegated partials (Tier 2) at the widest existing required floor
+/// (never advancing an unsettled batch's floor). Single victims are folded only
+/// when accounting for coexisting routes at the final wire floor still saves a
+/// REQ without raising peak add-before-close REQs; if caps remain exceeded and
+/// no single victim fits, bounded multi-victim compaction folds the smallest
+/// subset of settled (Tier 0/1) victims that strictly reduces total REQs within
+/// [`MAX_MULTI_VICTIM_EXTRA_REQS_PER_RELAY`]. A compacted uniform batch
+/// advances its floor to `sync.since` only when that batch itself is settled
+/// (`batch_settled`, which relies on `request_admitted`, fence-claim transfer
+/// into `ready_history`, and the caller's fence-capped `sync.since`);
+/// untouched batches always retain their original lower floors on the wire.
+///
+/// Connected dirty batches and target families form independent
+/// [`FamilyRepack`] units that commit or roll back atomically.
 fn plan_family_repacks(
     sync: &TransportGroupSync,
     routes: &AccountRoutes,
     added: &[NostrSubscription],
     removed: &[NostrSubscription],
-    replay_complete: bool,
+    hints: &RepackPlanHints,
     target_group: Option<&GroupId>,
 ) -> Vec<FamilyRepack> {
     let account_id = &sync.account_id;
-    // The live families, and the one that carries each live route.
-    let mut live = HashMap::<BatchFamily, Vec<NostrSubscription>>::new();
-    let mut live_order = Vec::new();
-    let mut carried_by = HashMap::new();
+    let mut live_batches = Vec::new();
+    let mut carried_by = HashMap::<NostrSubscriptionRouteKey, usize>::new();
     for batch in &routes.batches {
         let NostrSubscription::GroupBatch {
             routes: members,
@@ -6842,7 +7253,10 @@ fn plan_family_repacks(
         else {
             continue;
         };
+        let b_idx = live_batches.len();
         let family = (normalized_endpoints(endpoints), *since);
+        let id = batch.subscription_id();
+        let mut member_keys = Vec::with_capacity(members.len());
         for member in members {
             let key = NostrSubscriptionRouteKey::Group {
                 account_id: account_id.clone(),
@@ -6850,97 +7264,685 @@ fn plan_family_repacks(
                 transport_group_id: member.transport_group_id.clone(),
                 endpoints: family.0.clone(),
             };
-            carried_by.insert(key, family.clone());
+            carried_by.insert(key.clone(), b_idx);
+            member_keys.push(key);
         }
-        live.entry(family.clone())
-            .or_insert_with(|| {
-                live_order.push(family);
-                Vec::new()
-            })
-            .push(batch.clone());
+        live_batches.push(PlanLiveBatch {
+            subscription: batch.clone(),
+            family,
+            member_keys,
+            is_full: members.len() >= GROUP_BATCH_ROUTES,
+            settled: hints.settled_batches.contains(&id),
+            empty_awaiting: hints.empty_awaiting_batches.contains(&id),
+        });
     }
 
-    // Each wanted route, the family carrying it now, and the REQ that issues
-    // it if its family is repacked. A route no live batch carries is always
-    // issued.
     let added = added
         .iter()
         .map(|route| (route.route_key(), route.clone()))
         .collect::<HashMap<_, _>>();
     let prior_route_keys = prior_group_route_keys(account_id, &sync.group_subscriptions);
-    let wanted = sync
+    let mut wanted = sync
         .group_subscriptions
         .iter()
         .map(|group| {
             let key = group_route_key(account_id, group);
-            let carrier = carried_by.get(&key).cloned();
+            let carrier = carried_by.get(&key).copied();
+            let (_, fresh) = group_route_since(group, prior_route_keys.contains(&key), sync.since);
             let issue = added.get(&key).cloned().unwrap_or_else(|| {
-                let (_, fresh) =
-                    group_route_since(group, prior_route_keys.contains(&key), sync.since);
-                let since = match &carrier {
-                    Some((_, issued)) if !replay_complete => issued
-                        .zip(fresh)
-                        .map(|(issued, requested)| issued.min(requested)),
+                let since = match carrier {
+                    Some(b_idx) if !live_batches[b_idx].settled => {
+                        min_floor(live_batches[b_idx].family.1, fresh)
+                    }
                     _ => fresh,
                 };
                 group_subscription(account_id, group, since, routes.attempt)
             });
             let target = batch_family(&issue).expect("a group route has a family");
+            let fresh_family = (target.0.clone(), fresh);
             let always = added.contains_key(&key) || carrier.is_none();
-            (key, carrier, issue, target, always)
+            PlanWantedRoute {
+                key,
+                carrier,
+                issue,
+                target,
+                fresh_family,
+                always,
+            }
         })
         .collect::<Vec<_>>();
 
-    let mut dirty = removed
+    // Index each wanted route by key for O(1) batch-member lookups.
+    let wanted_idx_by_key = wanted
+        .iter()
+        .enumerate()
+        .map(|(idx, route)| (route.key.clone(), idx))
+        .collect::<HashMap<_, _>>();
+
+    // 1. Mark batches forced dirty by removed routes, widened routes, or
+    //    explicit `reissue_routes`.
+    let mut dirty_batches = removed
         .iter()
         .chain(added.values())
-        .filter_map(|route| carried_by.get(&route.route_key()).cloned())
+        .filter_map(|route| carried_by.get(&route.route_key()).copied())
         .collect::<HashSet<_>>();
-    for (key, carrier, _, _, _) in &wanted {
+    for route in &wanted {
         if let NostrSubscriptionRouteKey::Group {
             group_id,
             transport_group_id,
             ..
-        } = key
+        } = &route.key
             && target_group.is_none_or(|target| target == group_id)
             && <[u8; 32]>::try_from(transport_group_id.as_slice())
                 .ok()
                 .is_some_and(|id| routes.reissue_routes.contains(&id))
-            && let Some(family) = carrier
+            && let Some(b_idx) = route.carrier
         {
-            dirty.insert(family.clone());
+            dirty_batches.insert(b_idx);
         }
-    }
-    let issued = |dirty: &HashSet<BatchFamily>, carrier: &Option<BatchFamily>, always: bool| {
-        always
-            || carrier
-                .as_ref()
-                .is_some_and(|family| dirty.contains(family))
-    };
-    loop {
-        let targets = wanted
-            .iter()
-            .filter(|(_, carrier, _, _, always)| issued(&dirty, carrier, *always))
-            .map(|(_, _, _, target, _)| target)
-            .collect::<HashSet<_>>();
-        let joined = wanted
-            .iter()
-            .filter_map(|(_, carrier, _, target, _)| {
-                let family = carrier.as_ref()?;
-                (!dirty.contains(family) && (targets.contains(family) || targets.contains(target)))
-                    .then(|| family.clone())
-            })
-            .collect::<Vec<_>>();
-        if joined.is_empty() {
-            break;
-        }
-        dirty.extend(joined);
     }
 
-    // Join each issued route's family to the one it lands in.
-    let mut parent = dirty
+    let route_issued = |dirty: &HashSet<usize>, route: &PlanWantedRoute| {
+        route.always || route.carrier.is_some_and(|b_idx| dirty.contains(&b_idx))
+    };
+
+    // 2. Cheaply fold untouched partial batches in touched families that are
+    //    still awaiting their first stored event / EOSE (zero re-download cost).
+    let initial_targets = wanted
         .iter()
-        .map(|family| (family.clone(), family.clone()))
+        .filter(|route| route_issued(&dirty_batches, route))
+        .map(|route| route.target.clone())
+        .collect::<HashSet<_>>();
+    for (b_idx, batch) in live_batches.iter().enumerate() {
+        if !dirty_batches.contains(&b_idx)
+            && !batch.is_full
+            && batch.empty_awaiting
+            && !batch.member_keys.is_empty()
+            && batch.member_keys.iter().all(|key| {
+                wanted_idx_by_key
+                    .get(key)
+                    .is_some_and(|&idx| wanted[idx].target == batch.family)
+            })
+            && initial_targets.contains(&batch.family)
+        {
+            dirty_batches.insert(b_idx);
+        }
+    }
+
+    // 3. Enforce per-family and per-canonical-relay spare partial batch budgets
+    //    using pre-commit reservations from committed routing state.
+    let mut budget = SpareBudgetReservation::from_live_batches(
+        account_id,
+        sync.since,
+        &routes.groups,
+        &live_batches,
+        &wanted,
+        &wanted_idx_by_key,
+    );
+
+    let mut target_order = Vec::<BatchFamily>::new();
+    let mut seen_targets = HashSet::<BatchFamily>::new();
+    for route in &wanted {
+        if route_issued(&dirty_batches, route) && seen_targets.insert(route.target.clone()) {
+            target_order.push(route.target.clone());
+        }
+    }
+
+    let pin_routes_to = |wanted: &mut [PlanWantedRoute],
+                         indices: &[usize],
+                         endpoints: &[TransportEndpoint],
+                         floor: Option<Timestamp>| {
+        let compacted_target = (endpoints.to_vec(), floor);
+        for &idx in indices {
+            if let NostrSubscription::Group { since, .. } = &mut wanted[idx].issue {
+                *since = floor;
+            }
+            wanted[idx].target = compacted_target.clone();
+        }
+    };
+
+    for target in target_order {
+        let mut pinned_indices = Vec::<usize>::new();
+        let mut pinned_set = HashSet::<usize>::new();
+        for (idx, route) in wanted.iter().enumerate() {
+            if route.target == target && route_issued(&dirty_batches, route) {
+                pinned_set.insert(idx);
+                pinned_indices.push(idx);
+            }
+        }
+        let mut issued_count = pinned_indices.len();
+        let mut incoming_partials = usize::from(!issued_count.is_multiple_of(GROUP_BATCH_ROUTES));
+        if incoming_partials == 0 {
+            continue;
+        }
+
+        // Effective accounting family that the incoming partial batch will
+        // occupy after commit: its uniform `fresh_family` (matching how
+        // `SpareBudgetReservation` buckets live partials even when an unsettled
+        // batch reissues survivors at an older wire floor), falling back to
+        // `target` when the issued routes carry mixed `fresh_family`s.
+        let acct_family = {
+            let mut uniform: Option<&BatchFamily> = None;
+            let mut mixed = false;
+            for &idx in &pinned_indices {
+                let fresh = &wanted[idx].fresh_family;
+                match uniform {
+                    None => uniform = Some(fresh),
+                    Some(prev) if prev == fresh => {}
+                    Some(_) => {
+                        mixed = true;
+                        break;
+                    }
+                }
+            }
+            if mixed {
+                target.clone()
+            } else {
+                uniform.cloned().unwrap_or_else(|| target.clone())
+            }
+        };
+
+        let initial_spares = budget.family_reserved_spares(&acct_family);
+        let target_relay_keys = canonical_relay_keys(&target.0);
+
+        // Families whose dirty batches carry surviving routes (or are targeted
+        // by issued routes) can fail and roll back; a 0-surviving-route dirty
+        // batch whose wire family is isolated has an empty `repack.batches` and
+        // commits unconditionally in `commit_group_sync`.
+        let mut rollbackable_dirty_families = wanted
+            .iter()
+            .filter(|route| route_issued(&dirty_batches, route))
+            .map(|route| route.target.clone())
+            .collect::<HashSet<_>>();
+        for &b_idx in &dirty_batches {
+            if live_batches[b_idx]
+                .member_keys
+                .iter()
+                .any(|key| wanted_idx_by_key.contains_key(key))
+            {
+                rollbackable_dirty_families.insert(live_batches[b_idx].family.clone());
+            }
+        }
+
+        // Classify every live partial batch and already-planned partial wire
+        // target occupying `acct_family`, counting each dirty-batch / planned
+        // replacement component ONCE by its final wire target:
+        // - Dirty batches already owned by `target` replace atomically with it.
+        // - Other dirty batches and earlier planned wire targets in
+        //   `acct_family` are grouped by wire target (`other_groups`), with
+        //   worst-case count `dirty_batches.len().max(1)` so a dirty batch and
+        //   its own planned replacement are never double-counted.
+        // - Untouched partial batches in `acct_family` split into three tiers:
+        //     tier 0 (uniform): all surviving members already target `target`;
+        //     tier 1 (mixed/wire): absorbable at `target.1` without widening
+        //       past live floor or narrowing any surviving member's floor;
+        //     tier 2 (debt-preserving): unsettled/delegated/older-floor batches
+        //       compacted at the widest required floor (`min_floor`) so replay
+        //       debt is never narrowed and caps are never bypassed.
+        struct OtherIssuedGroup {
+            wire_target: BatchFamily,
+            dirty_batches: Vec<usize>,
+            count: usize,
+        }
+        let mut other_groups_map = HashMap::<BatchFamily, Vec<usize>>::new();
+        let mut other_groups_order = Vec::<BatchFamily>::new();
+        let mut dirty_rollbackable_empty = Vec::<usize>::new();
+        let mut victims = Vec::<(u8, usize, usize)>::new(); // (tier, route_count, b_idx)
+        for (b_idx, batch) in live_batches.iter().enumerate() {
+            if batch.is_full
+                || batch.member_keys.is_empty()
+                || budget.batch_family(b_idx) != &acct_family
+            {
+                continue;
+            }
+            if dirty_batches.contains(&b_idx) {
+                let mut any_surviving = false;
+                let mut owned_by_target = false;
+                let mut uniform_surviving_target: Option<&BatchFamily> = None;
+                let mut mixed_surviving_target = false;
+                for key in &batch.member_keys {
+                    if let Some(&idx) = wanted_idx_by_key.get(key) {
+                        any_surviving = true;
+                        let member_target = &wanted[idx].target;
+                        if member_target == &target {
+                            owned_by_target = true;
+                        }
+                        match uniform_surviving_target {
+                            None => uniform_surviving_target = Some(member_target),
+                            Some(prev) if prev == member_target => {}
+                            Some(_) => mixed_surviving_target = true,
+                        }
+                    }
+                }
+                if !owned_by_target {
+                    if any_surviving {
+                        let wire_target = if mixed_surviving_target {
+                            batch.family.clone()
+                        } else {
+                            uniform_surviving_target
+                                .cloned()
+                                .unwrap_or_else(|| batch.family.clone())
+                        };
+                        if !other_groups_map.contains_key(&wire_target) {
+                            other_groups_order.push(wire_target.clone());
+                        }
+                        other_groups_map.entry(wire_target).or_default().push(b_idx);
+                    } else if batch.family != target
+                        && rollbackable_dirty_families.contains(&batch.family)
+                    {
+                        dirty_rollbackable_empty.push(b_idx);
+                    }
+                }
+                continue;
+            }
+
+            let all_uniform = batch.member_keys.iter().all(|key| {
+                wanted_idx_by_key
+                    .get(key)
+                    .is_some_and(|&idx| wanted[idx].target == target)
+            });
+            if all_uniform {
+                victims.push((0, batch.member_keys.len(), b_idx));
+                continue;
+            }
+
+            let can_absorb_at_target = batch.family.0 == target.0
+                && !floor_widens(target.1, batch.family.1)
+                && batch.member_keys.iter().all(|key| {
+                    wanted_idx_by_key.get(key).is_some_and(|&idx| {
+                        let member_since = wanted[idx].target.1;
+                        !floor_widens(member_since, target.1)
+                    })
+                });
+            if can_absorb_at_target {
+                victims.push((1, batch.member_keys.len(), b_idx));
+            } else {
+                victims.push((2, batch.member_keys.len(), b_idx));
+            }
+        }
+        if let Some(planned_targets) = budget.planned_wire_targets(&acct_family) {
+            let mut planned_sorted = planned_targets.iter().cloned().collect::<Vec<_>>();
+            planned_sorted.sort();
+            for planned_wire_target in planned_sorted {
+                if planned_wire_target != target
+                    && !other_groups_map.contains_key(&planned_wire_target)
+                {
+                    other_groups_order.push(planned_wire_target.clone());
+                    other_groups_map.insert(planned_wire_target, Vec::new());
+                }
+            }
+        }
+        let mut other_groups = other_groups_order
+            .into_iter()
+            .filter_map(|wire_target| {
+                let dirty = other_groups_map.remove(&wire_target)?;
+                let count = dirty.len().max(1);
+                Some(OtherIssuedGroup {
+                    wire_target,
+                    dirty_batches: dirty,
+                    count,
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut non_compactable_kept =
+            other_groups.iter().map(|g| g.count).sum::<usize>() + dirty_rollbackable_empty.len();
+
+        victims.sort_unstable_by_key(|&(tier, route_count, b_idx)| {
+            (tier, route_count, std::cmp::Reverse(b_idx))
+        });
+
+        let exceeds_cap =
+            |remaining_kept: usize, incoming_partials: usize, budget: &SpareBudgetReservation| {
+                let projected_spares = (remaining_kept + incoming_partials).saturating_sub(1);
+                let family_over = projected_spares > MAX_SPARE_PARTIAL_BATCHES_PER_FAMILY;
+                let additional_spares = projected_spares.saturating_sub(initial_spares);
+                let relay_over = budget.relay_exceeds_cap(&target_relay_keys, additional_spares);
+                family_over || relay_over
+            };
+
+        let mut compacted_floor = target.1;
+
+        // Step 3A: Before touching any untouched live batch, try merging into
+        // an already-dirty or already-planned same-`acct_family` replacement
+        // group whenever doing so saves a REQ (e.g., fitting a newly joined
+        // route into a dirty unsettled batch's 44 survivors at floor 100 while
+        // keeping untouched partial batches live and peak REQs within cap).
+        let mut merged_other_targets = HashSet::<BatchFamily>::new();
+        for group_idx in 0..other_groups.len() {
+            if incoming_partials != 1 {
+                break;
+            }
+            if merged_other_targets.contains(&other_groups[group_idx].wire_target) {
+                continue;
+            }
+            let remaining_kept = non_compactable_kept + victims.len();
+            if !exceeds_cap(remaining_kept, incoming_partials, &budget) {
+                break;
+            }
+            let group_wire_target = other_groups[group_idx].wire_target.clone();
+            if group_wire_target.0 != target.0 {
+                continue;
+            }
+            let mut new_indices = Vec::new();
+            let mut seen_new = HashSet::new();
+            let mut candidate_floor = min_floor(compacted_floor, group_wire_target.1);
+            for (idx, route) in wanted.iter().enumerate() {
+                if route.target == group_wire_target
+                    && route_issued(&dirty_batches, route)
+                    && !pinned_set.contains(&idx)
+                    && seen_new.insert(idx)
+                {
+                    candidate_floor = min_floor(candidate_floor, route.target.1);
+                    new_indices.push(idx);
+                }
+            }
+            for &dirty_idx in &other_groups[group_idx].dirty_batches {
+                candidate_floor = min_floor(candidate_floor, live_batches[dirty_idx].family.1);
+                for key in &live_batches[dirty_idx].member_keys {
+                    if let Some(&idx) = wanted_idx_by_key.get(key)
+                        && !pinned_set.contains(&idx)
+                        && seen_new.insert(idx)
+                    {
+                        candidate_floor = min_floor(candidate_floor, wanted[idx].target.1);
+                        new_indices.push(idx);
+                    }
+                }
+            }
+            if new_indices.is_empty() {
+                continue;
+            }
+            let candidate_wire_target = (target.0.clone(), candidate_floor);
+            let extra_coexisting_indices = wanted
+                .iter()
+                .enumerate()
+                .filter(|(idx, route)| {
+                    !pinned_set.contains(idx)
+                        && !seen_new.contains(idx)
+                        && route_issued(&dirty_batches, route)
+                        && route.target == candidate_wire_target
+                })
+                .map(|(idx, _)| idx)
+                .collect::<Vec<_>>();
+            let extra_coexisting = extra_coexisting_indices.len();
+            let new_before = batches_needed(extra_coexisting)
+                + batches_needed(issued_count)
+                + batches_needed(new_indices.len());
+            let new_after = batches_needed(extra_coexisting + issued_count + new_indices.len());
+            if new_after >= new_before {
+                continue;
+            }
+            compacted_floor = candidate_floor;
+            let mut added_routes = 0usize;
+            for idx in new_indices.into_iter().chain(extra_coexisting_indices) {
+                if pinned_set.insert(idx) {
+                    pinned_indices.push(idx);
+                    added_routes += 1;
+                }
+            }
+            pin_routes_to(&mut wanted, &pinned_indices, &target.0, compacted_floor);
+            non_compactable_kept =
+                non_compactable_kept.saturating_sub(other_groups[group_idx].count);
+            merged_other_targets.insert(group_wire_target.clone());
+            budget.remove_planned_wire_target(&acct_family, &group_wire_target);
+            if extra_coexisting > 0 && candidate_wire_target != group_wire_target {
+                for other in &other_groups {
+                    if other.wire_target == candidate_wire_target
+                        && merged_other_targets.insert(other.wire_target.clone())
+                    {
+                        non_compactable_kept = non_compactable_kept.saturating_sub(other.count);
+                        budget.remove_planned_wire_target(&acct_family, &other.wire_target);
+                    }
+                }
+            }
+            issued_count += added_routes;
+            incoming_partials = usize::from(!issued_count.is_multiple_of(GROUP_BATCH_ROUTES));
+        }
+        other_groups.retain(|group| !merged_other_targets.contains(&group.wire_target));
+
+        // Step 3B: Single-victim untouched compaction (Tiers 0, 1, 2). Fold a
+        // victim only when accounting for coexisting routes already issued at
+        // the resulting wire floor strictly saves a REQ without raising peak
+        // add-before-close REQs.
+        let mut skipped_victims = Vec::<(u8, usize, usize)>::new();
+        let mut next_victim = 0usize;
+        while incoming_partials == 1 && next_victim < victims.len() {
+            let remaining_kept =
+                non_compactable_kept + skipped_victims.len() + (victims.len() - next_victim);
+            if !exceeds_cap(remaining_kept, incoming_partials, &budget) {
+                break;
+            }
+            let (tier, victim_routes, victim_idx) = victims[next_victim];
+            next_victim += 1;
+
+            let mut candidate_floor = compacted_floor;
+            if tier == 2 {
+                for key in &live_batches[victim_idx].member_keys {
+                    if let Some(&idx) = wanted_idx_by_key.get(key) {
+                        candidate_floor = min_floor(candidate_floor, wanted[idx].target.1);
+                    }
+                }
+                candidate_floor = min_floor(candidate_floor, live_batches[victim_idx].family.1);
+            }
+            let candidate_wire_target = (target.0.clone(), candidate_floor);
+            let coexisting_indices = wanted
+                .iter()
+                .enumerate()
+                .filter(|(idx, route)| {
+                    !pinned_set.contains(idx)
+                        && route_issued(&dirty_batches, route)
+                        && route.target == candidate_wire_target
+                })
+                .map(|(idx, _)| idx)
+                .collect::<Vec<_>>();
+            let coexisting_count = coexisting_indices.len();
+            let new_before = batches_needed(coexisting_count) + batches_needed(issued_count);
+            let reqs_before = new_before + 1;
+            let new_after = batches_needed(coexisting_count + issued_count + victim_routes);
+            if new_after > new_before || new_after >= reqs_before {
+                skipped_victims.push((tier, victim_routes, victim_idx));
+                continue;
+            }
+
+            dirty_batches.insert(victim_idx);
+            let mut added_routes = 0usize;
+            for idx in coexisting_indices {
+                if pinned_set.insert(idx) {
+                    pinned_indices.push(idx);
+                    added_routes += 1;
+                }
+            }
+            if coexisting_count > 0 {
+                let mut absorbed_count = 0usize;
+                other_groups.retain(|group| {
+                    if group.wire_target == candidate_wire_target {
+                        absorbed_count += group.count;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                non_compactable_kept = non_compactable_kept.saturating_sub(absorbed_count);
+                budget.remove_planned_wire_target(&acct_family, &candidate_wire_target);
+            }
+            for key in &live_batches[victim_idx].member_keys {
+                if let Some(&idx) = wanted_idx_by_key.get(key)
+                    && pinned_set.insert(idx)
+                {
+                    pinned_indices.push(idx);
+                    added_routes += 1;
+                }
+            }
+            compacted_floor = candidate_floor;
+            if tier >= 1 || compacted_floor != target.1 {
+                pin_routes_to(&mut wanted, &pinned_indices, &target.0, compacted_floor);
+            }
+            issued_count += added_routes;
+            incoming_partials = usize::from(!issued_count.is_multiple_of(GROUP_BATCH_ROUTES));
+        }
+
+        // Step 3C: Bounded multi-victim compaction for settled (Tier 0/1)
+        // skipped victims when no single victim fit (e.g., repeated 26-route
+        // joins: `26 + 26 + 26 = 78 -> [50, 28]`). Unsettled Tier 2 victims
+        // are excluded so multi-victim expansion never replays unsettled
+        // history or surges peak REQs on tight unsettled relays.
+        let mut skipped_unsettled = Vec::<(u8, usize, usize)>::new();
+        let mut skipped_settled = Vec::<(u8, usize, usize)>::new();
+        for victim in skipped_victims {
+            if victim.0 <= 1 {
+                skipped_settled.push(victim);
+            } else {
+                skipped_unsettled.push(victim);
+            }
+        }
+        while incoming_partials == 1 && !skipped_settled.is_empty() {
+            let remaining_kept = non_compactable_kept
+                + skipped_unsettled.len()
+                + skipped_settled.len()
+                + (victims.len() - next_victim);
+            if !exceeds_cap(remaining_kept, incoming_partials, &budget) {
+                break;
+            }
+            let candidate_wire_target = (target.0.clone(), compacted_floor);
+            let coexisting_indices = wanted
+                .iter()
+                .enumerate()
+                .filter(|(idx, route)| {
+                    !pinned_set.contains(idx)
+                        && route_issued(&dirty_batches, route)
+                        && route.target == candidate_wire_target
+                })
+                .map(|(idx, _)| idx)
+                .collect::<Vec<_>>();
+            let coexisting_count = coexisting_indices.len();
+            let new_before = batches_needed(coexisting_count) + batches_needed(issued_count);
+
+            let mut sum_routes = 0usize;
+            let mut chosen_k = None;
+            let mut chosen_surge = 0usize;
+            for (pos, &(_, victim_routes, _)) in skipped_settled.iter().enumerate() {
+                sum_routes += victim_routes;
+                let k = pos + 1;
+                let reqs_before = new_before + k;
+                let new_after = batches_needed(coexisting_count + issued_count + sum_routes);
+                if new_after < reqs_before {
+                    let surge = new_after.saturating_sub(new_before);
+                    if budget.can_absorb_multi_victim_surge(&target_relay_keys, surge) {
+                        chosen_k = Some(k);
+                        chosen_surge = surge;
+                    }
+                    break;
+                }
+            }
+            let Some(k) = chosen_k else {
+                break;
+            };
+            budget.record_multi_victim_surge(&target_relay_keys, chosen_surge);
+            let mut added_routes = 0usize;
+            for idx in coexisting_indices {
+                if pinned_set.insert(idx) {
+                    pinned_indices.push(idx);
+                    added_routes += 1;
+                }
+            }
+            if coexisting_count > 0 {
+                let mut absorbed_count = 0usize;
+                other_groups.retain(|group| {
+                    if group.wire_target == candidate_wire_target {
+                        absorbed_count += group.count;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                non_compactable_kept = non_compactable_kept.saturating_sub(absorbed_count);
+                budget.remove_planned_wire_target(&acct_family, &candidate_wire_target);
+            }
+            let mut any_tier_1 = false;
+            for (tier, _, victim_idx) in skipped_settled.drain(..k) {
+                any_tier_1 |= tier >= 1;
+                dirty_batches.insert(victim_idx);
+                for key in &live_batches[victim_idx].member_keys {
+                    if let Some(&idx) = wanted_idx_by_key.get(key)
+                        && pinned_set.insert(idx)
+                    {
+                        pinned_indices.push(idx);
+                        added_routes += 1;
+                    }
+                }
+            }
+            if any_tier_1 || compacted_floor != target.1 {
+                pin_routes_to(&mut wanted, &pinned_indices, &target.0, compacted_floor);
+            }
+            issued_count += added_routes;
+            incoming_partials = usize::from(!issued_count.is_multiple_of(GROUP_BATCH_ROUTES));
+        }
+
+        let remaining_skipped = skipped_unsettled.len() + skipped_settled.len();
+
+        // Step 3D: Fallback for rollbackable 0-surviving-route dirty batches
+        // sharing a wire family with other dirty routes.
+        for dirty_idx in dirty_rollbackable_empty {
+            if incoming_partials != 1 {
+                break;
+            }
+            let remaining_kept =
+                non_compactable_kept + remaining_skipped + (victims.len() - next_victim);
+            if !exceeds_cap(remaining_kept, incoming_partials, &budget) {
+                break;
+            }
+            let dirty_family = live_batches[dirty_idx].family.clone();
+            let mut new_indices = Vec::new();
+            let mut seen_new = HashSet::new();
+            for &other_idx in &dirty_batches {
+                if live_batches[other_idx].family == dirty_family {
+                    for key in &live_batches[other_idx].member_keys {
+                        if let Some(&idx) = wanted_idx_by_key.get(key)
+                            && !pinned_set.contains(&idx)
+                            && seen_new.insert(idx)
+                        {
+                            new_indices.push(idx);
+                        }
+                    }
+                }
+            }
+            let tail = issued_count % GROUP_BATCH_ROUTES;
+            if tail + new_indices.len() > GROUP_BATCH_ROUTES {
+                continue;
+            }
+            compacted_floor = min_floor(compacted_floor, dirty_family.1);
+            for &idx in &new_indices {
+                compacted_floor = min_floor(compacted_floor, wanted[idx].target.1);
+                pinned_set.insert(idx);
+                pinned_indices.push(idx);
+            }
+            pin_routes_to(&mut wanted, &pinned_indices, &target.0, compacted_floor);
+            non_compactable_kept -= 1;
+            issued_count += new_indices.len();
+            incoming_partials = usize::from(!issued_count.is_multiple_of(GROUP_BATCH_ROUTES));
+        }
+
+        if incoming_partials == 1 {
+            let remaining_kept =
+                non_compactable_kept + remaining_skipped + (victims.len() - next_victim);
+            let projected_spares = (remaining_kept + incoming_partials).saturating_sub(1);
+            let final_wire_target = (target.0.clone(), compacted_floor);
+            budget.record_planned_partial(
+                &acct_family,
+                final_wire_target,
+                &target_relay_keys,
+                projected_spares,
+            );
+        }
+    }
+
+    // 4. Group dirty batches and issued target families into connected
+    //    `FamilyRepack` units so unrelated families commit or roll back apart.
+    let mut parent = dirty_batches
+        .iter()
+        .map(|&b_idx| {
+            let family = live_batches[b_idx].family.clone();
+            (family.clone(), family)
+        })
         .collect::<HashMap<_, _>>();
     fn root(parent: &HashMap<BatchFamily, BatchFamily>, family: &BatchFamily) -> BatchFamily {
         let mut family = family;
@@ -6949,15 +7951,19 @@ fn plan_family_repacks(
         }
         family.clone()
     }
-    for (_, carrier, _, target, always) in &wanted {
-        if !issued(&dirty, carrier, *always) {
+    for route in &wanted {
+        if !route_issued(&dirty_batches, route) {
             continue;
         }
         parent
-            .entry(target.clone())
-            .or_insert_with(|| target.clone());
-        if let Some(carrier) = carrier {
-            let (from, to) = (root(&parent, carrier), root(&parent, target));
+            .entry(route.target.clone())
+            .or_insert_with(|| route.target.clone());
+        if let Some(b_idx) = route.carrier {
+            let carrier_family = &live_batches[b_idx].family;
+            parent
+                .entry(carrier_family.clone())
+                .or_insert_with(|| carrier_family.clone());
+            let (from, to) = (root(&parent, carrier_family), root(&parent, &route.target));
             if from != to {
                 parent.insert(from, to);
             }
@@ -6972,24 +7978,26 @@ fn plan_family_repacks(
             repacks.len() - 1
         })
     };
-    for (key, carrier, issue, target, always) in &wanted {
-        if !issued(&dirty, carrier, *always) {
+    for route in &wanted {
+        if !route_issued(&dirty_batches, route) {
             continue;
         }
-        let index = slot(root(&parent, target), &mut repacks);
-        repacks[index].routes.push(issue.clone());
-        if carrier.is_none() {
-            repacks[index].added.insert(key.clone());
+        let index = slot(root(&parent, &route.target), &mut repacks);
+        repacks[index].routes.push(route.issue.clone());
+        if route.carrier.is_none() {
+            repacks[index].added.insert(route.key.clone());
         }
     }
-    for family in live_order.iter().filter(|family| dirty.contains(*family)) {
-        let index = slot(root(&parent, family), &mut repacks);
-        repacks[index].replaced.extend(live[family].iter().cloned());
+    for (b_idx, batch) in live_batches.iter().enumerate() {
+        if dirty_batches.contains(&b_idx) {
+            let index = slot(root(&parent, &batch.family), &mut repacks);
+            repacks[index].replaced.push(batch.subscription.clone());
+        }
     }
     for route in removed {
         let key = route.route_key();
-        if let Some(family) = carried_by.get(&key) {
-            let index = slot(root(&parent, family), &mut repacks);
+        if let Some(&b_idx) = carried_by.get(&key) {
+            let index = slot(root(&parent, &live_batches[b_idx].family), &mut repacks);
             repacks[index].removed.insert(key);
         }
     }
@@ -8692,8 +9700,20 @@ mod batch_tests {
                     group_subscriptions: vec![kept.clone()],
                     since: floor,
                 };
+                let hints = RepackPlanHints {
+                    settled_batches: if complete {
+                        routes
+                            .batches
+                            .iter()
+                            .map(NostrSubscription::subscription_id)
+                            .collect()
+                    } else {
+                        HashSet::new()
+                    },
+                    empty_awaiting_batches: HashSet::new(),
+                };
                 let repacks =
-                    plan_family_repacks(&sync, &routes, &[], &[live[1].clone()], complete, None);
+                    plan_family_repacks(&sync, &routes, &[], &[live[1].clone()], &hints, None);
                 assert_eq!(repacks.len(), 1);
                 assert!(
                     matches!(&repacks[0].routes[..], [NostrSubscription::Group { since, .. }] if *since == floor)
@@ -8759,7 +9779,19 @@ mod batch_tests {
             since: Some(Timestamp(since)),
         };
         let (added, removed) = routes.diff_group_subscriptions(&sync, None);
-        plan_family_repacks(&sync, routes, &added, &removed, replay_complete, None)
+        let hints = RepackPlanHints {
+            settled_batches: if replay_complete {
+                routes
+                    .batches
+                    .iter()
+                    .map(NostrSubscription::subscription_id)
+                    .collect()
+            } else {
+                HashSet::new()
+            },
+            empty_awaiting_batches: HashSet::new(),
+        };
+        plan_family_repacks(&sync, routes, &added, &removed, &hints, None)
     }
 
     /// `(route id byte, since)` of each route a repack issues.
@@ -8778,10 +9810,10 @@ mod batch_tests {
             .collect()
     }
 
-    /// A completed replay alone changes no family. Joining a group on B
-    /// repacks B's family, moved to the sync's floor once replay is complete
-    /// and kept at its own floor beside the new one before then; A's family,
-    /// which the join never touches, is not repacked either way.
+    /// A completed replay alone changes no family. Joining a group on B when
+    /// spare REQ capacity allows preserves B's established batch at its
+    /// original lower floor and issues only the joining route, leaving A's
+    /// family untouched either way (#5271).
     #[test]
     fn a_repack_reaches_only_families_its_routes_land_in() {
         let (a, b) = ("wss://a.example", "wss://b.example");
@@ -8796,34 +9828,29 @@ mod batch_tests {
             relay_group(4, b),
         ];
 
-        let repacks = plan(&routes, joined.clone(), 200, true);
-        assert_eq!(repacks.len(), 1);
-        assert_eq!(
-            issued_floors(&repacks[0]),
-            vec![(3, Some(200)), (4, Some(200))]
-        );
-        assert_eq!(repacks[0].replaced, routes.batches[1..]);
-        assert_eq!(
-            repacks[0]
-                .batches
-                .iter()
-                .map(batch_shape)
-                .collect::<Vec<_>>(),
-            [(2, 2, Some(Timestamp(200)))]
-        );
-
-        let repacks = plan(&routes, joined, 200, false);
-        assert_eq!(repacks.len(), 1);
-        assert_eq!(issued_floors(&repacks[0]), vec![(4, Some(200))]);
-        assert!(
-            repacks[0].replaced.is_empty(),
-            "B's family keeps its floor until its replay is complete"
-        );
+        for replay_complete in [true, false] {
+            let repacks = plan(&routes, joined.clone(), 200, replay_complete);
+            assert_eq!(repacks.len(), 1);
+            assert_eq!(issued_floors(&repacks[0]), vec![(4, Some(200))]);
+            assert!(
+                repacks[0].replaced.is_empty(),
+                "B's established batch stays live at its original floor"
+            );
+            assert_eq!(
+                repacks[0]
+                    .batches
+                    .iter()
+                    .map(batch_shape)
+                    .collect::<Vec<_>>(),
+                [(2, 1, Some(Timestamp(200)))]
+            );
+        }
     }
 
-    /// Once replay is complete, a repack takes in every family of its relays
-    /// that would land in its own, so it never leaves a fragment behind: a
-    /// join merges both of A's floors into one batch at the sync's floor.
+    /// Once a family already holds its spare partial batch budget and replay
+    /// is complete, a further join compacts the smallest settled partial batch
+    /// at the sync's floor while preserving the larger established batch and
+    /// unrelated relays untouched (#5271).
     #[test]
     fn a_repack_merges_the_families_it_lands_in() {
         let (a, b) = ("wss://a.example", "wss://b.example");
@@ -8847,14 +9874,13 @@ mod batch_tests {
         assert_eq!(repacks.len(), 1);
         assert_eq!(
             issued_floors(&repacks[0]),
-            vec![
-                (1, Some(200)),
-                (2, Some(200)),
-                (5, Some(200)),
-                (6, Some(200))
-            ]
+            vec![(5, Some(200)), (6, Some(200))]
         );
-        assert_eq!(repacks[0].replaced, routes.batches[..2]);
+        assert_eq!(
+            repacks[0].replaced,
+            routes.batches[1..2],
+            "only the smaller partial batch compacts; A's larger established batch and B stay live"
+        );
         assert_eq!(repacks[0].batches.len(), 1);
         assert_eq!(
             repacks[0].added,
@@ -8900,6 +9926,1445 @@ mod batch_tests {
                 .collect::<Vec<_>>(),
             [(2, 1, Some(Timestamp(100))), (3, 1, Some(Timestamp(200)))]
         );
+    }
+
+    /// Untouched full (`GROUP_BATCH_ROUTES`) batches are never replaced by a
+    /// join or by compaction when the spare partial budget is exceeded (#5271).
+    #[test]
+    fn full_batches_are_never_replaced_on_joins_or_compaction() {
+        let relay = "wss://a.example";
+        let full_and_partial: Vec<TransportGroupSubscription> = (0..(2 * GROUP_BATCH_ROUTES + 48))
+            .map(|i| {
+                let mut id = [0u8; 16];
+                id[..4].copy_from_slice(&(i as u32).to_be_bytes());
+                let mut route = [0x42u8; 32];
+                route[..4].copy_from_slice(&(i as u32).to_be_bytes());
+                TransportGroupSubscription {
+                    group_id: GroupId::new(id.to_vec()),
+                    transport_group_id: route.to_vec(),
+                    endpoints: vec![TransportEndpoint(relay.to_owned())],
+                    retained_since: None,
+                }
+            })
+            .collect();
+        let routes = live_families(&[(&full_and_partial, 100)]);
+        assert_eq!(routes.batches.len(), 3);
+
+        // First join (148 -> 149): preserves both full batches AND the 48-route tail.
+        let mut with_149 = full_and_partial.clone();
+        with_149.push(relay_group(200, relay));
+        let repacks = plan(&routes, with_149.clone(), 100, true);
+        assert_eq!(repacks.len(), 1);
+        assert!(repacks[0].replaced.is_empty());
+        assert_eq!(repacks[0].batches.len(), 1);
+        assert_eq!(repacks[0].routes.len(), 1);
+
+        // Apply that join to AccountRoutes, then join 150: compacts ONLY the
+        // 1-route tail [149] with 150; both full batches AND the 48-route batch stay live.
+        let mut after_149 = routes.clone();
+        after_149.batches.extend(repacks[0].batches.iter().cloned());
+        after_149.next_batch += repacks[0].batches.len() as u32;
+        after_149
+            .group_since
+            .extend(issued_group_since(&repacks[0].routes));
+        after_149.groups = with_149.clone();
+
+        let mut with_150 = with_149;
+        with_150.push(relay_group(201, relay));
+        let repacks = plan(&after_149, with_150, 100, true);
+        assert_eq!(repacks.len(), 1);
+        assert_eq!(
+            repacks[0].replaced,
+            after_149.batches[3..4],
+            "only the 1-route tail compacts; both 50-route batches and the 48-route batch stay live"
+        );
+        assert_eq!(repacks[0].routes.len(), 2);
+        assert_eq!(repacks[0].batches.len(), 1);
+    }
+
+    /// Across distinct families sharing one relay, the per-relay spare partial
+    /// budget (`MAX_SPARE_PARTIAL_BATCHES_PER_RELAY`) bounds fragmentation by
+    /// compacting once the relay already holds its cap of spare partials (#5271).
+    #[test]
+    fn per_relay_spare_partial_cap_triggers_compaction() {
+        let relay = "wss://shared.example";
+        let account = MemberId::new(vec![0xA1; 32]);
+        let family_count = MAX_SPARE_PARTIAL_BATCHES_PER_RELAY + 2;
+        let mut initial_groups = Vec::new();
+        let mut initial_subs = Vec::new();
+        for f in 0..family_count {
+            let floor = Some(Timestamp(100 + f as u64 * 10));
+            let group = TransportGroupSubscription {
+                group_id: GroupId::new(vec![(f + 1) as u8; 16]),
+                transport_group_id: vec![(f + 1) as u8; 32],
+                endpoints: vec![TransportEndpoint(relay.to_owned())],
+                retained_since: floor,
+            };
+            initial_subs.push(group_subscription(
+                &account,
+                &group,
+                floor,
+                SubscriptionAttempt::INITIAL,
+            ));
+            initial_groups.push(group);
+        }
+        let batches = pack_group_batches(&account, &initial_subs, SubscriptionAttempt::INITIAL, 0);
+        let routes = AccountRoutes {
+            inbox_endpoints: Vec::new(),
+            groups: initial_groups.clone(),
+            group_since: issued_group_since(&initial_subs).collect(),
+            attempt: SubscriptionAttempt::INITIAL,
+            next_batch: u32::try_from(batches.len()).unwrap(),
+            batches,
+            retry_repacks: false,
+            reissue_routes: HashSet::new(),
+            activation_committed: true,
+        };
+        // Join one new route into every family in one sync.
+        let mut desired = initial_groups;
+        for f in 0..family_count {
+            let floor = Some(Timestamp(100 + f as u64 * 10));
+            desired.push(TransportGroupSubscription {
+                group_id: GroupId::new(vec![(100 + f) as u8; 16]),
+                transport_group_id: vec![(100 + f) as u8; 32],
+                endpoints: vec![TransportEndpoint(relay.to_owned())],
+                retained_since: floor,
+            });
+        }
+        let sync = TransportGroupSync {
+            account_id: account,
+            group_subscriptions: desired,
+            since: Some(Timestamp(1_000)),
+        };
+        let (added, removed) = routes.diff_group_subscriptions(&sync, None);
+        let hints = RepackPlanHints {
+            settled_batches: routes
+                .batches
+                .iter()
+                .map(NostrSubscription::subscription_id)
+                .collect(),
+            empty_awaiting_batches: HashSet::new(),
+        };
+        let repacks = plan_family_repacks(&sync, &routes, &added, &removed, &hints, None);
+        let spare_created = repacks.iter().filter(|r| r.replaced.is_empty()).count();
+        let compacted = repacks.iter().filter(|r| !r.replaced.is_empty()).count();
+        assert_eq!(spare_created, MAX_SPARE_PARTIAL_BATCHES_PER_RELAY);
+        assert_eq!(
+            compacted,
+            family_count - MAX_SPARE_PARTIAL_BATCHES_PER_RELAY
+        );
+    }
+
+    /// Wire EOSE alone (before stored events are acknowledged at adapter
+    /// ingress) never marks a batch settled, and a forced repack of an
+    /// unadmitted batch preserves its original lower floor (#5271).
+    #[tokio::test(start_paused = true)]
+    async fn wire_eose_without_ingress_ack_is_not_settled_and_keeps_original_floor() {
+        let (mut coverage, id, _) = replay_coverage(1);
+        let account = MemberId::new(vec![0xA1; 32]);
+        let group = GroupId::new(vec![0; 16]);
+        let route_id = vec![0; 32];
+        let event_id = [0x33; 32];
+        let (tx, _rx) = mpsc::channel(8);
+        let delivery = TransportDelivery {
+            account_id: account.clone(),
+            group_id_hint: Some(group),
+            received_at: Timestamp(150),
+            source: TransportDeliverySource {
+                transport: TransportSource(NOSTR_SOURCE.into()),
+                plane: TransportDeliveryPlane::Group,
+                endpoint: Some(TransportEndpoint("wss://a.example".into())),
+                subscription_id: Some(id.clone()),
+                wire: None,
+            },
+            message: cgka_traits::TransportMessage {
+                id: MessageId::new(event_id.to_vec()),
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: route_id,
+                },
+                payload: vec![1, 2, 3],
+                timestamp: Timestamp(150),
+                causal_deps: Vec::new(),
+                source: TransportSource(NOSTR_SOURCE.into()),
+            },
+        };
+        coverage.record_stored_event(&id, RelayIndex(1), 150);
+        coverage
+            .stage_delivery(delivery, Some(RelayIndex(1)), ReplayInput::History, &tx)
+            .unwrap();
+        coverage.record_eose(&id, RelayIndex(1));
+        coverage.record_eose(&id, RelayIndex(2));
+        let state = AdapterState::default();
+        assert!(
+            !coverage.batch_settled(&state, &account, &id),
+            "wire EOSE alone must not mark a batch settled before ingress acknowledges its events"
+        );
+        assert!(
+            !coverage.batch_empty_awaiting(&id),
+            "a batch that already received stored events is never cheaply folded"
+        );
+        let _ = coverage.take_ready_deliveries();
+        assert!(
+            !coverage.batch_settled(&state, &account, &id),
+            "taking a batch without acknowledging still does not settle it"
+        );
+        coverage.ack_placement(&MessageId::new(event_id.to_vec()));
+        assert!(
+            coverage.batch_settled(&state, &account, &id),
+            "ingress acknowledgment settles the batch once every relay finished cleanly"
+        );
+
+        // Even if a forced repack happens while a batch is unadmitted (not in
+        // `settled_batches`), its surviving route keeps its original lower floor
+        // (100) rather than narrowing to `sync.since` (200).
+        let routes = live_families(&[(
+            &[
+                relay_group(1, "wss://a.example"),
+                relay_group(2, "wss://a.example"),
+            ],
+            100,
+        )]);
+        let sync = TransportGroupSync {
+            account_id: account,
+            group_subscriptions: vec![relay_group(1, "wss://a.example")],
+            since: Some(Timestamp(200)),
+        };
+        let (added, removed) = routes.diff_group_subscriptions(&sync, None);
+        let unadmitted_hints = RepackPlanHints::default();
+        let repacks =
+            plan_family_repacks(&sync, &routes, &added, &removed, &unadmitted_hints, None);
+        assert_eq!(repacks.len(), 1);
+        assert_eq!(
+            issued_floors(&repacks[0]),
+            vec![(1, Some(100))],
+            "unadmitted batch must keep its original lower floor on repack"
+        );
+    }
+
+    fn multi_relay_group(
+        index: u32,
+        endpoints: &[&str],
+        retained_since: Option<u64>,
+    ) -> TransportGroupSubscription {
+        let mut id = [0u8; 16];
+        id[..4].copy_from_slice(&index.to_be_bytes());
+        let mut route = [0x42u8; 32];
+        route[..4].copy_from_slice(&index.to_be_bytes());
+        TransportGroupSubscription {
+            group_id: GroupId::new(id.to_vec()),
+            transport_group_id: route.to_vec(),
+            endpoints: endpoints
+                .iter()
+                .map(|ep| TransportEndpoint((*ep).to_owned()))
+                .collect(),
+            retained_since: retained_since.map(Timestamp),
+        }
+    }
+
+    fn apply_all_repacks(
+        routes: &mut AccountRoutes,
+        desired: Vec<TransportGroupSubscription>,
+        repacks: &[FamilyRepack],
+    ) {
+        let replaced_ids = repacks
+            .iter()
+            .flat_map(|repack| {
+                repack
+                    .replaced
+                    .iter()
+                    .map(NostrSubscription::subscription_id)
+            })
+            .collect::<HashSet<_>>();
+        routes
+            .batches
+            .retain(|batch| !replaced_ids.contains(&batch.subscription_id()));
+        for repack in repacks {
+            routes.batches.extend(repack.batches.iter().cloned());
+            routes.next_batch += repack.batches.len() as u32;
+            routes
+                .group_since
+                .extend(issued_group_since(&repack.routes));
+        }
+        routes.groups = desired;
+        routes.reissue_routes.clear();
+    }
+
+    /// Sequential joins across advancing `sync.since` values must not reset
+    /// `MAX_SPARE_PARTIAL_BATCHES_PER_RELAY` or `MAX_SPARE_PARTIAL_BATCHES_PER_FAMILY`
+    /// (#5271 review finding).
+    #[test]
+    fn sequential_joins_with_advancing_since_respect_per_relay_spare_cap() {
+        let r = "wss://shared.example";
+        let sets: [&[&str]; 5] = [
+            &[r, "wss://a1.example"],
+            &[r, "wss://a2.example"],
+            &[r, "wss://a3.example"],
+            &[r, "wss://a4.example"],
+            &[r, "wss://a5.example"],
+        ];
+        let mut desired = (0..5)
+            .map(|i| multi_relay_group(i as u32 + 1, sets[i], None))
+            .collect::<Vec<_>>();
+        let mut routes = live_families(&[
+            (&desired[0..1], 100),
+            (&desired[1..2], 100),
+            (&desired[2..3], 100),
+            (&desired[3..4], 100),
+            (&desired[4..5], 100),
+        ]);
+
+        // Sync 1 at since = 101: join 1 route on S_1..S_4 -> 4 spare partials on R.
+        for (i, ep_set) in sets.iter().enumerate().take(4) {
+            desired.push(multi_relay_group(100 + i as u32, ep_set, None));
+        }
+        let repacks_1 = plan(&routes, desired.clone(), 101, true);
+        assert_eq!(repacks_1.len(), 4);
+        assert!(
+            repacks_1.iter().all(|repack| repack.replaced.is_empty()),
+            "first 4 spares across S_1..S_4 fit within the per-relay spare cap"
+        );
+        apply_all_repacks(&mut routes, desired.clone(), &repacks_1);
+        assert_eq!(routes.batches.len(), 9);
+
+        // Sync 2 at since = 102: join 1 route on S_5 -> R already holds 4 spares
+        // across S_1..S_4 even though their wire floors are 100 & 101, so S_5
+        // must compact its existing partial instead of opening a 5th spare.
+        desired.push(multi_relay_group(200, sets[4], None));
+        let repacks_2 = plan(&routes, desired.clone(), 102, true);
+        assert_eq!(repacks_2.len(), 1);
+        assert_eq!(
+            repacks_2[0].replaced.len(),
+            1,
+            "S_5 must compact rather than bypass MAX_SPARE_PARTIAL_BATCHES_PER_RELAY"
+        );
+        assert_eq!(repacks_2[0].batches.len(), 1);
+        apply_all_repacks(&mut routes, desired.clone(), &repacks_2);
+        assert_eq!(routes.batches.len(), 9);
+
+        // Sync 3 at since = 103: join 1 route on S_1 (already has 2 partials at
+        // 100 and 101) -> must compact S_1's smaller/newer partial, keeping S_1
+        // at 2 partials and total batches at 9.
+        desired.push(multi_relay_group(300, sets[0], None));
+        let repacks_3 = plan(&routes, desired.clone(), 103, true);
+        assert_eq!(repacks_3.len(), 1);
+        assert_eq!(
+            repacks_3[0].replaced.len(),
+            1,
+            "S_1 must compact rather than add a 3rd partial on advancing since"
+        );
+        assert_eq!(repacks_3[0].batches.len(), 1);
+        apply_all_repacks(&mut routes, desired, &repacks_3);
+        assert_eq!(routes.batches.len(), 9);
+    }
+
+    /// A kept settled batch mixing routes with different target floors (e.g.,
+    /// a current route and a retained route) still occupies its family and
+    /// relay subscription slots and must never let joins exceed either spare cap.
+    #[test]
+    fn mixed_target_kept_partial_batch_counts_toward_family_and_relay_caps() {
+        let s = "wss://mixed.example";
+        let account = MemberId::new(vec![0xA1; 32]);
+
+        // Case A: Family cap — mixed batch [current, retained@100] at wire 100,
+        // then two sequential retained@100 joins at sync.since = 200.
+        {
+            let g_curr = multi_relay_group(1, &[s], None);
+            let g_ret = multi_relay_group(2, &[s], Some(100));
+            let mut desired = vec![g_curr.clone(), g_ret.clone()];
+            let mut routes = live_families(&[(&desired, 100)]);
+            assert_eq!(routes.batches.len(), 1);
+
+            // Join 1: retained@100 -> allowed as the 1 spare in (s, 100).
+            desired.push(multi_relay_group(3, &[s], Some(100)));
+            let r1 = plan(&routes, desired.clone(), 200, true);
+            assert_eq!(r1.len(), 1);
+            assert!(r1[0].replaced.is_empty());
+            apply_all_repacks(&mut routes, desired.clone(), &r1);
+            assert_eq!(routes.batches.len(), 2);
+
+            // Join 2: retained@100 -> family already has 2 partials ([2], [1]),
+            // so uniform [1] must compact with Join 2 to stay at 2 partials ([2, 2]).
+            desired.push(multi_relay_group(4, &[s], Some(100)));
+            let r2 = plan(&routes, desired.clone(), 200, true);
+            assert_eq!(r2.len(), 1);
+            assert_eq!(
+                r2[0].replaced.len(),
+                1,
+                "mixed-target batch must count toward family cap and trigger compaction"
+            );
+            apply_all_repacks(&mut routes, desired, &r2);
+            let mut sizes = routes
+                .batches
+                .iter()
+                .map(|batch| batch_shape(batch).1)
+                .collect::<Vec<_>>();
+            sizes.sort_unstable();
+            assert_eq!(sizes, vec![2, 2]);
+        }
+
+        // Case B: Relay cap — 4 spares already exist on shared relay R; S has
+        // one mixed-target batch [current->200, retained->150] at wire 100;
+        // joining retained@100 at sync.since = 200 must compact the mixed batch
+        // into (S, 100) rather than opening a 5th spare on R.
+        {
+            let r = "wss://shared.example";
+            let other_sets: [&[&str]; 4] = [
+                &[r, "wss://o1.example"],
+                &[r, "wss://o2.example"],
+                &[r, "wss://o3.example"],
+                &[r, "wss://o4.example"],
+            ];
+            let s_set: &[&str] = &[r, "wss://s.example"];
+            let mut desired = Vec::new();
+            let mut init_subs = Vec::new();
+            // 4 other endpoint sets, each with 2 partial batches -> 4 spares on R.
+            for (i, ep_set) in other_sets.iter().enumerate() {
+                let g1 = multi_relay_group(10 + i as u32 * 2, ep_set, None);
+                let g2 = multi_relay_group(11 + i as u32 * 2, ep_set, None);
+                init_subs.push(group_subscription(
+                    &account,
+                    &g1,
+                    Some(Timestamp(100)),
+                    SubscriptionAttempt::INITIAL,
+                ));
+                init_subs.push(group_subscription(
+                    &account,
+                    &g2,
+                    Some(Timestamp(101)),
+                    SubscriptionAttempt::INITIAL,
+                ));
+                desired.push(g1);
+                desired.push(g2);
+            }
+            // Mixed-target batch on s_set at wire 100: current + retained@150.
+            let m_curr = multi_relay_group(50, s_set, None);
+            let m_ret = multi_relay_group(51, s_set, Some(150));
+            init_subs.push(group_subscription(
+                &account,
+                &m_curr,
+                Some(Timestamp(100)),
+                SubscriptionAttempt::INITIAL,
+            ));
+            init_subs.push(group_subscription(
+                &account,
+                &m_ret,
+                Some(Timestamp(100)),
+                SubscriptionAttempt::INITIAL,
+            ));
+            desired.push(m_curr);
+            desired.push(m_ret);
+
+            let batches = pack_group_batches(&account, &init_subs, SubscriptionAttempt::INITIAL, 0);
+            assert_eq!(batches.len(), 9);
+            let mut routes = AccountRoutes {
+                inbox_endpoints: Vec::new(),
+                groups: desired.clone(),
+                group_since: issued_group_since(&init_subs).collect(),
+                attempt: SubscriptionAttempt::INITIAL,
+                next_batch: batches.len() as u32,
+                batches,
+                retry_repacks: false,
+                reissue_routes: HashSet::new(),
+                activation_committed: true,
+            };
+
+            desired.push(multi_relay_group(52, s_set, Some(100)));
+            let repacks = plan(&routes, desired.clone(), 200, true);
+            assert_eq!(repacks.len(), 1);
+            assert_eq!(
+                repacks[0].replaced.len(),
+                1,
+                "mixed-target batch must compact at wire floor 100 when relay spare cap is full"
+            );
+            assert_eq!(repacks[0].batches.len(), 1);
+            assert_eq!(batch_shape(&repacks[0].batches[0]).1, 3);
+            assert_eq!(batch_shape(&repacks[0].batches[0]).2, Some(Timestamp(100)));
+            apply_all_repacks(&mut routes, desired, &repacks);
+            assert_eq!(routes.batches.len(), 9);
+        }
+    }
+
+    /// An uncommitted dirty/compacting repack on one family must not release
+    /// relay spare capacity for an unrelated independent `FamilyRepack` in the
+    /// same sync: if the first repack fails and rolls back while the second
+    /// commits, relay spare partials must still stay within the cap.
+    #[test]
+    fn uncommitted_compaction_does_not_release_relay_spare_capacity_for_independent_repack() {
+        let account = MemberId::new(vec![0xA1; 32]);
+        let r = "wss://shared.example";
+        let x_set: &[&str] = &[r, "wss://x.example"];
+        let y_set: &[&str] = &[r, "wss://y.example"];
+        let other_sets: [&[&str]; 3] = [
+            &[r, "wss://o1.example"],
+            &[r, "wss://o2.example"],
+            &[r, "wss://o3.example"],
+        ];
+
+        let mut desired = Vec::new();
+        let mut batches = Vec::new();
+        let mut group_since = HashMap::new();
+        let mut next_batch = 0u32;
+
+        // 3 other families on R with 2 partial batches each -> 3 spares on R.
+        for (i, ep_set) in other_sets.iter().enumerate() {
+            for part in 0..2u32 {
+                let g = multi_relay_group(10 + i as u32 * 2 + part, ep_set, None);
+                let sub = group_subscription(
+                    &account,
+                    &g,
+                    Some(Timestamp(100 + u64::from(part))),
+                    SubscriptionAttempt::INITIAL,
+                );
+                group_since.extend(issued_group_since(std::slice::from_ref(&sub)));
+                batches.extend(pack_group_batches(
+                    &account,
+                    &[sub],
+                    SubscriptionAttempt::INITIAL,
+                    next_batch,
+                ));
+                next_batch += 1;
+                desired.push(g);
+            }
+        }
+
+        // Family X on [R, X]: two 25-route partial batches (1 spare on R -> total 4 spares).
+        // Marking route 100 and route 125 for reissue folds them into one 50-route batch
+        // IF Family X commits.
+        let mut reissue_routes = HashSet::new();
+        for batch_i in 0..2u32 {
+            let mut batch_subs = Vec::new();
+            for j in 0..25u32 {
+                let idx = 100 + batch_i * 25 + j;
+                let g = multi_relay_group(idx, x_set, None);
+                if j == 0 {
+                    reissue_routes
+                        .insert(<[u8; 32]>::try_from(g.transport_group_id.as_slice()).unwrap());
+                }
+                let sub = group_subscription(
+                    &account,
+                    &g,
+                    Some(Timestamp(100)),
+                    SubscriptionAttempt::INITIAL,
+                );
+                group_since.extend(issued_group_since(std::slice::from_ref(&sub)));
+                batch_subs.push(sub);
+                desired.push(g);
+            }
+            batches.extend(pack_group_batches(
+                &account,
+                &batch_subs,
+                SubscriptionAttempt::INITIAL,
+                next_batch,
+            ));
+            next_batch += 1;
+        }
+
+        // Family Y on [R, Y]: 1 settled partial batch (0 spares).
+        let y1 = multi_relay_group(200, y_set, None);
+        let y1_sub = group_subscription(
+            &account,
+            &y1,
+            Some(Timestamp(100)),
+            SubscriptionAttempt::INITIAL,
+        );
+        group_since.extend(issued_group_since(std::slice::from_ref(&y1_sub)));
+        batches.extend(pack_group_batches(
+            &account,
+            &[y1_sub],
+            SubscriptionAttempt::INITIAL,
+            next_batch,
+        ));
+        next_batch += 1;
+        desired.push(y1);
+
+        let routes = AccountRoutes {
+            inbox_endpoints: Vec::new(),
+            groups: desired.clone(),
+            group_since,
+            attempt: SubscriptionAttempt::INITIAL,
+            batches,
+            next_batch,
+            retry_repacks: false,
+            reissue_routes,
+            activation_committed: true,
+        };
+
+        // Join y2 on Family Y in the same sync where Family X folds 25+25 -> 50.
+        desired.push(multi_relay_group(201, y_set, None));
+        let sync = TransportGroupSync {
+            account_id: account,
+            group_subscriptions: desired,
+            since: Some(Timestamp(100)),
+        };
+        let (added, removed) = routes.diff_group_subscriptions(&sync, None);
+        let hints = RepackPlanHints {
+            settled_batches: routes
+                .batches
+                .iter()
+                .map(NostrSubscription::subscription_id)
+                .collect(),
+            empty_awaiting_batches: HashSet::new(),
+        };
+        let repacks = plan_family_repacks(&sync, &routes, &added, &removed, &hints, None);
+        assert_eq!(repacks.len(), 2, "X and Y remain independent FamilyRepacks");
+        let y_repack = repacks
+            .iter()
+            .find(|repack| {
+                repack.batches.iter().any(|b| {
+                    b.endpoints()
+                        .iter()
+                        .any(|ep| ep.as_str() == "wss://y.example")
+                })
+            })
+            .expect("Y repack present");
+        assert_eq!(
+            y_repack.replaced.len(),
+            1,
+            "Y must compact its own partial rather than spend X's uncommitted spare release"
+        );
+        assert_eq!(y_repack.batches.len(), 1);
+        assert_eq!(batch_shape(&y_repack.batches[0]).1, 2);
+    }
+
+    /// Equivalent relay URL spellings (`wss://r.example`, `wss://r.example/`,
+    /// `wss://R.EXAMPLE:443`) must share one canonical relay spare budget while
+    /// preserving original route endpoints verbatim.
+    #[test]
+    fn equivalent_relay_url_spellings_share_one_spare_partial_budget() {
+        let account = MemberId::new(vec![0xA1; 32]);
+        let r_plain = "wss://r.example";
+        let r_slash = "wss://r.example/";
+        let r_upper_port = "wss://R.EXAMPLE:443";
+
+        let mut desired = Vec::new();
+        let mut init_subs = Vec::new();
+        // 4 families on `wss://r.example`, each with 2 partials -> 4 spares on canonical R.
+        for i in 0..4u32 {
+            let floor = 100 + u64::from(i) * 10;
+            let g1 = multi_relay_group(10 + i * 2, &[r_plain], Some(floor));
+            let g2 = multi_relay_group(11 + i * 2, &[r_plain], Some(floor));
+            init_subs.push(group_subscription(
+                &account,
+                &g1,
+                Some(Timestamp(floor)),
+                SubscriptionAttempt::INITIAL,
+            ));
+            init_subs.push(group_subscription(
+                &account,
+                &g2,
+                Some(Timestamp(floor)),
+                SubscriptionAttempt::INITIAL,
+            ));
+            desired.push(g1);
+            desired.push(g2);
+        }
+        // Build 2 separate batches per floor by packing individually.
+        let mut batches = Vec::new();
+        let mut next_batch = 0u32;
+        for sub in &init_subs {
+            batches.extend(pack_group_batches(
+                &account,
+                std::slice::from_ref(sub),
+                SubscriptionAttempt::INITIAL,
+                next_batch,
+            ));
+            next_batch += 1;
+        }
+        // Add 1 settled partial batch each on equivalent spellings `r_slash` and `r_upper_port`.
+        let g_slash = multi_relay_group(50, &[r_slash], Some(200));
+        let g_upper = multi_relay_group(60, &[r_upper_port], Some(210));
+        for g in [&g_slash, &g_upper] {
+            let sub =
+                group_subscription(&account, g, g.retained_since, SubscriptionAttempt::INITIAL);
+            batches.extend(pack_group_batches(
+                &account,
+                std::slice::from_ref(&sub),
+                SubscriptionAttempt::INITIAL,
+                next_batch,
+            ));
+            next_batch += 1;
+            init_subs.push(sub);
+            desired.push(g.clone());
+        }
+
+        let routes = AccountRoutes {
+            inbox_endpoints: Vec::new(),
+            groups: desired.clone(),
+            group_since: issued_group_since(&init_subs).collect(),
+            attempt: SubscriptionAttempt::INITIAL,
+            batches,
+            next_batch,
+            retry_repacks: false,
+            reissue_routes: HashSet::new(),
+            activation_committed: true,
+        };
+
+        // Joining routes on `r_slash` and `r_upper_port` must see all 4 spares
+        // from `r_plain` and compact both instead of opening 5th/6th spares.
+        desired.push(multi_relay_group(51, &[r_slash], Some(200)));
+        desired.push(multi_relay_group(61, &[r_upper_port], Some(210)));
+        let repacks = plan(&routes, desired, 300, true);
+        assert_eq!(repacks.len(), 2);
+        for repack in &repacks {
+            assert_eq!(
+                repack.replaced.len(),
+                1,
+                "equivalent relay URL spellings must share the 4-spare cap and compact"
+            );
+            assert_eq!(repack.batches.len(), 1);
+            assert_eq!(batch_shape(&repack.batches[0]).1, 2);
+        }
+        // Original signed route endpoints remain verbatim on the wire.
+        let emitted_endpoints = repacks
+            .iter()
+            .flat_map(|repack| repack.batches.iter())
+            .map(|batch| batch.endpoints()[0].as_str().to_owned())
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            emitted_endpoints,
+            HashSet::from([r_slash.to_owned(), r_upper_port.to_owned()])
+        );
+    }
+
+    /// Unsettled partial batches (e.g., mid-replay after a stored event,
+    /// post-reconnect, or `RelayReplay::Delegated`) must never bypass
+    /// `MAX_SPARE_PARTIAL_BATCHES_PER_FAMILY` across advancing `sync.since`
+    /// values, and compaction must preserve their older recovery floor rather
+    /// than advancing it (#5271 review blocker 1).
+    #[test]
+    fn unsettled_partial_batches_preserve_floor_and_respect_family_cap_across_advancing_since() {
+        let relay = "wss://unsettled.example";
+        let mut desired = vec![multi_relay_group(1, &[relay], None)];
+        let mut routes = live_families(&[(&desired, 100)]);
+        assert_eq!(routes.batches.len(), 1);
+
+        // Join B at floor 100 while A is unsettled (`settled = false`, not
+        // `empty_awaiting`): allowed as the 1 spare partial -> 2 live partials.
+        desired.push(multi_relay_group(2, &[relay], None));
+        let r1 = plan(&routes, desired.clone(), 100, false);
+        assert_eq!(r1.len(), 1);
+        assert!(r1[0].replaced.is_empty());
+        apply_all_repacks(&mut routes, desired.clone(), &r1);
+        assert_eq!(routes.batches.len(), 2);
+
+        // Sequential joins C..F at advancing floors 200..203 while all batches
+        // remain unsettled: must compact at existing floor 100, never exceeding
+        // 2 partial batches (1 spare) and never advancing any unsettled batch's
+        // floor to 200..203.
+        for (offset, since) in [200u64, 201, 202, 203].into_iter().enumerate() {
+            desired.push(multi_relay_group(3 + offset as u32, &[relay], None));
+            let repacks = plan(&routes, desired.clone(), since, false);
+            assert_eq!(repacks.len(), 1);
+            assert_eq!(
+                repacks[0].replaced.len(),
+                1,
+                "join at since={since} must compact an unsettled partial instead of bypassing family cap"
+            );
+            assert_eq!(repacks[0].batches.len(), 1);
+            assert_eq!(
+                batch_shape(&repacks[0].batches[0]).2,
+                Some(Timestamp(100)),
+                "compaction of an unsettled batch at since={since} must preserve floor 100"
+            );
+            apply_all_repacks(&mut routes, desired.clone(), &repacks);
+            assert_eq!(
+                routes.batches.len(),
+                1 + MAX_SPARE_PARTIAL_BATCHES_PER_FAMILY,
+                "live partial count must stay bounded at 2 after join at since={since}"
+            );
+            assert!(
+                routes
+                    .batches
+                    .iter()
+                    .all(|batch| batch_shape(batch).2 == Some(Timestamp(100))),
+                "no unsettled batch may advance past floor 100"
+            );
+        }
+    }
+
+    /// When a shared relay already holds `MAX_SPARE_PARTIAL_BATCHES_PER_RELAY`
+    /// spares, joining onto a family whose existing partial batch is unsettled
+    /// (e.g., `RelayReplay::Delegated`) or already dirty with a removal keeping
+    /// its older floor must still enforce the relay cap by compacting at the
+    /// older floor rather than opening a 5th spare (#5271 review blocker 1).
+    #[test]
+    fn unsettled_batch_compacts_at_older_floor_when_relay_spare_cap_is_full() {
+        let account = MemberId::new(vec![0xA1; 32]);
+        let r = "wss://shared.example";
+        let other_sets: [&[&str]; 4] = [
+            &[r, "wss://o1.example"],
+            &[r, "wss://o2.example"],
+            &[r, "wss://o3.example"],
+            &[r, "wss://o4.example"],
+        ];
+        let x_set: &[&str] = &[r, "wss://x.example"];
+
+        let build_routes = |x_routes: &[TransportGroupSubscription]| {
+            let mut desired = Vec::new();
+            let mut batches = Vec::new();
+            let mut group_since = HashMap::new();
+            let mut next_batch = 0u32;
+            for (i, ep_set) in other_sets.iter().enumerate() {
+                for part in 0..2u32 {
+                    let g = multi_relay_group(10 + i as u32 * 2 + part, ep_set, None);
+                    let sub = group_subscription(
+                        &account,
+                        &g,
+                        Some(Timestamp(100 + u64::from(part))),
+                        SubscriptionAttempt::INITIAL,
+                    );
+                    group_since.extend(issued_group_since(std::slice::from_ref(&sub)));
+                    batches.extend(pack_group_batches(
+                        &account,
+                        &[sub],
+                        SubscriptionAttempt::INITIAL,
+                        next_batch,
+                    ));
+                    next_batch += 1;
+                    desired.push(g);
+                }
+            }
+            let x_subs = x_routes
+                .iter()
+                .map(|g| {
+                    group_subscription(
+                        &account,
+                        g,
+                        Some(Timestamp(100)),
+                        SubscriptionAttempt::INITIAL,
+                    )
+                })
+                .collect::<Vec<_>>();
+            group_since.extend(issued_group_since(&x_subs));
+            batches.extend(pack_group_batches(
+                &account,
+                &x_subs,
+                SubscriptionAttempt::INITIAL,
+                next_batch,
+            ));
+            next_batch += 1;
+            desired.extend(x_routes.iter().cloned());
+            let routes = AccountRoutes {
+                inbox_endpoints: Vec::new(),
+                groups: desired.clone(),
+                group_since,
+                attempt: SubscriptionAttempt::INITIAL,
+                batches,
+                next_batch,
+                retry_repacks: false,
+                reissue_routes: HashSet::new(),
+                activation_committed: true,
+            };
+            (routes, desired)
+        };
+
+        // Case A: Untouched unsettled batch `[x1]` at wire floor 100 on a relay
+        // with 4 spares elsewhere; joining `x2` at `since = 200` must compact
+        // `[x1, x2]` at floor 100 rather than opening a 5th spare.
+        {
+            let x1 = multi_relay_group(50, x_set, None);
+            let (mut routes, mut desired) = build_routes(std::slice::from_ref(&x1));
+            assert_eq!(routes.batches.len(), 9);
+            desired.push(multi_relay_group(51, x_set, None));
+            let repacks = plan(&routes, desired.clone(), 200, false);
+            assert_eq!(repacks.len(), 1);
+            assert_eq!(
+                repacks[0].replaced.len(),
+                1,
+                "unsettled batch must compact at floor 100 when relay spare cap is full"
+            );
+            assert_eq!(repacks[0].batches.len(), 1);
+            assert_eq!(batch_shape(&repacks[0].batches[0]).1, 2);
+            assert_eq!(batch_shape(&repacks[0].batches[0]).2, Some(Timestamp(100)));
+            apply_all_repacks(&mut routes, desired, &repacks);
+            assert_eq!(routes.batches.len(), 9);
+        }
+
+        // Case B: No untouched victims remain — `[x1, x_rem]` is unsettled at
+        // wire floor 100 and dirty because `x_rem` is removed in the same sync
+        // that joins `x2` at `since = 200`. Must merge `[x1, x2]` into one
+        // atomic repack at floor 100 rather than issuing a separate 5th spare.
+        {
+            let x1 = multi_relay_group(60, x_set, None);
+            let x_rem = multi_relay_group(61, x_set, None);
+            let (routes, mut desired) = build_routes(&[x1.clone(), x_rem.clone()]);
+            desired.retain(|g| g.group_id != x_rem.group_id);
+            desired.push(multi_relay_group(62, x_set, None));
+            let repacks = plan(&routes, desired, 200, false);
+            assert_eq!(
+                repacks.len(),
+                1,
+                "dirty unsettled batch and join must merge into one atomic repack at floor 100"
+            );
+            assert_eq!(repacks[0].replaced.len(), 1);
+            assert_eq!(repacks[0].batches.len(), 1);
+            assert_eq!(batch_shape(&repacks[0].batches[0]).1, 2);
+            assert_eq!(batch_shape(&repacks[0].batches[0]).2, Some(Timestamp(100)));
+        }
+    }
+
+    /// Removing a retained route from a mixed-target partial batch must not
+    /// re-bucket that batch and release relay spare capacity before commit;
+    /// capacity becomes available to independent families only after the
+    /// removal repack actually commits (#5271 review blocker 2).
+    #[test]
+    fn pending_removal_from_mixed_target_batch_keeps_relay_spare_reserved_until_commit() {
+        let account = MemberId::new(vec![0xA1; 32]);
+        let r = "wss://shared.example";
+        let x_set: &[&str] = &[r, "wss://x.example"];
+        let y_set: &[&str] = &[r, "wss://y.example"];
+        let other_sets: [&[&str]; 3] = [
+            &[r, "wss://o1.example"],
+            &[r, "wss://o2.example"],
+            &[r, "wss://o3.example"],
+        ];
+
+        let mut desired = Vec::new();
+        let mut batches = Vec::new();
+        let mut group_since = HashMap::new();
+        let mut next_batch = 0u32;
+
+        // 3 other families on R with 2 partial batches each -> 3 spares on R.
+        for (i, ep_set) in other_sets.iter().enumerate() {
+            for part in 0..2u32 {
+                let g = multi_relay_group(10 + i as u32 * 2 + part, ep_set, None);
+                let sub = group_subscription(
+                    &account,
+                    &g,
+                    Some(Timestamp(100 + u64::from(part))),
+                    SubscriptionAttempt::INITIAL,
+                );
+                group_since.extend(issued_group_since(std::slice::from_ref(&sub)));
+                batches.extend(pack_group_batches(
+                    &account,
+                    &[sub],
+                    SubscriptionAttempt::INITIAL,
+                    next_batch,
+                ));
+                next_batch += 1;
+                desired.push(g);
+            }
+        }
+
+        // Family X on [R, X]: two mixed-target partial batches B1 & B2 at wire
+        // floor 100, each carrying [current, retained@100] -> 1 spare on R
+        // (total 4 spares on R).
+        let x_curr_1 = multi_relay_group(100, x_set, None);
+        let x_ret_1 = multi_relay_group(101, x_set, Some(100));
+        let x_curr_2 = multi_relay_group(102, x_set, None);
+        let x_ret_2 = multi_relay_group(103, x_set, Some(100));
+        for pair in [[&x_curr_1, &x_ret_1], [&x_curr_2, &x_ret_2]] {
+            let subs = pair
+                .iter()
+                .map(|g| {
+                    group_subscription(
+                        &account,
+                        g,
+                        Some(Timestamp(100)),
+                        SubscriptionAttempt::INITIAL,
+                    )
+                })
+                .collect::<Vec<_>>();
+            group_since.extend(issued_group_since(&subs));
+            batches.extend(pack_group_batches(
+                &account,
+                &subs,
+                SubscriptionAttempt::INITIAL,
+                next_batch,
+            ));
+            next_batch += 1;
+            desired.extend(pair.into_iter().cloned());
+        }
+
+        // Family Y on [R, Y]: 1 settled partial batch (0 spares).
+        let y1 = multi_relay_group(200, y_set, None);
+        let y1_sub = group_subscription(
+            &account,
+            &y1,
+            Some(Timestamp(100)),
+            SubscriptionAttempt::INITIAL,
+        );
+        group_since.extend(issued_group_since(std::slice::from_ref(&y1_sub)));
+        batches.extend(pack_group_batches(
+            &account,
+            &[y1_sub],
+            SubscriptionAttempt::INITIAL,
+            next_batch,
+        ));
+        next_batch += 1;
+        desired.push(y1);
+
+        let mut routes = AccountRoutes {
+            inbox_endpoints: Vec::new(),
+            groups: desired.clone(),
+            group_since,
+            attempt: SubscriptionAttempt::INITIAL,
+            batches,
+            next_batch,
+            retry_repacks: false,
+            reissue_routes: HashSet::new(),
+            activation_committed: true,
+        };
+
+        // Sync 1 at since = 200: remove x_ret_1 from B1 AND join y2 on Y.
+        // X's pending removal must NOT release R's 4th spare to Y before commit.
+        desired.retain(|g| g.group_id != x_ret_1.group_id);
+        desired.push(multi_relay_group(201, y_set, None));
+        let repacks = plan(&routes, desired.clone(), 200, true);
+        assert_eq!(repacks.len(), 2, "X and Y remain independent FamilyRepacks");
+        let y_repack = repacks
+            .iter()
+            .find(|repack| {
+                repack.batches.iter().any(|b| {
+                    b.endpoints()
+                        .iter()
+                        .any(|ep| ep.as_str() == "wss://y.example")
+                })
+            })
+            .expect("Y repack present");
+        assert_eq!(
+            y_repack.replaced.len(),
+            1,
+            "Y must compact [y1, y2] rather than spend X's uncommitted removal capacity"
+        );
+        assert_eq!(y_repack.batches.len(), 1);
+        assert_eq!(batch_shape(&y_repack.batches[0]).1, 2);
+
+        // Once both repacks commit (B1 is now [x_curr_1]@200, B2 is alone in
+        // ([R, X], 100), so R has only 3 spares), a subsequent join y3 on Y
+        // DOES see the freed capacity and preserves [y1, y2] untouched.
+        apply_all_repacks(&mut routes, desired.clone(), &repacks);
+        desired.push(multi_relay_group(202, y_set, None));
+        let after_commit = plan(&routes, desired, 201, true);
+        assert_eq!(after_commit.len(), 1);
+        assert!(
+            after_commit[0].replaced.is_empty(),
+            "after X's removal commits, R's freed spare is available to preserve [y1, y2]"
+        );
+        assert_eq!(after_commit[0].batches.len(), 1);
+        assert_eq!(batch_shape(&after_commit[0].batches[0]).1, 1);
+    }
+
+    /// Compaction must skip victims whose routes would not fit in the
+    /// remaining capacity of the last issued batch (`tail + victim_routes <=
+    /// GROUP_BATCH_ROUTES`): folding them emits the same total number of REQs
+    /// while needlessly replaying established groups and raising peak REQs by 1
+    /// (#5271 review findings: 50/40/30 leave and 49/49 + 2 joins).
+    #[test]
+    fn compaction_skips_victims_that_would_not_reduce_subscriptions() {
+        let account = MemberId::new(vec![0xA1; 32]);
+        let relay = "wss://fit.example";
+
+        let build_batches = |sizes: &[usize], floor: u64| {
+            let mut desired = Vec::new();
+            let mut batches = Vec::new();
+            let mut group_since = HashMap::new();
+            let mut next_batch = 0u32;
+            let mut route_idx = 1u32;
+            for &size in sizes {
+                let mut subs = Vec::with_capacity(size);
+                for _ in 0..size {
+                    let g = multi_relay_group(route_idx, &[relay], None);
+                    route_idx += 1;
+                    let sub = group_subscription(
+                        &account,
+                        &g,
+                        Some(Timestamp(floor)),
+                        SubscriptionAttempt::INITIAL,
+                    );
+                    group_since.extend(issued_group_since(std::slice::from_ref(&sub)));
+                    subs.push(sub);
+                    desired.push(g);
+                }
+                batches.extend(pack_group_batches(
+                    &account,
+                    &subs,
+                    SubscriptionAttempt::INITIAL,
+                    next_batch,
+                ));
+                next_batch += 1;
+            }
+            let routes = AccountRoutes {
+                inbox_endpoints: Vec::new(),
+                groups: desired.clone(),
+                group_since,
+                attempt: SubscriptionAttempt::INITIAL,
+                batches,
+                next_batch,
+                retry_repacks: false,
+                reissue_routes: HashSet::new(),
+                activation_committed: true,
+            };
+            (routes, desired, route_idx)
+        };
+
+        // Case A: 50/40/30 settled batches; leave 1 route from the 50-route
+        // batch -> 49 survivors. Neither 30 nor 40 fits in the 1 free slot
+        // (49 + 30 = 79 > 50), so both partials stay untouched with their
+        // original subscription IDs and only 1 replacement REQ is emitted.
+        {
+            let (mut routes, mut desired, next_idx) = build_batches(&[50, 40, 30], 100);
+            let batch_40_id = routes.batches[1].subscription_id();
+            let batch_30_id = routes.batches[2].subscription_id();
+            desired.remove(0);
+            let repacks = plan(&routes, desired.clone(), 100, true);
+            assert_eq!(repacks.len(), 1);
+            assert_eq!(
+                repacks[0].replaced.len(),
+                1,
+                "only the dirty 50-route batch is replaced; 40 and 30 must not be folded"
+            );
+            assert_eq!(repacks[0].batches.len(), 1);
+            assert_eq!(batch_shape(&repacks[0].batches[0]).1, 49);
+            apply_all_repacks(&mut routes, desired.clone(), &repacks);
+            assert_eq!(routes.batches.len(), 3);
+            let live_ids = routes
+                .batches
+                .iter()
+                .map(NostrSubscription::subscription_id)
+                .collect::<HashSet<_>>();
+            assert!(live_ids.contains(&batch_40_id));
+            assert!(live_ids.contains(&batch_30_id));
+
+            // Follow-up join of 1 route DOES fit into the 30-route batch
+            // (1 + 30 = 31 <= 50), proving compaction still runs when it saves a REQ.
+            desired.push(multi_relay_group(next_idx, &[relay], None));
+            let after_join = plan(&routes, desired, 100, true);
+            assert_eq!(after_join.len(), 1);
+            assert_eq!(after_join[0].replaced.len(), 1);
+            assert_eq!(after_join[0].replaced[0].subscription_id(), batch_30_id);
+            assert_eq!(after_join[0].batches.len(), 1);
+            assert_eq!(batch_shape(&after_join[0].batches[0]).1, 31);
+        }
+
+        // Case B: 49/49 unsettled batches at floor 100; join 2 new routes at
+        // floor 200 -> 2 + 49 = 51 > 50, so neither 49-route batch is folded
+        // and only 1 new REQ ([2]@200) is emitted instead of 2 ([50]+[1]).
+        {
+            let (mut routes, mut desired, next_idx) = build_batches(&[49, 49], 100);
+            let b0_id = routes.batches[0].subscription_id();
+            let b1_id = routes.batches[1].subscription_id();
+            desired.push(multi_relay_group(next_idx, &[relay], None));
+            desired.push(multi_relay_group(next_idx + 1, &[relay], None));
+            let repacks = plan(&routes, desired.clone(), 200, false);
+            assert_eq!(repacks.len(), 1);
+            assert!(
+                repacks[0].replaced.is_empty(),
+                "49+2=51 cannot fit in one batch; neither 49-route batch should be replayed"
+            );
+            assert_eq!(repacks[0].batches.len(), 1);
+            assert_eq!(batch_shape(&repacks[0].batches[0]).1, 2);
+            assert_eq!(batch_shape(&repacks[0].batches[0]).2, Some(Timestamp(200)));
+            apply_all_repacks(&mut routes, desired.clone(), &repacks);
+            assert_eq!(routes.batches.len(), 3);
+            assert_eq!(routes.batches[0].subscription_id(), b0_id);
+            assert_eq!(routes.batches[1].subscription_id(), b1_id);
+
+            // Follow-up join of 1 route DOES fold into the 2-route batch
+            // (1 + 2 = 3 <= 50), keeping total batches at 3 without touching 49/49.
+            desired.push(multi_relay_group(next_idx + 2, &[relay], None));
+            let after_third = plan(&routes, desired, 201, false);
+            assert_eq!(after_third.len(), 1);
+            assert_eq!(after_third[0].replaced.len(), 1);
+            assert_eq!(
+                after_third[0].replaced[0].subscription_id(),
+                routes.batches[2].subscription_id()
+            );
+            assert_eq!(after_third[0].batches.len(), 1);
+            assert_eq!(batch_shape(&after_third[0].batches[0]).1, 3);
+        }
+    }
+
+    /// With unsettled batches of 50, 48, and 1 routes at floor 100, removing 1
+    /// route from the full batch in a sync at advancing floor 200 must account
+    /// for the untouched 48- and 1-route partials alongside the 49 survivors
+    /// (all in the same effective family) and fold the 1-route partial into
+    /// `[50]@100` instead of committing 3 partial batches at floor 100
+    /// (#5271 review finding r5115936259).
+    #[test]
+    fn unsettled_50_48_1_leave_at_advancing_since_folds_1_route_partial_at_floor_100() {
+        let account = MemberId::new(vec![0xA1; 32]);
+        let relay = "wss://adv-leave.example";
+        let mut desired = Vec::new();
+        let mut batches = Vec::new();
+        let mut group_since = HashMap::new();
+        let mut next_batch = 0u32;
+        let mut route_idx = 1u32;
+        for &size in &[50usize, 48, 1] {
+            let mut subs = Vec::with_capacity(size);
+            for _ in 0..size {
+                let g = multi_relay_group(route_idx, &[relay], None);
+                route_idx += 1;
+                let sub = group_subscription(
+                    &account,
+                    &g,
+                    Some(Timestamp(100)),
+                    SubscriptionAttempt::INITIAL,
+                );
+                group_since.extend(issued_group_since(std::slice::from_ref(&sub)));
+                subs.push(sub);
+                desired.push(g);
+            }
+            batches.extend(pack_group_batches(
+                &account,
+                &subs,
+                SubscriptionAttempt::INITIAL,
+                next_batch,
+            ));
+            next_batch += 1;
+        }
+        let mut routes = AccountRoutes {
+            inbox_endpoints: Vec::new(),
+            groups: desired.clone(),
+            group_since,
+            attempt: SubscriptionAttempt::INITIAL,
+            batches,
+            next_batch,
+            retry_repacks: false,
+            reissue_routes: HashSet::new(),
+            activation_committed: true,
+        };
+        let batch_48_id = routes.batches[1].subscription_id();
+        let batch_1_id = routes.batches[2].subscription_id();
+
+        // Remove 1 route from the full 50-route batch at advancing sync.since = 200.
+        desired.remove(0);
+        let repacks = plan(&routes, desired.clone(), 200, false);
+        assert_eq!(repacks.len(), 1);
+        assert_eq!(
+            repacks[0].replaced.len(),
+            2,
+            "the 49 survivors must fold the 1-route partial instead of committing 3 partials"
+        );
+        assert!(
+            repacks[0]
+                .replaced
+                .iter()
+                .any(|b| b.subscription_id() == batch_1_id)
+        );
+        assert_eq!(repacks[0].batches.len(), 1);
+        assert_eq!(batch_shape(&repacks[0].batches[0]).1, 50);
+        assert_eq!(batch_shape(&repacks[0].batches[0]).2, Some(Timestamp(100)));
+
+        apply_all_repacks(&mut routes, desired, &repacks);
+        assert_eq!(routes.batches.len(), 2);
+        assert!(
+            routes
+                .batches
+                .iter()
+                .any(|b| b.subscription_id() == batch_48_id),
+            "the 48-route partial stays live untouched"
+        );
+        let mut shapes = routes
+            .batches
+            .iter()
+            .map(|b| (batch_shape(b).1, batch_shape(b).2))
+            .collect::<Vec<_>>();
+        shapes.sort_unstable();
+        assert_eq!(
+            shapes,
+            vec![(48, Some(Timestamp(100))), (50, Some(Timestamp(100)))]
+        );
+    }
+
+    /// With unsettled 45-route and 10-route batches at floor 100, a mixed sync
+    /// at advancing floor 200 that removes 1 route from the 45-route batch and
+    /// adds 1 new route must count the 44-survivor replacement once (not twice)
+    /// and fit the new route into the already-dirty 44 survivors (`[45]@100`),
+    /// leaving the untouched 10-route batch live and emitting only 1 REQ in
+    /// either route ordering (#5271 Datawav review 6588050087).
+    #[test]
+    fn mixed_unsettled_leave_and_join_merges_into_dirty_batch_without_touching_partial() {
+        let account = MemberId::new(vec![0xA1; 32]);
+        let relay = "wss://mixed-leave-join.example";
+
+        for join_first in [false, true] {
+            let mut desired = Vec::new();
+            let mut batches = Vec::new();
+            let mut group_since = HashMap::new();
+            let mut next_batch = 0u32;
+            let mut route_idx = 1u32;
+            for &size in &[45usize, 10] {
+                let mut subs = Vec::with_capacity(size);
+                for _ in 0..size {
+                    let g = multi_relay_group(route_idx, &[relay], None);
+                    route_idx += 1;
+                    let sub = group_subscription(
+                        &account,
+                        &g,
+                        Some(Timestamp(100)),
+                        SubscriptionAttempt::INITIAL,
+                    );
+                    group_since.extend(issued_group_since(std::slice::from_ref(&sub)));
+                    subs.push(sub);
+                    desired.push(g);
+                }
+                batches.extend(pack_group_batches(
+                    &account,
+                    &subs,
+                    SubscriptionAttempt::INITIAL,
+                    next_batch,
+                ));
+                next_batch += 1;
+            }
+            let batch_10_id = batches[1].subscription_id();
+            let mut routes = AccountRoutes {
+                inbox_endpoints: Vec::new(),
+                groups: desired.clone(),
+                group_since,
+                attempt: SubscriptionAttempt::INITIAL,
+                batches,
+                next_batch,
+                retry_repacks: false,
+                reissue_routes: HashSet::new(),
+                activation_committed: true,
+            };
+
+            // Remove 1 route from the 45-route batch and join 1 new route at since = 200.
+            desired.remove(0);
+            let joined = multi_relay_group(route_idx, &[relay], None);
+            if join_first {
+                desired.insert(0, joined);
+            } else {
+                desired.push(joined);
+            }
+
+            let repacks = plan(&routes, desired.clone(), 200, false);
+            let total_new_batches: usize = repacks.iter().map(|r| r.batches.len()).sum();
+            assert_eq!(
+                total_new_batches, 1,
+                "join_first={join_first}: must emit only 1 replacement REQ ([45]@100) so a cap-4 relay never peaks at 5"
+            );
+            assert_eq!(repacks.len(), 1);
+            assert_eq!(
+                repacks[0].replaced.len(),
+                1,
+                "join_first={join_first}: untouched 10-route batch must not be folded"
+            );
+            assert_eq!(batch_shape(&repacks[0].batches[0]).1, 45);
+            assert_eq!(batch_shape(&repacks[0].batches[0]).2, Some(Timestamp(100)));
+
+            apply_all_repacks(&mut routes, desired, &repacks);
+            assert_eq!(routes.batches.len(), 2);
+            assert!(
+                routes
+                    .batches
+                    .iter()
+                    .any(|b| b.subscription_id() == batch_10_id),
+                "join_first={join_first}: untouched 10-route batch retains its subscription ID"
+            );
+        }
+    }
+
+    /// Repeated 26-route joins cannot fit a single victim into the remaining
+    /// space (`26 + 26 = 52 > 50`), so bounded multi-victim compaction folds
+    /// two settled victims (`26 + 26 + 26 = 78 -> [50, 28]`) when doing so
+    /// saves a subscription, keeping both single-family joins and 5 retained
+    /// floor families across 4 rounds within a 20-REQ limit
+    /// (#5271 CodeRabbit r5120621325).
+    #[test]
+    fn repeated_26_route_joins_use_multi_victim_compaction_within_20_req_cap() {
+        let relay = "wss://mid26.example";
+
+        // Case A: Single family 26 + 26 + 26 -> 2 batches ([50], [28]), not 3.
+        {
+            let mut desired: Vec<_> = (1..=26)
+                .map(|i| multi_relay_group(i, &[relay], None))
+                .collect();
+            let mut routes = live_families(&[(&desired, 100)]);
+            assert_eq!(routes.batches.len(), 1);
+
+            desired.extend((27..=52).map(|i| multi_relay_group(i, &[relay], None)));
+            let r2 = plan(&routes, desired.clone(), 100, true);
+            assert_eq!(r2.len(), 1);
+            assert!(r2[0].replaced.is_empty());
+            apply_all_repacks(&mut routes, desired.clone(), &r2);
+            assert_eq!(routes.batches.len(), 2);
+
+            desired.extend((53..=78).map(|i| multi_relay_group(i, &[relay], None)));
+            let r3 = plan(&routes, desired.clone(), 100, true);
+            assert_eq!(r3.len(), 1);
+            assert_eq!(
+                r3[0].replaced.len(),
+                2,
+                "26 + 26 + 26 = 78 must fold both settled 26-route partials into [50, 28]"
+            );
+            assert_eq!(r3[0].batches.len(), 2);
+            apply_all_repacks(&mut routes, desired, &r3);
+            assert_eq!(routes.batches.len(), 2);
+            let mut sizes: Vec<_> = routes.batches.iter().map(|b| batch_shape(b).1).collect();
+            sizes.sort_unstable();
+            assert_eq!(sizes, vec![28, 50]);
+        }
+
+        // Case B: 5 retained-floor families on one relay, 4 rounds of +26 routes
+        // per family (520 routes total), testing both sequential per-family syncs
+        // and simultaneous all-5-families syncs under a 20-REQ limit (including 1 inbox).
+        for simultaneous in [false, true] {
+            let mut desired = Vec::new();
+            let mut init_families_storage: Vec<Vec<TransportGroupSubscription>> = Vec::new();
+            let mut next_id = 1u32;
+            for f in 0..5u64 {
+                let floor = 100 + f * 10;
+                let group_set: Vec<_> = (0..26)
+                    .map(|_| {
+                        let g = multi_relay_group(next_id, &[relay], Some(floor));
+                        next_id += 1;
+                        g
+                    })
+                    .collect();
+                desired.extend(group_set.iter().cloned());
+                init_families_storage.push(group_set);
+            }
+            let init_refs: Vec<(&[TransportGroupSubscription], u64)> = init_families_storage
+                .iter()
+                .enumerate()
+                .map(|(f, set)| (set.as_slice(), 100 + f as u64 * 10))
+                .collect();
+            let mut routes = live_families(&init_refs);
+            assert_eq!(routes.batches.len(), 5);
+
+            for round in 2..=4usize {
+                if simultaneous {
+                    for f in 0..5u64 {
+                        let floor = 100 + f * 10;
+                        for _ in 0..26 {
+                            desired.push(multi_relay_group(next_id, &[relay], Some(floor)));
+                            next_id += 1;
+                        }
+                    }
+                    let repacks = plan(&routes, desired.clone(), 200 + round as u64, true);
+                    let new_reqs: usize = repacks.iter().map(|r| r.batches.len()).sum();
+                    let peak_with_inbox = 1 + routes.batches.len() + new_reqs;
+                    assert!(
+                        peak_with_inbox <= 20,
+                        "simultaneous round {round}: peak {peak_with_inbox} exceeded 20-REQ cap"
+                    );
+                    apply_all_repacks(&mut routes, desired.clone(), &repacks);
+                } else {
+                    for f in 0..5u64 {
+                        let floor = 100 + f * 10;
+                        for _ in 0..26 {
+                            desired.push(multi_relay_group(next_id, &[relay], Some(floor)));
+                            next_id += 1;
+                        }
+                        let repacks = plan(&routes, desired.clone(), 200 + round as u64, true);
+                        let new_reqs: usize = repacks.iter().map(|r| r.batches.len()).sum();
+                        let peak_with_inbox = 1 + routes.batches.len() + new_reqs;
+                        assert!(
+                            peak_with_inbox <= 20,
+                            "sequential round {round} fam {f}: peak {peak_with_inbox} exceeded 20-REQ cap"
+                        );
+                        apply_all_repacks(&mut routes, desired.clone(), &repacks);
+                    }
+                }
+            }
+            assert_eq!(
+                1 + routes.batches.len(),
+                16,
+                "simultaneous={simultaneous}: 5 families × 104 routes must commit at 15 group REQs + 1 inbox = 16"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

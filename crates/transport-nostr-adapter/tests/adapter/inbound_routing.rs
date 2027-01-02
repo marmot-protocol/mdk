@@ -2817,10 +2817,11 @@ async fn ensure_account_group_subscribed_skips_unrelated_dirty_families_and_unsu
     );
 }
 
-/// A repacked family's new batch enters replay coverage before its REQ goes
-/// out, as at activation, so the stored events and EOSE a relay sends inside
-/// the subscribe window count for it. The family the sync left alone keeps
-/// the coverage its own batch earned.
+/// A group sync's new batch enters replay coverage before its REQ goes out,
+/// as at activation, so the stored events and EOSE a relay sends inside the
+/// subscribe window count for it. Joining a settled family preserves its
+/// established batch without replaying it (#5271), while a subsequent leave
+/// repacks the affected batch and counts its replay inside its subscribe window.
 #[tokio::test(start_paused = true)]
 async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
     const A: &str = "wss://a.example";
@@ -2828,14 +2829,21 @@ async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
     let (client, adapter) = stored_replay();
     let relay = &client.script;
     let account_id = MemberId::new(vec![0xA1; 32]);
-    let (a1, b1, b2) = (relay_route(1, A), relay_route(3, B), relay_route(4, B));
+    let (a1, b1, b2, b3) = (
+        relay_route(1, A),
+        relay_route(3, B),
+        relay_route(4, B),
+        relay_route(5, B),
+    );
     activate_with_inbox(&adapter, &account_id, vec![a1.clone(), b1.clone()], None).await;
     for _ in 0..2 {
         receive_group(&adapter, &account_id).await;
     }
     let a_batch = group_subscription_id(&adapter, &account_id, &a1).await;
+    let b1_batch = group_subscription_id(&adapter, &account_id, &b1).await;
     relay.replayed_deliveries.store(0, Ordering::SeqCst);
 
+    // Joining b2 preserves settled b1 untouched and issues only b2's new batch.
     adapter
         .sync_account_groups(sync_request(
             account_id.clone(),
@@ -2844,11 +2852,13 @@ async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
         ))
         .await
         .expect("the join succeeds");
-    let b_batch = group_subscription_id(&adapter, &account_id, &b2).await;
+    let b2_batch = group_subscription_id(&adapter, &account_id, &b2).await;
     assert_eq!(
         group_subscription_id(&adapter, &account_id, &b1).await,
-        b_batch
+        b1_batch,
+        "B's settled batch stays live without replaying b1"
     );
+    assert_ne!(b2_batch, b1_batch);
     assert_eq!(
         group_subscription_id(&adapter, &account_id, &a1).await,
         a_batch,
@@ -2856,11 +2866,9 @@ async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
     );
     assert_eq!(
         relay.replayed_deliveries.load(Ordering::SeqCst),
-        2,
-        "B's new batch replayed both of its routes inside the subscribe window"
+        1,
+        "only b2's new batch replayed inside the subscribe window"
     );
-    // B's new batch serves its whole family from its own boundary, and
-    // nothing else is served again.
     let mut delivered = HashSet::new();
     while let Ok(delivery) = tokio::time::timeout(
         Duration::from_millis(50),
@@ -2872,12 +2880,9 @@ async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
     }
     assert_eq!(
         delivered,
-        HashSet::from([
-            (Some(b1.group_id.clone()), Some(b_batch.clone())),
-            (Some(b2.group_id.clone()), Some(b_batch.clone())),
-        ])
+        HashSet::from([(Some(b2.group_id.clone()), Some(b2_batch.clone()))])
     );
-    for (batch, relay) in [(&b_batch, B), (&a_batch, A)] {
+    for (batch, relay) in [(&b2_batch, B), (&b1_batch, B), (&a_batch, A)] {
         assert_eq!(
             adapter
                 .subscription_endpoint_eose(batch, &TransportEndpoint(relay.into()))
@@ -2887,7 +2892,504 @@ async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
         );
     }
     let coverage = adapter.account_subscription_eose(&account_id).await;
-    assert_eq!((coverage.subscriptions, coverage.with_eose), (3, 2));
+    assert_eq!((coverage.subscriptions, coverage.with_eose), (4, 3));
+
+    // A third join compacts the smaller partial batch [b2] with b3 into a
+    // repacked batch that also counts its replay inside its subscribe window.
+    relay.replayed_deliveries.store(0, Ordering::SeqCst);
+    adapter
+        .sync_account_groups(sync_request(
+            account_id.clone(),
+            vec![a1.clone(), b1.clone(), b2.clone(), b3.clone()],
+            None,
+        ))
+        .await
+        .expect("the compacting join succeeds");
+    let compacted_batch = group_subscription_id(&adapter, &account_id, &b3).await;
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &b2).await,
+        compacted_batch
+    );
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &a1).await,
+        a_batch,
+        "A's family stays untouched"
+    );
+    assert_eq!(
+        relay.replayed_deliveries.load(Ordering::SeqCst),
+        2,
+        "the compacted batch replayed both of its routes inside the subscribe window"
+    );
+    let mut compacted_delivered = HashSet::new();
+    while let Ok(delivery) = tokio::time::timeout(
+        Duration::from_millis(50),
+        receive_group(&adapter, &account_id),
+    )
+    .await
+    {
+        compacted_delivered.insert((delivery.group_id_hint, delivery.source.subscription_id));
+    }
+    assert_eq!(
+        compacted_delivered,
+        HashSet::from([
+            (Some(b2.group_id.clone()), Some(compacted_batch.clone())),
+            (Some(b3.group_id.clone()), Some(compacted_batch.clone())),
+        ])
+    );
+    assert_eq!(
+        adapter
+            .subscription_endpoint_eose(&compacted_batch, &TransportEndpoint(B.into()))
+            .await,
+        Some(true)
+    );
+}
+
+/// A failed compaction replacement rolls back gap-free: the larger established
+/// batch is never touched, the smaller replaced partial stays live and routing,
+/// the uncommitted route stays out, and a retry succeeds with fresh batch ids (#5271).
+#[tokio::test]
+async fn failed_compaction_replacement_rolls_back_gap_free() {
+    const A: &str = "wss://a.example";
+    let (client, adapter) = scripted_relay::<FamilyFailure>();
+    let relay = &client.script;
+    let account_id = MemberId::new(vec![0xA1; 32]);
+    let since = Some(Timestamp(1_700_000_000));
+    let (a1, a2, a3, a4) = (
+        relay_route(1, A),
+        relay_route(2, A),
+        relay_route(3, A),
+        relay_route(4, A),
+    );
+    activate_with_inbox(&adapter, &account_id, vec![a1.clone(), a2.clone()], since).await;
+    let established_batch = group_subscription_id(&adapter, &account_id, &a1).await;
+    // Settle the established batch via EOSE (0 stored events).
+    adapter
+        .handle_relay_eose(TransportEndpoint(A.into()), established_batch.clone())
+        .await;
+    take_subscriptions(&relay.subscriptions);
+    take_subscriptions(&relay.unsubscribed);
+
+    // Join a3: preserves established_batch ([a1, a2]) and opens a standalone batch for a3.
+    adapter
+        .sync_account_groups(sync_request(
+            account_id.clone(),
+            vec![a1.clone(), a2.clone(), a3.clone()],
+            since,
+        ))
+        .await
+        .expect("first join succeeds");
+    let tail_batch = group_subscription_id(&adapter, &account_id, &a3).await;
+    assert_ne!(tail_batch, established_batch);
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &a1).await,
+        established_batch
+    );
+    assert!(take_subscriptions(&relay.unsubscribed).is_empty());
+    adapter
+        .handle_relay_eose(TransportEndpoint(A.into()), tail_batch.clone())
+        .await;
+    take_subscriptions(&relay.subscriptions);
+
+    // Join a4 while relay A refuses: triggers compaction of [a3] + a4 -> fails & rolls back.
+    *relay.failing.lock().unwrap() = Some(TransportEndpoint(A.into()));
+    let with_a4 = sync_request(
+        account_id.clone(),
+        vec![a1.clone(), a2.clone(), a3.clone(), a4.clone()],
+        since,
+    );
+    adapter
+        .sync_account_groups(with_a4.clone())
+        .await
+        .expect_err("refused compaction fails the sync");
+    let failed = take_subscriptions(&relay.subscriptions);
+    assert_eq!(
+        issued_batches(&failed),
+        vec![(A.to_owned(), vec![3, 4])],
+        "compaction targets only the small tail [a3] + a4, never [a1, a2]"
+    );
+    let refused_id = failed[0].subscription_id();
+    assert_eq!(
+        subscription_ids(&take_subscriptions(&relay.unsubscribed)),
+        vec![refused_id.clone()],
+        "only the abandoned batch closes; both established_batch and tail_batch stay live"
+    );
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &a1).await,
+        established_batch
+    );
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &a3).await,
+        tail_batch
+    );
+    assert_eq!(
+        adapter
+            .group_route_subscription_id(&account_id, &a4.transport_group_id)
+            .await,
+        None
+    );
+    // Live events for both established and tail routes still route gap-free.
+    assert_eq!(
+        adapter
+            .handle_relay_event(relay_event(
+                TransportEndpoint(A.into()),
+                tail_batch.clone(),
+                group_event("81", &a3.transport_group_id),
+            ))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        adapter
+            .handle_relay_event(relay_event(
+                TransportEndpoint(A.into()),
+                established_batch.clone(),
+                group_event("82", &a1.transport_group_id),
+            ))
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Retry succeeds with a fresh batch id and closes only tail_batch.
+    *relay.failing.lock().unwrap() = None;
+    adapter
+        .sync_account_groups(with_a4)
+        .await
+        .expect("retry succeeds");
+    let retried = take_subscriptions(&relay.subscriptions);
+    assert_eq!(issued_batches(&retried), vec![(A.to_owned(), vec![3, 4])]);
+    assert_ne!(retried[0].subscription_id(), refused_id);
+    assert_eq!(
+        subscription_ids(&take_subscriptions(&relay.unsubscribed)),
+        vec![tail_batch]
+    );
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &a1).await,
+        established_batch,
+        "established_batch stayed untouched across failure and retry"
+    );
+}
+
+/// Regression for mdk#5271 review finding: when one sync marks a multi-partial
+/// family X (`[R, X]`) for compaction/reissue that fails and rolls back while
+/// an independent family Y (`[R, Y]`) commits on the same shared relay `R`
+/// already at its 4-spare cap, Y compacts its own partial rather than spending
+/// X's uncommitted spare release, keeping committed spares on `R` within 4.
+#[tokio::test]
+async fn failed_compaction_rollback_preserves_relay_spare_budget() {
+    const R: &str = "wss://shared.example";
+    const X: &str = "wss://x.example";
+    const Y: &str = "wss://y.example";
+    const OTHERS: [&str; 3] = ["wss://o1.example", "wss://o2.example", "wss://o3.example"];
+
+    let (client, adapter) = scripted_relay::<FamilyFailure>();
+    let relay = &client.script;
+    let account_id = MemberId::new(vec![0xA1; 32]);
+    let make_route = |index: u32, endpoints: &[&str]| {
+        let mut group_id = [0u8; 16];
+        group_id[..4].copy_from_slice(&index.to_be_bytes());
+        let mut route_id = [0x42u8; 32];
+        route_id[..4].copy_from_slice(&index.to_be_bytes());
+        TransportGroupSubscription {
+            group_id: GroupId::new(group_id.to_vec()),
+            transport_group_id: route_id.to_vec(),
+            endpoints: endpoints
+                .iter()
+                .map(|ep| TransportEndpoint((*ep).to_owned()))
+                .collect(),
+            retained_since: None,
+        }
+    };
+    let settle_all = async |routes: &[TransportGroupSubscription]| {
+        let mut seen = HashSet::new();
+        for route in routes {
+            let id = group_subscription_id(&adapter, &account_id, route).await;
+            if seen.insert(id.clone()) {
+                for ep in &route.endpoints {
+                    adapter.handle_relay_eose(ep.clone(), id.clone()).await;
+                }
+            }
+        }
+    };
+
+    // Activate 1 partial batch on each of O1..O3, 25 routes on X, and 1 route on Y.
+    let mut active = Vec::new();
+    for (i, other) in OTHERS.iter().enumerate() {
+        active.push(make_route(10 + i as u32, &[R, other]));
+    }
+    for j in 0..25u32 {
+        active.push(make_route(100 + j, &[R, X]));
+    }
+    let y1 = make_route(200, &[R, Y]);
+    active.push(y1.clone());
+
+    activate_with_inbox(&adapter, &account_id, active.clone(), Some(Timestamp(100))).await;
+    settle_all(&active).await;
+
+    // Sync 1 at since = 101: add 1 spare on O1..O3 plus 25 routes on X (4 spares on R).
+    for (i, other) in OTHERS.iter().enumerate() {
+        active.push(make_route(20 + i as u32, &[R, other]));
+    }
+    for j in 0..25u32 {
+        active.push(make_route(125 + j, &[R, X]));
+    }
+    adapter
+        .sync_account_groups(sync_request(
+            account_id.clone(),
+            active.clone(),
+            Some(Timestamp(101)),
+        ))
+        .await
+        .expect("sync 1 fills the 4-spare cap on R");
+    settle_all(&active).await;
+    let y1_batch = group_subscription_id(&adapter, &account_id, &y1).await;
+    let x_first_batch =
+        group_subscription_id(&adapter, &account_id, &make_route(100, &[R, X])).await;
+    let x_second_batch =
+        group_subscription_id(&adapter, &account_id, &make_route(125, &[R, X])).await;
+    assert_ne!(x_first_batch, x_second_batch);
+    take_subscriptions(&relay.subscriptions);
+    take_subscriptions(&relay.unsubscribed);
+
+    // Mark both X partials for reissue (would fold 25+25 -> 50 if X commits),
+    // make X fail, and join y2 on Y in the same sync at advancing since = 102.
+    let x_route_a: [u8; 32] = make_route(100, &[R, X])
+        .transport_group_id
+        .as_slice()
+        .try_into()
+        .unwrap();
+    let x_route_b: [u8; 32] = make_route(125, &[R, X])
+        .transport_group_id
+        .as_slice()
+        .try_into()
+        .unwrap();
+    adapter
+        .mark_group_routes_for_reissue(&account_id, &[x_route_a, x_route_b])
+        .await;
+    *relay.failing.lock().unwrap() = Some(TransportEndpoint(X.into()));
+    let y2 = make_route(201, &[R, Y]);
+    active.push(y2.clone());
+    adapter
+        .sync_account_groups(sync_request(
+            account_id.clone(),
+            active.clone(),
+            Some(Timestamp(102)),
+        ))
+        .await
+        .expect_err("X failure fails the sync while Y commits independently");
+
+    // X rolled back (keeping both live partials), while Y compacted [y1, y2]
+    // into one batch rather than opening a 5th spare on R.
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &make_route(100, &[R, X])).await,
+        x_first_batch
+    );
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &make_route(125, &[R, X])).await,
+        x_second_batch
+    );
+    let y_compacted = group_subscription_id(&adapter, &account_id, &y2).await;
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &y1).await,
+        y_compacted,
+        "Y compacted y1 and y2 into one batch instead of spending X's uncommitted spare release"
+    );
+    assert_ne!(y_compacted, y1_batch);
+    let closed = subscription_ids(&take_subscriptions(&relay.unsubscribed));
+    assert!(
+        closed.contains(&y1_batch),
+        "Y's replaced partial closed cleanly: {closed:?}"
+    );
+}
+
+/// Regression for mdk#5271 review blocker 2: when a shared relay `R` already
+/// holds 4 spares (including 1 spare from two mixed-target partial batches
+/// `B1` and `B2` on `[R, X]` each carrying `[current, retained@100]`), a sync
+/// at `sync.since = 200` that removes `retained@100` from `B1` while joining
+/// `y2` on independent family `[R, Y]` must keep `R`'s 4th spare reserved
+/// until `X` commits. If `X` fails and rolls back while `Y` commits, `R` stays
+/// at 4 spares (`Y` compacts `[y1, y2]`); once `X`'s removal later commits,
+/// the freed spare becomes available for a follow-up join `y3` on `Y`.
+#[tokio::test]
+async fn failed_mixed_target_removal_rollback_preserves_four_spare_relay_cap() {
+    const R: &str = "wss://shared.example";
+    const X: &str = "wss://x.example";
+    const Y: &str = "wss://y.example";
+    const OTHERS: [&str; 3] = ["wss://o1.example", "wss://o2.example", "wss://o3.example"];
+
+    let (client, adapter) = scripted_relay::<FamilyFailure>();
+    let relay = &client.script;
+    let account_id = MemberId::new(vec![0xA1; 32]);
+    let make_route = |index: u32, endpoints: &[&str], retained_since: Option<u64>| {
+        let mut group_id = [0u8; 16];
+        group_id[..4].copy_from_slice(&index.to_be_bytes());
+        let mut route_id = [0x42u8; 32];
+        route_id[..4].copy_from_slice(&index.to_be_bytes());
+        TransportGroupSubscription {
+            group_id: GroupId::new(group_id.to_vec()),
+            transport_group_id: route_id.to_vec(),
+            endpoints: endpoints
+                .iter()
+                .map(|ep| TransportEndpoint((*ep).to_owned()))
+                .collect(),
+            retained_since: retained_since.map(Timestamp),
+        }
+    };
+    let settle_all = async |routes: &[TransportGroupSubscription]| {
+        let mut seen = HashSet::new();
+        for route in routes {
+            let id = group_subscription_id(&adapter, &account_id, route).await;
+            if seen.insert(id.clone()) {
+                for ep in &route.endpoints {
+                    adapter.handle_relay_eose(ep.clone(), id.clone()).await;
+                }
+            }
+        }
+    };
+
+    // Activate 1 partial on each of O1..O3, B1 = [x_curr_1, x_ret_1@100] on X,
+    // and y1 on Y at floor 100.
+    let x_curr_1 = make_route(100, &[R, X], None);
+    let x_ret_1 = make_route(101, &[R, X], Some(100));
+    let x_curr_2 = make_route(102, &[R, X], None);
+    let x_ret_2 = make_route(103, &[R, X], Some(100));
+    let y1 = make_route(200, &[R, Y], None);
+
+    let mut active = Vec::new();
+    for (i, other) in OTHERS.iter().enumerate() {
+        active.push(make_route(10 + i as u32, &[R, other], None));
+    }
+    active.push(x_curr_1.clone());
+    active.push(x_ret_1.clone());
+    active.push(y1.clone());
+    activate_with_inbox(&adapter, &account_id, active.clone(), Some(Timestamp(100))).await;
+    settle_all(&active).await;
+    let b1_id = group_subscription_id(&adapter, &account_id, &x_curr_1).await;
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &x_ret_1).await,
+        b1_id
+    );
+
+    // Sync 1 at floor 100: add 1 spare on O1..O3 plus B2 = [x_curr_2, x_ret_2@100]
+    // on X -> 4 spares total on R (3 on O1..O3 + 1 on X's two mixed-target batches).
+    for (i, other) in OTHERS.iter().enumerate() {
+        active.push(make_route(20 + i as u32, &[R, other], None));
+    }
+    active.push(x_curr_2.clone());
+    active.push(x_ret_2.clone());
+    adapter
+        .sync_account_groups(sync_request(
+            account_id.clone(),
+            active.clone(),
+            Some(Timestamp(100)),
+        ))
+        .await
+        .expect("sync 1 fills 4 spares on R");
+    settle_all(&active).await;
+    let b2_id = group_subscription_id(&adapter, &account_id, &x_curr_2).await;
+    assert_ne!(b1_id, b2_id);
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &x_ret_2).await,
+        b2_id
+    );
+    let y1_batch = group_subscription_id(&adapter, &account_id, &y1).await;
+    take_subscriptions(&relay.subscriptions);
+    take_subscriptions(&relay.unsubscribed);
+
+    // Sync 2 at since = 200: remove x_ret_1 from B1 (making X fail) and join y2
+    // on independent family Y. Y must compact [y1, y2] rather than spend X's
+    // uncommitted spare release.
+    *relay.failing.lock().unwrap() = Some(TransportEndpoint(X.into()));
+    let y2 = make_route(201, &[R, Y], None);
+    let mut after_removal = active
+        .iter()
+        .filter(|route| route.group_id != x_ret_1.group_id)
+        .cloned()
+        .collect::<Vec<_>>();
+    after_removal.push(y2.clone());
+    adapter
+        .sync_account_groups(sync_request(
+            account_id.clone(),
+            after_removal.clone(),
+            Some(Timestamp(200)),
+        ))
+        .await
+        .expect_err("X removal repack fails while Y commits independently");
+
+    // X rolled back (both B1 and B2 stay live and x_ret_1 still routes), while
+    // Y compacted [y1, y2] into one batch so committed spares on R stay at 4.
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &x_curr_1).await,
+        b1_id
+    );
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &x_ret_1).await,
+        b1_id
+    );
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &x_curr_2).await,
+        b2_id
+    );
+    let y_compacted = group_subscription_id(&adapter, &account_id, &y2).await;
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &y1).await,
+        y_compacted,
+        "Y compacted [y1, y2] instead of exceeding 4 committed spares on R"
+    );
+    assert_ne!(y_compacted, y1_batch);
+    assert_eq!(
+        adapter
+            .handle_relay_event(relay_event(
+                TransportEndpoint(R.into()),
+                b1_id.clone(),
+                group_event("91", &x_ret_1.transport_group_id),
+            ))
+            .await
+            .unwrap(),
+        1,
+        "rolled-back retained route still delivers"
+    );
+
+    // Clear X failure and retry so X's removal actually commits (dropping R to
+    // 3 committed spares). Then verify eventual progress: joining y3 on Y now
+    // preserves [y1, y2] untouched using the freed 4th spare.
+    *relay.failing.lock().unwrap() = None;
+    adapter
+        .sync_account_groups(sync_request(
+            account_id.clone(),
+            after_removal.clone(),
+            Some(Timestamp(200)),
+        ))
+        .await
+        .expect("X removal commits on retry");
+    settle_all(&after_removal).await;
+    assert_eq!(
+        adapter
+            .group_route_subscription_id(&account_id, &x_ret_1.transport_group_id)
+            .await,
+        None
+    );
+
+    let y3 = make_route(202, &[R, Y], None);
+    after_removal.push(y3.clone());
+    adapter
+        .sync_account_groups(sync_request(
+            account_id.clone(),
+            after_removal,
+            Some(Timestamp(201)),
+        ))
+        .await
+        .expect("follow-up join on Y succeeds using freed spare capacity");
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &y1).await,
+        y_compacted,
+        "once X's removal committed, Y's established [y1, y2] batch stays untouched on y3 join"
+    );
+    assert_ne!(
+        group_subscription_id(&adapter, &account_id, &y3).await,
+        y_compacted
+    );
 }
 
 // Regression for mdk#337: a failed relay unsubscribe must not fail the sync or
@@ -4110,9 +4612,14 @@ async fn account_subscription_eose_requires_the_frozen_relay_coverage() {
         .handle_relay_eose(group_b_inbound.clone(), group_id.clone())
         .await;
 
-    // A sync that joins a group on the same two relays repacks their
-    // family. The still-wanted group keeps both relays, so A answering the
-    // repacked batch cannot substitute for B serving the successor request.
+    // Force a real repack of `group`'s batch while joining a second group on
+    // the same two relays. The still-wanted group keeps both relays, so A
+    // answering the repacked batch cannot substitute for B serving the
+    // successor request.
+    let group_route_id: [u8; 32] = group.transport_group_id.as_slice().try_into().unwrap();
+    adapter
+        .mark_group_routes_for_reissue(&account_id, &[group_route_id])
+        .await;
     let joined = short_route(0x55, 0x66, vec![group_b.clone(), group_a.clone()]);
     adapter
         .sync_account_groups(sync_request(

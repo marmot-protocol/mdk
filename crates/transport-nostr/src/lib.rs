@@ -4350,9 +4350,10 @@ impl MarmotRelayPlaneAccountAdapter {
         *self.incremental_activation.lock().await = None;
     }
 
-    /// Force the next group subscription sync to repack and re-issue only the
-    /// live batch families carrying `transport_group_ids`, leaving the inbox
-    /// and unrelated group batch families untouched.
+    /// Force the next group subscription sync to re-issue the live batches
+    /// carrying `transport_group_ids` (compacting other partial batches only
+    /// as needed to stay within the subscription budget), leaving the inbox,
+    /// untouched full batches, and unrelated batches untouched.
     #[doc(hidden)]
     pub async fn mark_group_routes_for_reissue(&self, transport_group_ids: &[[u8; 32]]) {
         self.relay_plane

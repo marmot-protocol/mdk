@@ -395,22 +395,39 @@ for reconnect/backoff and relay status mechanics.
   batches, counted per relay-set and floor family, stay well under the limit: a repack briefly holds both the old and
   new batches of the families it changes, so one relay's co-floored routes near 4,900 can reach strfry's 200 during
   it. `AccountRoutes::batches` always carries exactly `AccountRoutes::groups`, after a partial commit too. Activation
-  packs every route (`pack_group_batches`) and numbers batches from 0. A group sync that changes the route set repacks
-  only the families it touches, each in full (`plan_family_repacks`): one a route leaves (removed, or re-added to
-  widen its floor) or joins, and one whose routes, issued again, would land in a family the sync issues. Every other
-  family's live REQs stay as they are, so one relay set's churn never re-sends another's. A repacked route keeps the
-  floor it was issued at, or starts at the sync's floor when the activation's replay coverage is complete; completed
-  coverage alone repacks nothing. Families that share a route or a family key form one `FamilyRepack`, which commits
-  once all of its batches went out (`commit_group_sync`). A repack whose batch failed keeps its families' live
-  batches, routes (a route it removed among them) and coverage, closes the REQs its batches installed, and is tried
-  again by the next sync, which `AccountRoutes::retry_repacks` keeps from returning early as unchanged; the sync
-  commits the rest and then returns the error. The new batches enter replay
+  packs every route (`pack_group_batches`) and numbers batches from 0. A group sync that changes the route set
+  replaces only the live batches that directly carry a removed route, a floor-widened route, or a `reissue_routes`
+  route, plus any untouched partial batches that must fold or compact (`plan_family_repacks`, #5271). Untouched full
+  (`GROUP_BATCH_ROUTES`) batches are never replaced. Untouched partial batches stay live on joins when spare REQ
+  capacity allows (up to `MAX_SPARE_PARTIAL_BATCHES_PER_FAMILY` extra partial per effective family and
+  `MAX_SPARE_PARTIAL_BATCHES_PER_RELAY` across all families sharing any canonical relay URL), avoiding redundant
+  historical replays of established groups while preserving their original lower floors and verbatim endpoints on the
+  wire. Live partial batches are reserved from committed pre-sync routing state (`SpareBudgetReservation` — including
+  routes that a pending removal would restore on rollback) so advancing `sync.since` never resets spare counts and
+  uncommitted dirty/removal/compacting repacks keep their relay spare capacity reserved until commit so a partial
+  rollback cannot exceed the relay cap. Untouched partial batches still awaiting their first stored event/EOSE fold at
+  zero replay cost; when the spare partial budget would be exceeded, compaction matches live partial batches in the
+  incoming batch's effective accounting family (counting each dirty-batch / planned replacement once by final wire
+  target), first merges into any fitting already-dirty/planned same-family replacement so untouched batches stay live,
+  then prefers uniform settled partials (smallest-first) and absorbable mixed-target partials at the target floor, and
+  falls back to debt-preserving compaction of unsettled/delegated partials at the widest existing required floor (never
+  advancing an unsettled batch's floor). Single victims are folded only when accounting for coexisting routes at the
+  final wire floor strictly saves a REQ without raising peak add-before-close REQs; when caps remain exceeded and no
+  single victim fits, bounded multi-victim compaction folds the smallest subset of settled (Tier 0/1) victims that
+  strictly reduces total REQs within `MAX_MULTI_VICTIM_EXTRA_REQS_PER_RELAY`. A replaced route keeps the floor it was issued at, or starts
+  at the sync's floor only when its own batch is settled (`batch_settled`, which relies on `request_admitted`,
+  including fence-held claims transferred into `ready_history` on retirement and `transport-nostr`'s fence-capped
+  `sync.since`, never from wire EOSE alone); completed coverage alone repacks nothing. Connected dirty batches and target families form one
+  `FamilyRepack`, which commits once all of its batches went out (`commit_group_sync`). A repack whose batch failed
+  keeps its replaced batches, routes (a route it removed among them) and coverage, closes the REQs its batches
+  installed, and is tried again by the next sync, which `AccountRoutes::retry_repacks` keeps from returning early as
+  unchanged; the sync commits the rest and then returns the error. The new batches enter replay
   coverage before their REQs go out (`stage_replay_batches`, as activation does, so an early EOSE or stored page
   counts), go out before the replaced ones close, and the replaced ones leave coverage on commit
   (`retire_replay_batches`); a failed or cancelled repack retires only its own uncommitted batches. A sync's
-  batches replay like an activation's. Never append batches or leave a removed route in a live filter: that
-  fragments batches back to the REQ limit, and a removed route's events still reach the relay client, which then
-  suppresses the re-added route's replay of them. Batch numbers come from `AccountRoutes::next_batch`, which staging
+  batches replay like an activation's. Never append batches without bound or leave a removed route in a live filter:
+  unbounded appending fragments batches back to the REQ limit, and a removed route's events still reach the relay
+  client, which then suppresses the re-added route's replay of them. Batch numbers come from `AccountRoutes::next_batch`, which staging
   spends whether or not a repack commits, so no id is reused within an attempt. Coverage, refusals, lag repair and
   `account_subscription_ids` are per batch; a full batch reply delegates every route it carries to the recovery
   runner. Use canonical group order across REQs. A batch counts only once every route's history completes. Post-join maintenance

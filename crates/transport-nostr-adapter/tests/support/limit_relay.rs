@@ -188,6 +188,15 @@ pub struct ReqRecord {
     pub outcome: ReqOutcome,
 }
 
+/// One downstream `EVENT` frame forwarded to the client. Ids are kept only so
+/// tests can correlate exact duplicate deliveries; never print them.
+#[derive(Clone, Debug)]
+pub struct EventRecord {
+    pub subscription_id: String,
+    pub event_id: String,
+    pub bytes: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ConnectionStats {
     pub open: bool,
@@ -246,6 +255,10 @@ pub struct LimitStats {
     pub neg_disallowed_kinds_seen: BTreeSet<u64>,
     pub forced_drops: usize,
     pub req_log: Vec<ReqRecord>,
+    /// Downstream `EVENT` frames forwarded to the client, with exact JSON UTF-8 byte lengths.
+    pub forwarded_events: usize,
+    pub forwarded_event_bytes: usize,
+    pub event_log: Vec<EventRecord>,
     /// Flush markers (`FLUSH_PREFIX`) the proxy has handled.
     pub flushes: BTreeSet<String>,
     /// EVENT frames forwarded since `stall_after_events`, and the EVENT, EOSE
@@ -1281,9 +1294,26 @@ fn inspect_relay_frame(shared: &SharedState, connection: usize, text: &str) -> R
                     shared.stats.withheld_id_events += 1;
                     return RelayVerdict::Drop;
                 }
+                let event_id = frame
+                    .get(2)
+                    .and_then(|event| event.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let bytes = text.len();
                 if shared.id_event_copies > 1 && shared.states[connection].id_fetches.contains(id) {
                     shared.stats.repeated_id_events += 1;
-                    return RelayVerdict::Repeat(shared.id_event_copies);
+                    let copies = shared.id_event_copies;
+                    shared.stats.forwarded_events += copies;
+                    shared.stats.forwarded_event_bytes += bytes * copies;
+                    for _ in 0..copies {
+                        shared.stats.event_log.push(EventRecord {
+                            subscription_id: id.to_owned(),
+                            event_id: event_id.clone(),
+                            bytes,
+                        });
+                    }
+                    return RelayVerdict::Repeat(copies);
                 }
                 if let Some(req) = shared.states[connection].hinted.get_mut(id) {
                     req.sent += 1;
@@ -1291,6 +1321,13 @@ fn inspect_relay_frame(shared: &SharedState, connection: usize, text: &str) -> R
                         return RelayVerdict::Drop;
                     }
                 }
+                shared.stats.forwarded_events += 1;
+                shared.stats.forwarded_event_bytes += bytes;
+                shared.stats.event_log.push(EventRecord {
+                    subscription_id: id.to_owned(),
+                    event_id,
+                    bytes,
+                });
             }
             // EOSE does not end a live subscription; only CLOSED does.
             "EOSE" => {

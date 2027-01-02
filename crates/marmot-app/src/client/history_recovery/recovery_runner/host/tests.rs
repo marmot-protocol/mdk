@@ -5860,10 +5860,18 @@ async fn paused_subscription_repack_retiring_live_tail_while_replacement_pending
     .expect("old batch must reach EOSE and install a standing live count");
 
     // 2. Re-arm `hold_live_tx` so the replacement batch's EOSE stays
-    //    pending, then trigger a batch repack via `create_group`, retiring the
-    //    old batch through `remove_subscription` while the replacement batch
-    //    still awaits EOSE (`history_end == None`).
+    //    pending, mark `group_a` for reissue so the sync actually repacks its
+    //    settled batch (#5271 preserves settled batches on ordinary joins),
+    //    and retire the old batch through `remove_subscription` while the
+    //    replacement batch still awaits EOSE (`history_end == None`).
     hold_live_tx.send_replace(true);
+    let TransportReconciliationRoute::Group(route_a_id) = route_a else {
+        panic!("expected group route for group_a");
+    };
+    client
+        .adapter
+        .mark_group_routes_for_reissue(&[route_a_id])
+        .await;
     let _group_b = empty_group(&mut client, "repack-peer").await;
     client.synchronize_native_replay().await.unwrap();
 
