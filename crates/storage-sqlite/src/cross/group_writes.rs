@@ -1070,6 +1070,7 @@ const WHOLE_ROW_TABLES: &[(&str, &str, i64, i64)] = &[
     ("cgka_disband_requests", "group_id", RAW_ID, STATE),
     ("cgka_disband_candidates", "group_id", RAW_ID, STATE),
     ("cgka_disband_tombstones", "group_id", RAW_ID, STATE),
+    ("cgka_leave_requests", "group_id", RAW_ID, STATE),
     ("cgka_outbound_fanout", "group_id", RAW_ID, STATE),
     ("cgka_commit_refusals", "group_id", RAW_ID, STATE),
     ("cgka_changes_not_delivered", "group_id", RAW_ID, STATE),

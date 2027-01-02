@@ -2107,3 +2107,152 @@ async fn a_live_reinvite_bounds_its_entry_and_an_expired_one_fails_as_an_exact_c
         .expect("the expired KeyPackage's failure has an exact copy");
     assert_eq!(format!("{served:?}"), format!("{published:?}"));
 }
+
+/// Regression for #5030: `group_conversation_snapshot` (backed by `ReadState::group_roster`
+/// and `AppClient::group_roster_session`) reports a pending leave with its timestamp,
+/// advances `ReadState` when the leave becomes blocked and when it is cancelled, and keeps
+/// matching across runtime restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_conversation_snapshot_reports_leave_lifecycle_and_publishes_read_state_versions() {
+    use cgka_traits::storage::{LeaveBlockReason, LeaveRequest};
+
+    let dir = tempfile::tempdir().unwrap();
+    let alice = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise().with_device_groups(false),
+    )
+    .with_test_relay_client(relay);
+
+    let mut client = app.client("alice").await.unwrap();
+    let group = invite_plans::create_solo_group(&mut client, "leave snapshot").await;
+    let state = watch_reads(&mut client);
+    let initial_version = state.borrow().version;
+    let initial_roster = state
+        .borrow()
+        .group_roster(&group, client.wall_now_seconds(), || app.profiles_by_id())
+        .unwrap();
+    assert_eq!(initial_roster.group_record.leave_requested_at_ms, None);
+    assert!(!initial_roster.group_record.leave_blocked);
+
+    // Writing a pending leave row in `cgka_leave_requests` alone (no other table write)
+    // must move the group's write generation, invalidate `EntryValidity`, and publish
+    // a new `ReadState` version carrying `leave_requested_at_ms`.
+    let storage = app.account_storage("alice").unwrap();
+    let pending = LeaveRequest {
+        group_id: group.clone(),
+        requested_at_ms: 1_700_000_001_000,
+        last_proposed_epoch: None,
+        blocked: None,
+    };
+    storage.put_leave_request(&pending).unwrap();
+    client.publish_read_state();
+    let pending_version = state.borrow().version;
+    assert!(pending_version > initial_version);
+    let pending_published = state
+        .borrow()
+        .group_roster(&group, client.wall_now_seconds(), || app.profiles_by_id())
+        .unwrap();
+    let pending_worker = client.group_roster_session(&group).unwrap();
+    assert_eq!(pending_published, pending_worker);
+    assert_eq!(
+        pending_published.group_record.leave_requested_at_ms,
+        Some(pending.requested_at_ms)
+    );
+    assert!(!pending_published.group_record.leave_blocked);
+
+    // Updating the leave row to blocked alone must publish another new `ReadState` version.
+    let blocked = LeaveRequest {
+        blocked: Some(LeaveBlockReason::LastActiveAdmin),
+        ..pending.clone()
+    };
+    storage.put_leave_request(&blocked).unwrap();
+    client.publish_read_state();
+    let blocked_version = state.borrow().version;
+    assert!(blocked_version > pending_version);
+    let blocked_published = state
+        .borrow()
+        .group_roster(&group, client.wall_now_seconds(), || app.profiles_by_id())
+        .unwrap();
+    let blocked_worker = client.group_roster_session(&group).unwrap();
+    assert_eq!(blocked_published, blocked_worker);
+    assert_eq!(
+        blocked_published.group_record.leave_requested_at_ms,
+        Some(blocked.requested_at_ms)
+    );
+    assert!(blocked_published.group_record.leave_blocked);
+
+    // Close the direct client and verify `MarmotAppRuntime::group_conversation_snapshot`
+    // sees the blocked leave after restart, then clears it immediately on `cancel_leave`,
+    // and keeps it cleared across a second restart.
+    drop(storage);
+    drop(state);
+    drop(client);
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    let snapshot_blocked = runtime
+        .group_conversation_snapshot("alice", &group)
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot_blocked.group.leave_requested_at_ms,
+        Some(blocked.requested_at_ms)
+    );
+    assert!(snapshot_blocked.group.leave_blocked);
+    let authority_blocked = crate::conversation_presentation::ConversationAuthority {
+        is_member: snapshot_blocked
+            .members
+            .iter()
+            .any(|m| m.member_id_hex == alice.account_id_hex),
+        self_membership: snapshot_blocked.group.self_membership,
+        is_admin: snapshot_blocked
+            .group
+            .admin_policy
+            .admins
+            .iter()
+            .any(|a| a == &alice.account_id_hex),
+        admin_count: snapshot_blocked.group.admin_policy.admins.len(),
+        pending_confirmation: snapshot_blocked.group.pending_confirmation,
+        leave_request_pending: snapshot_blocked.group.leave_requested_at_ms.is_some(),
+        leave_blocked: snapshot_blocked.group.leave_blocked,
+        lifecycle: snapshot_blocked.mls_state.lifecycle_state,
+        unrecoverable: snapshot_blocked.group.unrecoverable,
+        disbanding: snapshot_blocked.group.disbanding,
+        disbanding_enabled: false,
+        has_disbanding_blockers: false,
+        admin_leave_steps_down: false,
+    };
+    assert!(authority_blocked.capabilities().can_cancel_leave);
+
+    runtime.cancel_leave("alice", &group).await.unwrap();
+    let snapshot_cancelled = runtime
+        .group_conversation_snapshot("alice", &group)
+        .await
+        .unwrap();
+    assert_eq!(snapshot_cancelled.group.leave_requested_at_ms, None);
+    assert!(!snapshot_cancelled.group.leave_blocked);
+    assert_eq!(
+        snapshot_cancelled.group.self_membership,
+        SelfMembership::Member
+    );
+    runtime.shutdown().await;
+
+    let restarted = MarmotAppRuntime::new(app.clone());
+    restarted.reconcile_accounts().await.unwrap();
+    let snapshot_restarted = restarted
+        .group_conversation_snapshot("alice", &group)
+        .await
+        .unwrap();
+    assert_eq!(snapshot_restarted.group.leave_requested_at_ms, None);
+    assert!(!snapshot_restarted.group.leave_blocked);
+    assert_eq!(
+        snapshot_restarted.group.self_membership,
+        SelfMembership::Member
+    );
+    restarted.shutdown().await;
+}

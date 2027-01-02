@@ -546,6 +546,101 @@ fn the_last_admin_after_a_rival_step_down_has_a_blocked_leave_until_it_cancels()
         let record = fork.record(blocked);
         assert!(record.leave_requested_at_ms.is_some(), "still leaving");
         assert!(record.leave_blocked);
+        let assert_roster_leave = |session: &crate::groups::AppGroupRosterSession,
+                                   my_account_id_hex: &str,
+                                   expected_at: Option<u64>,
+                                   expected_blocked: bool,
+                                   expected_can_cancel: bool,
+                                   label: &str| {
+            assert_eq!(
+                session.group_record.leave_requested_at_ms, expected_at,
+                "{label}: leave_requested_at_ms"
+            );
+            assert_eq!(
+                session.group_record.leave_blocked, expected_blocked,
+                "{label}: leave_blocked"
+            );
+            let is_member = session
+                .members
+                .iter()
+                .any(|member| member.member_id_hex == my_account_id_hex);
+            let is_admin = session
+                .group_record
+                .admin_policy
+                .admins
+                .iter()
+                .any(|admin| admin == my_account_id_hex);
+            let authority = crate::conversation_presentation::ConversationAuthority {
+                is_member,
+                self_membership: session.group_record.self_membership,
+                is_admin,
+                admin_count: session.group_record.admin_policy.admins.len(),
+                pending_confirmation: session.group_record.pending_confirmation,
+                leave_request_pending: session.group_record.leave_requested_at_ms.is_some(),
+                leave_blocked: session.group_record.leave_blocked,
+                lifecycle: session.mls_state.lifecycle_state,
+                unrecoverable: session.group_record.unrecoverable,
+                disbanding: session.group_record.disbanding,
+                disbanding_enabled: false,
+                has_disbanding_blockers: false,
+                admin_leave_steps_down: false,
+            };
+            assert_eq!(
+                authority.capabilities().can_cancel_leave,
+                expected_can_cancel,
+                "{label}: can_cancel_leave"
+            );
+        };
+        fork.clients[blocked].start_read_state(
+            crate::client::read_state::read_state_channel().0,
+            crate::client::read_state::UploadsInFlight::default(),
+        );
+        let blocked_state = fork.clients[blocked].subscribe_read_state().unwrap();
+        let blocked_version_before_cancel = blocked_state.borrow().version;
+        let blocked_worker_roster = fork.clients[blocked]
+            .group_roster_session(&fork.group)
+            .unwrap();
+        let blocked_published_roster = blocked_state
+            .borrow()
+            .group_roster(
+                &fork.group,
+                fork.clients[blocked].wall_now_seconds(),
+                || fork.app.profiles_by_id(),
+            )
+            .unwrap();
+        assert_roster_leave(
+            &blocked_worker_roster,
+            &fork.accounts[blocked],
+            record.leave_requested_at_ms,
+            true,
+            true,
+            "blocked worker roster",
+        );
+        assert_roster_leave(
+            &blocked_published_roster,
+            &fork.accounts[blocked],
+            record.leave_requested_at_ms,
+            true,
+            true,
+            "blocked ReadState roster",
+        );
+        let other_pending_record = fork.record(other);
+        assert!(
+            other_pending_record.leave_requested_at_ms.is_some(),
+            "other admin's leave is pending"
+        );
+        assert!(!other_pending_record.leave_blocked);
+        let other_pending_roster = fork.clients[other]
+            .group_roster_session(&fork.group)
+            .unwrap();
+        assert_roster_leave(
+            &other_pending_roster,
+            &fork.accounts[other],
+            other_pending_record.leave_requested_at_ms,
+            false,
+            false,
+            "pending worker roster",
+        );
         assert_eq!(
             fork.clients[blocked]
                 .convergence_schedule_state(&fork.group)
@@ -569,6 +664,11 @@ fn the_last_admin_after_a_rival_step_down_has_a_blocked_leave_until_it_cancels()
 
         fork.clients[blocked].cancel_leave(&fork.group).unwrap();
         assert!(!fork.leaving(blocked));
+        fork.clients[blocked].publish_read_state();
+        assert!(
+            blocked_state.borrow().version > blocked_version_before_cancel,
+            "cancelling a blocked leave publishes a new ReadState version"
+        );
         let record = fork.record(blocked);
         assert_eq!(record.leave_requested_at_ms, None);
         assert!(!record.leave_blocked);
@@ -576,6 +676,37 @@ fn the_last_admin_after_a_rival_step_down_has_a_blocked_leave_until_it_cancels()
             record.self_membership,
             SelfMembership::Member,
             "joined again"
+        );
+        let cancelled_worker_roster = fork.clients[blocked]
+            .group_roster_session(&fork.group)
+            .unwrap();
+        let cancelled_published_roster = blocked_state
+            .borrow()
+            .group_roster(
+                &fork.group,
+                fork.clients[blocked].wall_now_seconds(),
+                || fork.app.profiles_by_id(),
+            )
+            .unwrap();
+        assert_roster_leave(
+            &cancelled_worker_roster,
+            &fork.accounts[blocked],
+            None,
+            false,
+            false,
+            "cancelled worker roster",
+        );
+        assert_roster_leave(
+            &cancelled_published_roster,
+            &fork.accounts[blocked],
+            None,
+            false,
+            false,
+            "cancelled ReadState roster",
+        );
+        assert_eq!(
+            cancelled_published_roster.group_record.self_membership,
+            SelfMembership::Member
         );
         assert!(
             fork.clients[blocked]
@@ -597,9 +728,31 @@ fn the_last_admin_after_a_rival_step_down_has_a_blocked_leave_until_it_cancels()
             "a restart does not restore the leave"
         );
         assert_eq!(fork.record(blocked).leave_requested_at_ms, None);
+        let restarted_roster = fork.clients[blocked]
+            .group_roster_session(&fork.group)
+            .unwrap();
+        assert_roster_leave(
+            &restarted_roster,
+            &fork.accounts[blocked],
+            None,
+            false,
+            false,
+            "restarted worker roster",
+        );
 
         fork.until_removed(other, &[blocked, other]).await;
         assert!(fork.admin(blocked, blocked));
+        let departed_roster = fork.clients[other]
+            .group_roster_session(&fork.group)
+            .unwrap();
+        assert_roster_leave(
+            &departed_roster,
+            &fork.accounts[other],
+            None,
+            false,
+            false,
+            "finished departure worker roster",
+        );
     });
 }
 
