@@ -9,8 +9,18 @@
     "functions": {
       "added": [
         {
+          "name": "marmot_cancel_sibling_chat_resync",
+          "signature": "MarmotStatus marmot_cancel_sibling_chat_resync(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, struct MarmotGroupRecoveryStatus **out);",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
           "name": "marmot_catch_up_group",
           "signature": "MarmotStatus marmot_catch_up_group(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, uint8_t has_max_wait_ms, uint32_t max_wait_ms, enum MarmotGroupCatchUpOutcome *out);",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "name": "marmot_confirm_sibling_chat_resync",
+          "signature": "MarmotStatus marmot_confirm_sibling_chat_resync(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, struct MarmotGroupRecoveryStatus **out);",
           "source": "crates/marmot-c/abi.json"
         },
         {
@@ -57,7 +67,7 @@
           "name": "MarmotMediaFileTransferProgress"
         },
         {
-          "definition": "typedef enum MarmotSiblingChatRecoveryState {{ MARMOT_SIBLING_CHAT_RECOVERY_STATE_PROBING, MARMOT_SIBLING_CHAT_RECOVERY_STATE_GRANTED, MARMOT_SIBLING_CHAT_RECOVERY_STATE_AWAITING_CONFIRMATION, MARMOT_SIBLING_CHAT_RECOVERY_STATE_HEALED, MARMOT_SIBLING_CHAT_RECOVERY_STATE_ALREADY_CONVERGED, MARMOT_SIBLING_CHAT_RECOVERY_STATE_REQUIRES_ADMIN_RESYNC, MARMOT_SIBLING_CHAT_RECOVERY_STATE_NO_HEALTHY_SIBLING, MARMOT_SIBLING_CHAT_RECOVERY_STATE_FALLBACK_NIP59, MARMOT_SIBLING_CHAT_RECOVERY_STATE_FAILED, } MarmotSiblingChatRecoveryState;",
+          "definition": "typedef enum MarmotSiblingChatRecoveryState {{ MARMOT_SIBLING_CHAT_RECOVERY_STATE_PROBING, MARMOT_SIBLING_CHAT_RECOVERY_STATE_GRANTED, MARMOT_SIBLING_CHAT_RECOVERY_STATE_AWAITING_CONFIRMATION, MARMOT_SIBLING_CHAT_RECOVERY_STATE_HEALED, MARMOT_SIBLING_CHAT_RECOVERY_STATE_ALREADY_CONVERGED, MARMOT_SIBLING_CHAT_RECOVERY_STATE_REQUIRES_ADMIN_RESYNC, MARMOT_SIBLING_CHAT_RECOVERY_STATE_NO_HEALTHY_SIBLING, MARMOT_SIBLING_CHAT_RECOVERY_STATE_FALLBACK_NIP59, MARMOT_SIBLING_CHAT_RECOVERY_STATE_FAILED, MARMOT_SIBLING_CHAT_RECOVERY_STATE_AWAITING_GRANT_CONFIRMATION, MARMOT_SIBLING_CHAT_RECOVERY_STATE_CANCELLED, } MarmotSiblingChatRecoveryState;",
           "name": "MarmotSiblingChatRecoveryState"
         },
         {
@@ -86,6 +96,7 @@
   "impact": "minor",
   "schema": 1,
   "storage_migrations": [
+    "crates/nostr-directory/src/cache/migrations.rs",
     "crates/storage-sqlite/src/base/migrations.rs",
     "crates/storage-sqlite/src/base/migrations/0270_group_other_account_activity.rs",
     "crates/storage-sqlite/src/base/migrations/0271_group_local_mutations.rs",
@@ -95,10 +106,14 @@
     "crates/storage-sqlite/src/base/migrations/0275_retry_blocked_profile_pictures.rs",
     "crates/storage-sqlite/src/base/migrations/0276_attachment_keep_age_index.rs",
     "crates/storage-sqlite/src/base/migrations/0277_sibling_recovery_v574.rs",
-    "crates/storage-sqlite/src/base/migrations/baseline.sql"
+    "crates/storage-sqlite/src/base/migrations/0278_sibling_recovery_active_grants.rs",
+    "crates/storage-sqlite/src/base/migrations/0279_sibling_recovery_pre_grant_consent.rs",
+    "crates/storage-sqlite/src/base/migrations/0280_recovery_coverage_uncover_indexes.rs",
+    "crates/storage-sqlite/src/base/migrations/baseline.sql",
+    "crates/storage-sqlite/src/shared/migrations.rs"
   ],
   "target_base_version": "0.26.0",
-  "target_sha": "ebf4b7f82a86a304f9963437c0f524f1788073a4",
+  "target_sha": "6d828cc543de34d9dedb2c2ac5d6a1aef0a3b053",
   "uniffi": {
     "breaking": [
       "changed UniFFI type `GroupRecoveryStatusFfi`",
@@ -107,9 +122,19 @@
     "functions": {
       "added": [
         {
+          "name": "Marmot::cancel_sibling_chat_resync",
+          "signature": "pub async fn cancel_sibling_chat_resync( &self, account_ref: String, group_id_hex: String, ) -> Result<crate::conversions::GroupRecoveryStatusFfi, MarmotKitError>",
+          "source": "src/commands/group.rs#L1455"
+        },
+        {
           "name": "Marmot::catch_up_group",
           "signature": "pub async fn catch_up_group( &self, account_ref: String, group_id_hex: String, max_wait_ms: Option<u32>, ) -> Result<GroupCatchUpOutcomeFfi, MarmotKitError>",
           "source": "src/commands/group.rs#L1188"
+        },
+        {
+          "name": "Marmot::confirm_sibling_chat_resync",
+          "signature": "pub async fn confirm_sibling_chat_resync( &self, account_ref: String, group_id_hex: String, ) -> Result<crate::conversions::GroupRecoveryStatusFfi, MarmotKitError>",
+          "source": "src/commands/group.rs#L1435"
         },
         {
           "name": "Marmot::request_explicit_avatar_assets",
@@ -150,7 +175,7 @@
           "name": "MediaFileTransferProgressFfi"
         },
         {
-          "definition": "pub enum SiblingChatRecoveryStateFfi {{ Probing, Granted, AwaitingConfirmation, Healed, AlreadyConverged, RequiresAdminResync, NoHealthySibling, FallbackNip59, Failed,}",
+          "definition": "pub enum SiblingChatRecoveryStateFfi {{ Probing, Granted, AwaitingConfirmation, Healed, AlreadyConverged, RequiresAdminResync, NoHealthySibling, FallbackNip59, Failed, AwaitingGrantConfirmation, Cancelled,}",
           "name": "SiblingChatRecoveryStateFfi"
         },
         {
