@@ -4641,11 +4641,10 @@ fn user_blocks_notification_suppression_pruned_with_event_but_welcome_replay_fen
 fn accepted_edits_resolve_authorship_order_and_reply_without_activity() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);
-    // Edits may precede the target. Timestamp then lexicographic id breaks ties,
-    // independently of arrival order. Only one e tag and the target's author qualify.
+    // Edits may precede the target. Only one e tag and the target's author qualify.
     for event in [
-        edit("z", "alice", "target", 3, "winner"),
-        edit("a", "alice", "target", 3, "older tie"),
+        edit("z", "alice", "target", 3, "losing tie"),
+        edit("a", "alice", "target", 3, "winner"),
         edit("forged", "bob", "target", 9, "forged"),
     ] {
         record(&store, &event);
@@ -4667,7 +4666,7 @@ fn accepted_edits_resolve_authorship_order_and_reply_without_activity() {
     assert_eq!(target.edit.as_ref().unwrap().edit_count, 2);
     assert_eq!(
         target.edit.as_ref().unwrap().latest_edit_message_id_hex,
-        "z"
+        "a"
     );
     assert_eq!(
         list(&store).len(),
@@ -4682,6 +4681,55 @@ fn accepted_edits_resolve_authorship_order_and_reply_without_activity() {
     assert_eq!(list(&store), before, "repair must use the same resolver");
     invalidate(&store, &group, "new", "LosingBranch");
     assert_eq!(read_message(&store, &group, "target").plaintext, "winner");
+}
+
+/// marmot#461: of edits with the greatest `created_at`, the lowest event id
+/// wins on every client, whatever order they arrive in, and a winner that goes
+/// leaves the next one. The history lists the winner last, and its cursor walks
+/// a tie without skipping or repeating a version.
+#[test]
+fn the_lowest_id_wins_among_edits_of_one_second_in_any_arrival_order() {
+    let group = "11".repeat(32);
+    let tied = ["c", "b", "d"].map(|id| edit(id, "alice", "target", 3, id));
+    // An earlier edit loses whatever its id.
+    let earlier = edit("a", "alice", "target", 2, "a");
+    for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        record(&store, &chat("target", "alice", 1, "original"));
+        for index in order {
+            record(&store, &tied[index]);
+        }
+        record(&store, &earlier);
+        let shown = |winner: &str| {
+            for _ in 0..2 {
+                let row = read_message(&store, &group, "target");
+                assert_eq!(row.plaintext, winner, "{order:?}");
+                assert_eq!(row.edit.unwrap().latest_edit_message_id_hex, winner);
+                store.rebuild_message_timeline_for_group(&group).unwrap();
+            }
+        };
+        shown("b");
+
+        let mut walked = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = store
+                .message_edit_history(&group, "target", cursor, 1)
+                .unwrap();
+            let version = &page.versions[0];
+            walked.push(version.message_id_hex.clone());
+            cursor = Some((version.edited_at, version.message_id_hex.clone()));
+            if !page.has_more_before {
+                break;
+            }
+        }
+        assert_eq!(walked, ["b", "c", "d", "a"]);
+
+        invalidate(&store, &group, "b", "LosingBranch");
+        shown("c");
+        record(&store, &delete("retract", "alice", "c", 9));
+        shown("d");
+    }
 }
 
 #[test]

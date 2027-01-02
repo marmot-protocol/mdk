@@ -424,6 +424,22 @@ fn the_highest_version_wins_in_any_order_and_a_late_older_one_is_ignored() {
     assert_eq!(latest.agent_item.unwrap().version, 3);
 }
 
+/// Versions of an item with one `v` and one second go to the greater event id,
+/// unlike tied edits of a chat message.
+#[test]
+fn equal_versions_of_one_second_go_to_the_greater_id_in_any_order() {
+    for ids in [["edit-a", "edit-b"], ["edit-b", "edit-a"]] {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        record(&store, &item(ITEM, 10, 1, "running", 1));
+        for id in ids {
+            let mut edit = item_edit(id, ITEM, 11, 2, "done");
+            edit.plaintext = id.to_owned();
+            record(&store, &edit);
+        }
+        assert_eq!(row(&store, ITEM).plaintext, "edit-b");
+    }
+}
+
 #[test]
 fn an_edit_no_newer_than_the_first_event_or_unreadable_or_foreign_is_ignored() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
