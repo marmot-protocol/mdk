@@ -2280,6 +2280,40 @@ impl SqliteAppStorage {
         Ok(update.map(|update| (outcome, update)))
     }
 
+    /// Groups whose last retention prune committed but whose secure WAL
+    /// checkpoint is still pending (`erasure_pending`). A later secure prune
+    /// of the group retries the checkpoint even when no expired rows remain,
+    /// so retention scheduling must keep these groups due (mdk#4708).
+    pub fn groups_with_pending_retention_erasure(&self) -> StorageResult<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT scope FROM secure_delete_checkpoint_intents
+                 WHERE operation_kind = ?1 ORDER BY scope",
+            )
+            .storage()?;
+        stmt.query_map([SECURE_DELETE_RETENTION_OPERATION], |row| row.get(0))
+            .storage()?
+            .collect::<Result<Vec<String>, _>>()
+            .storage()
+    }
+
+    /// Retry only the secure WAL checkpoint for a group's pending
+    /// retention erasure, without pruning any rows. Preserves the
+    /// caller's sweep deferral gates (clock skew, unread) while still
+    /// recovering the eviction hashes the original prune reported.
+    pub fn retry_pending_retention_erasure(
+        &self,
+        group_id_hex: &str,
+    ) -> StorageResult<crate::app::timeline::SecurePruneAppEventsResult> {
+        let finish = finish_secure_delete_checkpoint_intent::<
+            crate::app::timeline::SecurePruneAppEventsResult,
+        >(self, SECURE_DELETE_RETENTION_OPERATION, group_id_hex)?;
+        let mut outcome = finish.result.unwrap_or_default();
+        outcome.erasure_pending = finish.erasure_pending;
+        Ok(outcome)
+    }
+
     fn secure_prune_app_events(
         &self,
         group_id_hex: &str,

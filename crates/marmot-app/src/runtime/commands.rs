@@ -3172,6 +3172,41 @@ impl AccountManager {
         account_ref: &str,
         now_ms: u64,
     ) -> Result<RetentionSweepReport, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.resolve(account_ref)?;
+        if account.signed_out && account.can_sign() {
+            self.setup_records()
+                .require_onboarding_complete_for(&account)?;
+            // Retention is local storage work: a signed-out account that
+            // keeps history needs its expired rows pruned without starting a
+            // signing worker or opening a relay-backed session, and the
+            // storage path needs no signer. `write_without_worker` takes the
+            // worker transaction, re-resolves, and reaps any lingering or
+            // retiring worker first, so a sign-in that wins the race falls
+            // through to the worker path below. Signed-in accounts never
+            // take the transaction here (mdk#1876).
+            let app = self.app.clone();
+            let records = self.setup_records();
+            if let Some((_, Some(report))) = self
+                .write_without_worker(account_ref, move |account| {
+                    // Re-verify admission on the account re-resolved under
+                    // the transaction: a sign-in or onboarding that won the
+                    // race since the check above must not enter the
+                    // storage-only path. Falling through (`Ok(None)`) sends
+                    // the call to the worker, which rechecks onboarding and
+                    // signer availability itself.
+                    if !account.signed_out || !account.can_sign() {
+                        return Ok(None);
+                    }
+                    records.require_onboarding_complete_for(account)?;
+                    app.sweep_expired_retention_for_label(&account.label, now_ms)
+                        .map(Some)
+                })
+                .await?
+            {
+                return Ok(report);
+            }
+        }
         self.send_command(account_ref, |respond| {
             MessagingCommand::SweepExpiredRetention { now_ms, respond }.into()
         })
@@ -3183,6 +3218,32 @@ impl AccountManager {
         account_ref: &str,
         now_ms: u64,
     ) -> Result<Option<u64>, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.resolve(account_ref)?;
+        if account.signed_out && account.can_sign() {
+            self.setup_records()
+                .require_onboarding_complete_for(&account)?;
+            // Same local-only path as the sweep itself (see
+            // `sweep_expired_retention`), so a host with only signed-out
+            // accounts still gets a deadline to schedule.
+            let app = self.app.clone();
+            let records = self.setup_records();
+            if let Some((_, Some(due))) = self
+                .write_without_worker(account_ref, move |account| {
+                    // Same under-lock admission recheck as the sweep (see
+                    // `sweep_expired_retention`).
+                    if !account.signed_out || !account.can_sign() {
+                        return Ok(None);
+                    }
+                    records.require_onboarding_complete_for(account)?;
+                    app.next_retention_sweep_due_for_label(&account.label, now_ms)
+                        .map(Some)
+                })
+                .await?
+            {
+                return Ok(due);
+            }
+        }
         self.read_command(
             account_ref,
             ReadClass::R3,

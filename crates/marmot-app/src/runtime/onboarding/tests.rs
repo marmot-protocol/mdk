@@ -1713,6 +1713,108 @@ async fn fixture() -> (
         .unwrap();
     (dir, runtime, network, keys, id)
 }
+/// mdk#4708: a checkpoint that becomes incomplete while a signed-out
+/// retention call waits for the worker transaction must refuse the call
+/// under the lock, preserving a read, expired row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_rechecks_onboarding_under_worker_transaction() {
+    let (_dir, runtime, _network, _keys, id) = fixture().await;
+    let manager = runtime.accounts();
+    mark_onboarding_ready(&runtime, &id);
+    let label = manager.resolve(&id).unwrap().label;
+    let app = manager.app.clone();
+    let mut client = app.client(&label).await.unwrap();
+    let group_id = client
+        .create_group("retention onboarding", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let group_id_hex = hex::encode(group_id.as_slice());
+    drop(client);
+    app.record_account_app_event_at(
+        &label,
+        &crate::AppMessageProjection {
+            authority: None,
+            message_id_hex: "aa".repeat(32),
+            source_message_id_hex: None,
+            direction: "received".to_owned(),
+            group_id_hex: group_id_hex.clone(),
+            sender: "bb".repeat(32),
+            plaintext: "expire-me".to_owned(),
+            kind: cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
+            tags: vec![],
+            source_epoch: Some(1),
+            retention: Some(cgka_traits::app_event::AppMessageRetentionDecision::new(
+                100, 60,
+            )),
+            recorded_at: Some(100),
+            origin_commit_id: None,
+            moderation_grant: false,
+        },
+        100,
+    )
+    .unwrap();
+    app.mark_timeline_message_read(&label, &group_id_hex, &"aa".repeat(32))
+        .unwrap();
+    app.account_home()
+        .set_account_signed_out(&label, true)
+        .unwrap();
+
+    for sweep in [true, false] {
+        mark_onboarding_ready(&runtime, &id);
+        let transaction = manager.worker_transactions.lock().await;
+        let mut call = std::pin::pin!(async {
+            if sweep {
+                manager
+                    .sweep_expired_retention(&label, 200_000)
+                    .await
+                    .map(|_| ())
+            } else {
+                manager
+                    .next_retention_sweep_due(&label, 200_000)
+                    .await
+                    .map(|_| ())
+            }
+        });
+        // Poll once so the call passes its synchronous pre-lock checks and
+        // suspends on `worker_transactions`, then install the incomplete checkpoint.
+        assert!(
+            futures::poll!(call.as_mut()).is_pending(),
+            "retention call must pass pre-lock checks and block on worker_transactions"
+        );
+        let mut checkpoint = manager.account_setup().persisted_checkpoint(&id);
+        checkpoint.snapshot.ready = false;
+        manager
+            .account_setup()
+            .save_onboarding(&mut checkpoint)
+            .unwrap();
+        drop(transaction);
+
+        let result = call.await;
+        assert!(
+            matches!(result, Err(AppError::OnboardingRequired)),
+            "pending onboarding under the lock must refuse the call, got {result:?}"
+        );
+        let records = app
+            .messages_with_query(
+                &label,
+                crate::AppMessageQuery {
+                    group_id_hex: Some(group_id_hex.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            records
+                .iter()
+                .any(|record| record.message_id_hex == "aa".repeat(32)),
+            "pending onboarding must preserve the read, expired row"
+        );
+    }
+    runtime.shutdown().await;
+}
+
 fn signed(
     keys: &nostr::prelude::Keys,
     kind: u16,

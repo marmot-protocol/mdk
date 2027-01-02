@@ -513,7 +513,119 @@ impl Drop for Nip46RemovalGuard {
 #[derive(Clone)]
 struct TrackedWorkerReaper {
     account_id: String,
-    handle: Arc<Mutex<JoinHandle<Result<(), AppError>>>>,
+    shared: Arc<ReaperShared>,
+}
+
+/// One worker-cleanup task plus the single result every waiter shares. The
+/// handle stays in shared state while awaited; its outcome is cached so later
+/// waiters (reap, reconcile drain, shutdown) read the same result instead of
+/// polling a completed `JoinHandle` again (mdk#4708).
+struct ReaperShared {
+    handle: Mutex<Option<JoinHandle<Result<(), AppError>>>>,
+    // The one outcome every waiter observes, as a message (`AppError` is
+    // not `Clone`, so waiters cannot each own the original error value).
+    // Synchronous so a completed join stores its result before yielding.
+    result: StdMutex<Option<Result<(), String>>>,
+}
+
+impl TrackedWorkerReaper {
+    fn cached_result(&self) -> Option<Result<(), String>> {
+        self.shared
+            .result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Poll the shared task if it has finished, caching and returning its
+    /// result. `None` while it is still running or another waiter owns it.
+    async fn poll_finished(&self) -> Option<Result<(), String>> {
+        if let Some(cached) = self.cached_result() {
+            return Some(cached);
+        }
+        // Never block an observer behind a waiter joining the same task.
+        let mut slot = self.shared.handle.try_lock().ok()?;
+        if let Some(cached) = self.cached_result() {
+            return Some(cached);
+        }
+        let result = {
+            let handle = slot.as_mut()?;
+            if !handle.is_finished() {
+                return None;
+            }
+            Self::finish_result(handle.await)
+        };
+        *self
+            .shared
+            .result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.clone());
+        *slot = None;
+        Some(result)
+    }
+
+    /// Join the shared task (waiting up to `deadline` when given) and
+    /// return the cached result every waiter observes. Times out with
+    /// `still in progress` while the task has not finished by the deadline.
+    ///
+    /// The handle stays in `ReaperShared` while awaited. Cancelling this
+    /// future drops only the lock guard, so a later waiter (and shutdown)
+    /// can still join the same task instead of waiting for a result that
+    /// was lost with the handle (mdk#4708).
+    async fn shared_result(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Result<(), String>, AppError> {
+        if let Some(cached) = self.cached_result() {
+            return Ok(cached);
+        }
+        let mut slot = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, self.shared.handle.lock())
+                .await
+                .map_err(|_| {
+                    AppError::BlockingTask("account worker cleanup still in progress".into())
+                })?,
+            None => self.shared.handle.lock().await,
+        };
+        if let Some(cached) = self.cached_result() {
+            return Ok(cached);
+        }
+        let outcome = {
+            let Some(handle) = slot.as_mut() else {
+                return Err(AppError::BlockingTask(
+                    "account worker cleanup failed".into(),
+                ));
+            };
+            match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, handle).await,
+                None => Ok(handle.await),
+            }
+        };
+        match outcome {
+            Ok(output) => {
+                let result = Self::finish_result(output);
+                *self
+                    .shared
+                    .result
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.clone());
+                *slot = None;
+                Ok(result)
+            }
+            Err(_) => Err(AppError::BlockingTask(
+                "account worker cleanup still in progress".into(),
+            )),
+        }
+    }
+
+    fn finish_result(
+        output: Result<Result<(), AppError>, tokio::task::JoinError>,
+    ) -> Result<(), String> {
+        match output {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(_) => Err("account worker cleanup failed".to_owned()),
+        }
+    }
 }
 
 impl<'a> AccountTeardownGuard<'a> {
@@ -8340,12 +8452,15 @@ impl AccountManager {
                 let retired_account = account_id.clone();
                 reapers.push(TrackedWorkerReaper {
                     account_id,
-                    handle: Arc::new(Mutex::new(tokio::spawn(async move {
-                        worker.shutdown().await;
-                        let member = MemberId::new(hex::decode(retired_account)?);
-                        relay_plane.deactivate_account_context(&member).await?;
-                        Ok(())
-                    }))),
+                    shared: Arc::new(ReaperShared {
+                        handle: Mutex::new(Some(tokio::spawn(async move {
+                            worker.shutdown().await;
+                            let member = MemberId::new(hex::decode(retired_account)?);
+                            relay_plane.deactivate_account_context(&member).await?;
+                            Ok(())
+                        }))),
+                        result: StdMutex::new(None),
+                    }),
                 });
             }
         }
@@ -8360,23 +8475,21 @@ impl AccountManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         for reaper in reapers {
-            let mut handle = reaper.handle.lock().await;
-            let completed = handle.is_finished();
-            if completed && let Ok(Err(error)) = (&mut *handle).await {
+            let Some(result) = reaper.poll_finished().await else {
+                continue;
+            };
+            if result.is_err() {
                 tracing::warn!(
                     target: "marmot_app::runtime",
                     method = "finish_worker_reapers",
-                    error_kind = error.privacy_safe_kind(),
+                    error_kind = "cleanup_failed",
                     "account transport retirement failed",
                 );
             }
-            drop(handle);
-            if completed {
-                self.worker_reapers
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .retain(|tracked| !Arc::ptr_eq(&tracked.handle, &reaper.handle));
-            }
+            self.worker_reapers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|tracked| !Arc::ptr_eq(&tracked.shared, &reaper.shared));
         }
         self.worker_reapers
             .lock()
@@ -8401,19 +8514,15 @@ impl AccountManager {
             .cloned()
             .collect::<Vec<_>>();
         for reaper in reapers {
-            let mut handle = reaper.handle.lock().await;
-            let result = tokio::time::timeout_at(deadline, &mut *handle)
-                .await
-                .map_err(|_| {
-                    AppError::BlockingTask("account worker cleanup still in progress".into())
-                })?;
-            drop(handle);
+            // Every waiter shares the one join result: a cleanup that
+            // already failed reports the same failure here instead of
+            // succeeding behind `is_finished` (mdk#4708).
+            let result = reaper.shared_result(Some(deadline)).await?;
             self.worker_reapers
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .retain(|tracked| !Arc::ptr_eq(&tracked.handle, &reaper.handle));
-            result
-                .map_err(|_| AppError::BlockingTask("account worker cleanup failed".into()))??;
+                .retain(|tracked| !Arc::ptr_eq(&tracked.shared, &reaper.shared));
+            result.map_err(AppError::BlockingTask)?;
         }
         Ok(())
     }
@@ -8448,20 +8557,22 @@ impl AccountManager {
                 .first()
                 .cloned();
             let Some(reaper) = reaper else { break };
-            let mut handle = reaper.handle.lock().await;
-            if let Ok(Err(error)) = (&mut *handle).await {
+            let result = reaper
+                .shared_result(None)
+                .await
+                .expect("an unbounded shared join cannot time out");
+            if result.is_err() {
                 tracing::warn!(
                     target: "marmot_app::runtime",
                     method = "finish_worker_reapers_unbounded",
-                    error_kind = error.privacy_safe_kind(),
+                    error_kind = "cleanup_failed",
                     "account transport retirement failed",
                 );
             }
-            drop(handle);
             self.worker_reapers
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .retain(|tracked| !Arc::ptr_eq(&tracked.handle, &reaper.handle));
+                .retain(|tracked| !Arc::ptr_eq(&tracked.shared, &reaper.shared));
         }
     }
 
