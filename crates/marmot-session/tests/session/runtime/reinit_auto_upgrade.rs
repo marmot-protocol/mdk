@@ -21,7 +21,7 @@ mod reinit_auto_upgrade {
     use marmot_session::ReInitAutoUpgradeTiers;
 
     type ReInitRuntime =
-        AccountDeviceRuntime<RecordingAdapter, StaticTransportRouting, RecordingKeyPackages>;
+        AccountDeviceRuntime<RecordingAdapter, SharedRouting, RecordingKeyPackages>;
 
     /// Every draw returns `self.0`, so every random delay is known.
     struct ReInitFixedRandom(u64);
@@ -138,6 +138,7 @@ mod reinit_auto_upgrade {
     struct ReInitDevice {
         runtime: ReInitRuntime,
         adapter: RecordingAdapter,
+        routing: SharedRouting,
         convergence: Arc<cgka_engine::convergence_clock::ManualConvergenceClock>,
         /// Publishes already handed to the other device.
         delivered: usize,
@@ -165,10 +166,11 @@ mod reinit_auto_upgrade {
             for peer in peers {
                 routing = routing.with_inbox_route(peer.clone(), vec![relay.clone()]);
             }
+            let routing = SharedRouting(Arc::new(Mutex::new(routing)));
             let mut runtime = AccountDeviceRuntime::new(
                 session,
                 adapter.clone(),
-                routing,
+                routing.clone(),
                 RecordingKeyPackages::default(),
             )
             .with_maintenance_sources(
@@ -184,6 +186,7 @@ mod reinit_auto_upgrade {
             Self {
                 runtime,
                 adapter,
+                routing,
                 convergence,
                 delivered: 0,
             }
@@ -1598,6 +1601,636 @@ mod reinit_auto_upgrade {
             );
             assert_eq!(maintenance.reinit_auto_upgrade, None);
         }
+    }
+
+    /// mdk#5184: when an inline Phase 2 Welcome exceeds the 64 KiB threshold
+    /// and by-reference delivery is unavailable, Phase 1 must NOT commit when
+    /// the recipient's inbox relay only advertises a large frame limit
+    /// (`max_event_bytes`) with no verified event-size limit admitting the
+    /// payload; once a verified event-size limit admits it, the retry commits.
+    #[tokio::test]
+    async fn a_commit_refuses_inline_phase_2_over_threshold_without_explicit_relay_admission() {
+        use cgka_traits::ReInitPhase2Undeliverable as Undeliverable;
+
+        let mut fixture = ReInitFixture::direct_message_with_admins(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+            false,
+            false,
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        // Force the measured inline Phase 2 Welcome past the inline threshold
+        // without changing ciphersuite sizes, exercising the >64 KiB gate.
+        fixture
+            .alice
+            .runtime
+            .set_ratchet_tree_inline_threshold_bytes(1_024);
+        let commit_due = commit_countdown(&mut fixture).await.due_at;
+
+        // No Blossom uploader and Bob lacks 0xF2E1. Bob's relay advertises a
+        // large frame limit (`999_990`, like strfry's NIP-11 1 MB
+        // `max_message_length`) that admits the payload, but has NO verified
+        // event-size limit above the threshold (`verified_max_event_bytes: Some(512)`).
+        let relay = TransportEndpoint(REINIT_RELAY.into());
+        fixture
+            .alice
+            .adapter
+            .refuse_welcomes_as_too_large(vec![relay]);
+        fixture.alice.adapter.limit_welcomes_to(999_990);
+        fixture.alice.adapter.limit_welcomes_verified_to(Some(512));
+
+        fixture.run_at(commit_due.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert_eq!(
+            maintenance.reinit_request, None,
+            "Phase 1 must not retire G_old when only a frame limit admits >threshold inline Phase 2"
+        );
+        let schedule = maintenance
+            .reinit_auto_upgrade
+            .expect("the countdown is kept");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        assert_eq!(
+            schedule.undeliverable,
+            Some(Undeliverable::MemberCannotTakeTreeByReference)
+        );
+
+        // Once the relay has an explicit verified limit (e.g. deployment 2 MiB
+        // preset) that admits the inline Welcome, the retry commits Phase 1.
+        fixture
+            .alice
+            .adapter
+            .limit_welcomes_verified_to(Some(2 * 1024 * 1024));
+        fixture.run_at(schedule.due_at.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert!(
+            maintenance.reinit_request.is_some(),
+            "Phase 1 commits once the relay has a verified limit admitting the inline Welcome"
+        );
+        assert_eq!(maintenance.reinit_auto_upgrade, None);
+    }
+
+    /// mdk#5184: Phase 1 preflight must recognize a usable group-only
+    /// predecessor Blossom endpoint (`encrypted-media.v2`) even when no
+    /// deployment-wide Blossom endpoints are configured, so an unverified
+    /// frame-only relay limit does not block Phase 1 when all members support
+    /// ratchet-tree references.
+    #[tokio::test]
+    async fn a_commit_uses_group_only_predecessor_endpoint_when_frame_limit_is_unverified() {
+        use cgka_traits::app_components::{
+            AppComponentData, EncryptedMediaPolicyV2, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+            encode_encrypted_media_policy_v2,
+        };
+
+        struct GroupOnlyUploader;
+        #[async_trait::async_trait]
+        impl cgka_traits::RatchetTreeBlobUploader for GroupOnlyUploader {
+            fn deployment_upload_endpoints(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn upload_endpoint_allowed(&self, _raw_endpoint: &str) -> bool {
+                true
+            }
+            async fn upload_blob(
+                &self,
+                server: &str,
+                _payload: &[u8],
+                blob_sha256: &[u8; 32],
+                _upload_secret_key: &[u8; 32],
+            ) -> Result<cgka_traits::RatchetTreeLocator, cgka_traits::RatchetTreeBlobUploadError>
+            {
+                cgka_traits::RatchetTreeLocator::canonical_blossom_v1(server, blob_sha256)
+                    .map_err(|_| cgka_traits::RatchetTreeBlobUploadError::new("invalid_url"))
+            }
+        }
+
+        let mut fixture = ReInitFixture::direct_message_with_admins(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+            false,
+            true,
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+
+        // Install a group-only Blossom policy endpoint on G_old (and no
+        // deployment-level upload endpoints on the uploader).
+        let media = encode_encrypted_media_policy_v2(
+            &EncryptedMediaPolicyV2::blossom_default(vec![
+                "https://group-blossom.example".to_owned(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = fixture
+            .alice
+            .runtime
+            .send(cgka_traits::SendIntent::UpdateAppComponents {
+                group_id: group_id.clone(),
+                updates: vec![AppComponentData {
+                    component_id: GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+                    data: media,
+                }],
+            })
+            .await
+            .unwrap();
+        fixture.exchange().await;
+        fixture.alice.settle(&group_id).await;
+        fixture.bob.settle(&group_id).await;
+
+        fixture
+            .alice
+            .runtime
+            .set_ratchet_tree_uploader(Some(Arc::new(GroupOnlyUploader)));
+        assert!(
+            !fixture
+                .alice
+                .runtime
+                .has_deployment_ratchet_tree_upload_endpoints()
+        );
+        assert!(
+            !fixture
+                .alice
+                .runtime
+                .ratchet_tree_upload_endpoints(Some(&group_id))
+                .is_empty()
+        );
+
+        fixture
+            .alice
+            .runtime
+            .set_ratchet_tree_inline_threshold_bytes(1_024);
+        // Drive to the Commit countdown; settle Alice if Bob's post-update
+        // maintenance rotated his leaf before answering the offer request.
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        fixture.run_at(noticed + REINIT_DELAY_SECS).await;
+        fixture.exchange().await;
+        fixture.alice.settle(&group_id).await;
+        let answered = noticed + 2 * REINIT_DELAY_SECS;
+        fixture.run_at(answered).await;
+        fixture.exchange().await;
+        fixture.run_at(answered).await;
+        let schedule = fixture.alice.schedule(&group_id).expect("scheduled");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        let commit_due = schedule.due_at;
+
+        // First: Bob's sole inbox relay requires auth (`welcome_ineligible`)
+        // and its byte limit rejects inline while fitting the referenced
+        // Welcome. Phase 1 must stay on hold because Phase 2 delivers Welcomes
+        // anonymously and no eligible inbox relay exists.
+        let measured = fixture
+            .alice
+            .runtime
+            .session()
+            .measure_reinit_phase2_before_commit(
+                &group_id,
+                REINIT_PQ_SUITE,
+                cgka_engine::ReInitAccountProofTransition::Preserve,
+                true,
+            )
+            .unwrap();
+        let largest = |welcomes: &[cgka_traits::OutboundWelcome]| {
+            welcomes
+                .iter()
+                .map(|welcome| fixture.alice.runtime.sealed_welcome_len(welcome))
+                .max()
+                .unwrap()
+        };
+        let inline_len = largest(&measured.inline.welcomes);
+        let referenced_len = largest(&measured.by_reference.expect("Bob takes references"));
+        assert!(referenced_len < inline_len, "{referenced_len} < {inline_len}");
+
+        let relay = TransportEndpoint(REINIT_RELAY.into());
+        fixture
+            .alice
+            .adapter
+            .refuse_welcomes_as_too_large(vec![relay.clone()]);
+        fixture
+            .alice
+            .adapter
+            .limit_welcomes_to((referenced_len + inline_len) / 2);
+        fixture
+            .alice
+            .adapter
+            .mark_welcome_ineligible(vec![relay]);
+
+        fixture.run_at(commit_due.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert_eq!(
+            maintenance.reinit_request, None,
+            "Phase 1 must stay on hold when a member's only inbox relay requires auth"
+        );
+        let schedule = maintenance
+            .reinit_auto_upgrade
+            .expect("the countdown is kept");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        assert_eq!(
+            schedule.undeliverable, None,
+            "auth-only hold must not be misreported as ReferencedWelcomeTooLarge"
+        );
+
+        // Once the relay allows anonymous Welcome delivery and has only a large
+        // unverified frame limit (no verified event-size limit above threshold),
+        // inline is NOT admitted, but Phase 2 can use the group-only
+        // predecessor endpoint, so the retry commits Phase 1 cleanly.
+        fixture.alice.adapter.mark_welcome_ineligible(Vec::new());
+        fixture.alice.adapter.limit_welcomes_to(999_990);
+        fixture.alice.adapter.limit_welcomes_verified_to(Some(512));
+
+        fixture.run_at(schedule.due_at.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert!(
+            maintenance.reinit_request.is_some(),
+            "Phase 1 must commit when a group-only predecessor Blossom endpoint can deliver Phase 2 by reference"
+        );
+        assert_eq!(maintenance.reinit_auto_upgrade, None);
+    }
+
+    /// mdk#5184: when Phase 2 needs references and a member's inbox route is
+    /// missing from this device's cache, Phase 1 preflight holds the commit
+    /// AND asks the host to discover the missing route via
+    /// `plan_welcome_route_lookups`, then commits on retry once the host
+    /// installs the route and finishes the lookup.
+    #[tokio::test]
+    async fn a_commit_discovers_missing_inbox_route_before_retrying_referenced_phase_2() {
+        struct DeploymentUploader;
+        #[async_trait::async_trait]
+        impl cgka_traits::RatchetTreeBlobUploader for DeploymentUploader {
+            fn deployment_upload_endpoints(&self) -> Vec<String> {
+                vec!["https://blossom.example".to_owned()]
+            }
+            fn upload_endpoint_allowed(&self, _raw_endpoint: &str) -> bool {
+                true
+            }
+            async fn upload_blob(
+                &self,
+                server: &str,
+                _payload: &[u8],
+                blob_sha256: &[u8; 32],
+                _upload_secret_key: &[u8; 32],
+            ) -> Result<cgka_traits::RatchetTreeLocator, cgka_traits::RatchetTreeBlobUploadError>
+            {
+                cgka_traits::RatchetTreeLocator::canonical_blossom_v1(server, blob_sha256)
+                    .map_err(|_| cgka_traits::RatchetTreeBlobUploadError::new("invalid_url"))
+            }
+        }
+
+        let mut fixture = ReInitFixture::direct_message_with_admins(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+            false,
+            true,
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        let alice_id = fixture.alice.runtime.session().self_id();
+        let bob_id = fixture.bob.runtime.session().self_id();
+        let relay = TransportEndpoint(REINIT_RELAY.into());
+
+        fixture
+            .alice
+            .runtime
+            .set_ratchet_tree_uploader(Some(Arc::new(DeploymentUploader)));
+        fixture
+            .alice
+            .runtime
+            .set_ratchet_tree_inline_threshold_bytes(1_024);
+        let commit_due = commit_countdown(&mut fixture).await.due_at;
+
+        // Drop Bob's cached inbox route before preflight runs.
+        fixture.alice.routing.update(|_| {
+            StaticTransportRouting::new(vec![relay.clone()])
+                .required_acks(1)
+                .with_group_route(
+                    group_id.clone(),
+                    group_id.as_slice().to_vec(),
+                    vec![relay.clone()],
+                )
+                .with_inbox_route(alice_id.clone(), vec![relay.clone()])
+        });
+
+        fixture.run_at(commit_due.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert_eq!(
+            maintenance.reinit_request, None,
+            "Phase 1 must hold while Bob's inbox route is missing from cache"
+        );
+        let schedule = maintenance
+            .reinit_auto_upgrade
+            .expect("the countdown is kept");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        assert_eq!(
+            schedule.undeliverable, None,
+            "missing-route hold must not be misreported as ReferencedWelcomeTooLarge"
+        );
+
+        // The host's normal lookup planner must surface Bob even though no owed
+        // Welcome exists yet.
+        let plan = fixture
+            .alice
+            .runtime
+            .plan_welcome_route_lookups(4, &[])
+            .unwrap();
+        assert_eq!(plan.start, vec![bob_id.clone()]);
+        assert!(plan.stop.is_empty());
+
+        // Host discovers Bob's inbox relay, installs it, and reports completion.
+        fixture.alice.routing.update(|_| {
+            StaticTransportRouting::new(vec![relay.clone()])
+                .required_acks(1)
+                .with_group_route(
+                    group_id.clone(),
+                    group_id.as_slice().to_vec(),
+                    vec![relay.clone()],
+                )
+                .with_inbox_route(alice_id, vec![relay.clone()])
+                .with_inbox_route(bob_id.clone(), vec![relay])
+        });
+        fixture
+            .alice
+            .runtime
+            .finish_welcome_route_lookup(&bob_id, marmot_session::WelcomeRouteLookup::Routed);
+
+        // The next retry commits Phase 1 cleanly and leaves no pending lookups.
+        fixture.run_at(schedule.due_at.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert!(
+            maintenance.reinit_request.is_some(),
+            "Phase 1 must commit on retry after Bob's inbox route is discovered"
+        );
+        assert_eq!(maintenance.reinit_auto_upgrade, None);
+        assert_eq!(
+            fixture
+                .alice
+                .runtime
+                .plan_welcome_route_lookups(4, &[])
+                .unwrap(),
+            marmot_session::WelcomeRouteLookupPlan::default()
+        );
+    }
+
+    /// mdk#5184: when references are unavailable and an inline Phase 2 Welcome
+    /// exceeds the 64 KiB threshold, a missing cached member inbox route holds
+    /// Phase 1, asks the host to discover the route via
+    /// `plan_welcome_route_lookups`, and commits on retry once the discovered
+    /// relay has a verified limit admitting the inline Welcome.
+    #[tokio::test]
+    async fn a_commit_discovers_missing_inbox_route_before_retrying_inline_phase_2() {
+        let mut fixture = ReInitFixture::direct_message_with_admins(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+            false,
+            false,
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        let alice_id = fixture.alice.runtime.session().self_id();
+        let bob_id = fixture.bob.runtime.session().self_id();
+        let relay = TransportEndpoint(REINIT_RELAY.into());
+
+        fixture
+            .alice
+            .runtime
+            .set_ratchet_tree_inline_threshold_bytes(1_024);
+        let commit_due = commit_countdown(&mut fixture).await.due_at;
+
+        // Drop Bob's cached inbox route before preflight runs.
+        fixture.alice.routing.update(|_| {
+            StaticTransportRouting::new(vec![relay.clone()])
+                .required_acks(1)
+                .with_group_route(
+                    group_id.clone(),
+                    group_id.as_slice().to_vec(),
+                    vec![relay.clone()],
+                )
+                .with_inbox_route(alice_id.clone(), vec![relay.clone()])
+        });
+
+        fixture.run_at(commit_due.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert_eq!(
+            maintenance.reinit_request, None,
+            "Phase 1 must hold while Bob's inbox route is missing from cache"
+        );
+        let schedule = maintenance
+            .reinit_auto_upgrade
+            .expect("the countdown is kept");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        assert_eq!(
+            schedule.undeliverable, None,
+            "missing-route hold must not be persisted as a capability/size error"
+        );
+
+        let plan = fixture
+            .alice
+            .runtime
+            .plan_welcome_route_lookups(4, &[])
+            .unwrap();
+        assert_eq!(plan.start, vec![bob_id.clone()]);
+        assert!(plan.stop.is_empty());
+
+        // Host discovers Bob's inbox relay (with a verified 2 MiB limit),
+        // installs it, and reports completion.
+        fixture.alice.routing.update(|_| {
+            StaticTransportRouting::new(vec![relay.clone()])
+                .required_acks(1)
+                .with_group_route(
+                    group_id.clone(),
+                    group_id.as_slice().to_vec(),
+                    vec![relay.clone()],
+                )
+                .with_inbox_route(alice_id, vec![relay.clone()])
+                .with_inbox_route(bob_id.clone(), vec![relay.clone()])
+        });
+        fixture
+            .alice
+            .adapter
+            .refuse_welcomes_as_too_large(vec![relay]);
+        fixture.alice.adapter.limit_welcomes_to(2 * 1024 * 1024);
+        fixture
+            .alice
+            .adapter
+            .limit_welcomes_verified_to(Some(2 * 1024 * 1024));
+        fixture
+            .alice
+            .runtime
+            .finish_welcome_route_lookup(&bob_id, marmot_session::WelcomeRouteLookup::Routed);
+
+        // The retry commits Phase 1 cleanly and leaves no pending lookups.
+        fixture.run_at(schedule.due_at.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert!(
+            maintenance.reinit_request.is_some(),
+            "Phase 1 must commit on retry after Bob's verified inbox route is discovered"
+        );
+        assert_eq!(maintenance.reinit_auto_upgrade, None);
+        assert_eq!(
+            fixture
+                .alice
+                .runtime
+                .plan_welcome_route_lookups(4, &[])
+                .unwrap(),
+            marmot_session::WelcomeRouteLookupPlan::default()
+        );
+    }
+
+    /// Replace Alice's stored group-maintenance record through a second
+    /// connection on the same SQLCipher database, returning the previous
+    /// bytes so a test can restore it.
+    fn replace_group_maintenance_record(
+        database: &std::path::Path,
+        key: &SqlCipherKey,
+        group_id: &GroupId,
+        record: &[u8],
+    ) -> Vec<u8> {
+        let connection = rusqlite::Connection::open(database).unwrap();
+        connection
+            .pragma_update(None, "key", key.as_secret_str())
+            .unwrap();
+        let previous = connection
+            .query_row(
+                "SELECT record FROM cgka_group_maintenance WHERE group_id = ?1",
+                rusqlite::params![group_id.as_slice()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .unwrap();
+        let updated = connection
+            .execute(
+                "UPDATE cgka_group_maintenance SET record = ?2 WHERE group_id = ?1",
+                rusqlite::params![group_id.as_slice(), record],
+            )
+            .unwrap();
+        assert_eq!(updated, 1, "the group maintenance row must exist");
+        previous
+    }
+
+    /// mdk#5184: a transient `group_maintenance` read error during
+    /// `plan_welcome_route_lookups` must not treat the group as having left
+    /// `Commit` and discard its preflight missing-route hold. Queued and
+    /// in-flight lookups stay intact and can still finish.
+    #[tokio::test]
+    async fn a_transient_maintenance_read_error_preserves_reinit_preflight_route_lookups() {
+        let mut fixture = ReInitFixture::direct_message_with_admins(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+            false,
+            false,
+        )
+        .await;
+        let group_id = fixture.group_id.clone();
+        let alice_id = fixture.alice.runtime.session().self_id();
+        let bob_id = fixture.bob.runtime.session().self_id();
+        let relay = TransportEndpoint(REINIT_RELAY.into());
+
+        fixture
+            .alice
+            .runtime
+            .set_ratchet_tree_inline_threshold_bytes(1_024);
+        let commit_due = commit_countdown(&mut fixture).await.due_at;
+
+        // Drop Bob's cached inbox route before preflight runs.
+        fixture.alice.routing.update(|_| {
+            StaticTransportRouting::new(vec![relay.clone()])
+                .required_acks(1)
+                .with_group_route(
+                    group_id.clone(),
+                    group_id.as_slice().to_vec(),
+                    vec![relay.clone()],
+                )
+                .with_inbox_route(alice_id.clone(), vec![relay.clone()])
+        });
+
+        fixture.run_at(commit_due.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert_eq!(
+            maintenance.reinit_request, None,
+            "Phase 1 must hold while Bob's inbox route is missing from cache"
+        );
+        let schedule = maintenance
+            .reinit_auto_upgrade
+            .expect("the countdown is kept");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        assert_eq!(schedule.undeliverable, None);
+
+        let database = fixture._dir.path().join("alice.sqlite");
+        storage_sqlite::expect_uncounted_writes_for_test(&database);
+        let saved_record = replace_group_maintenance_record(
+            &database,
+            &fixture.key,
+            &group_id,
+            b"transient maintenance read failure",
+        );
+        assert!(
+            fixture
+                .alice
+                .runtime
+                .session()
+                .group_maintenance(&group_id)
+                .is_err(),
+            "the corrupted maintenance record must make the read fail"
+        );
+
+        // Queued lookup intent survives the failed maintenance read.
+        let queued = fixture
+            .alice
+            .runtime
+            .plan_welcome_route_lookups(4, &[])
+            .unwrap();
+        assert_eq!(queued.start, vec![bob_id.clone()]);
+        assert!(queued.stop.is_empty());
+
+        // In-flight lookup intent survives another failed read.
+        let running = fixture
+            .alice
+            .runtime
+            .plan_welcome_route_lookups(4, std::slice::from_ref(&bob_id))
+            .unwrap();
+        assert!(running.start.is_empty());
+        assert!(running.stop.is_empty());
+
+        replace_group_maintenance_record(&database, &fixture.key, &group_id, &saved_record);
+
+        // Host discovers Bob's inbox relay (with a verified 2 MiB limit),
+        // installs it, and reports completion.
+        fixture.alice.routing.update(|_| {
+            StaticTransportRouting::new(vec![relay.clone()])
+                .required_acks(1)
+                .with_group_route(
+                    group_id.clone(),
+                    group_id.as_slice().to_vec(),
+                    vec![relay.clone()],
+                )
+                .with_inbox_route(alice_id, vec![relay.clone()])
+                .with_inbox_route(bob_id.clone(), vec![relay.clone()])
+        });
+        fixture
+            .alice
+            .adapter
+            .refuse_welcomes_as_too_large(vec![relay]);
+        fixture.alice.adapter.limit_welcomes_to(2 * 1024 * 1024);
+        fixture
+            .alice
+            .adapter
+            .limit_welcomes_verified_to(Some(2 * 1024 * 1024));
+        fixture
+            .alice
+            .runtime
+            .finish_welcome_route_lookup(&bob_id, marmot_session::WelcomeRouteLookup::Routed);
+
+        // The next retry commits Phase 1 cleanly after the read recovered.
+        fixture.run_at(schedule.due_at.0).await;
+        let maintenance = fixture.alice.maintenance(&group_id);
+        assert!(
+            maintenance.reinit_request.is_some(),
+            "Phase 1 must still finish after the transient maintenance read error"
+        );
+        assert_eq!(maintenance.reinit_auto_upgrade, None);
     }
 
     /// A step that comes due while the group is held at an epoch gap is due

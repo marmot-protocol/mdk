@@ -340,6 +340,11 @@ where
         recipients: &[MemberId],
         inline_welcomes: &[OutboundWelcome],
     ) -> InlineWelcomeDecision {
+        // Warm recipient relay limits before reading PoW targets so
+        // `max_sealed_len`, `inline_fits_known_relays`, and
+        // `inline_explicitly_admitted` see a consistent cache on cold paths.
+        self.warm_size_check_limits_for_group_and_recipients(None, recipients)
+            .await;
         let pow_targets = welcome_pow_targets_for(&self.adapter, &self.routing, recipients);
         let max_sealed_len = inline_welcomes
             .iter()

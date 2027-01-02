@@ -31,10 +31,17 @@ const FIRST_ROUTE_RETRY_SECS: u64 = 10 * 60;
 /// The longest wait between two route retries.
 const MAX_ROUTE_RETRY_SECS: u64 = 6 * 60 * 60;
 
-/// Each recipient whose last Welcome publish found no route, with when
-/// maintenance next retries it.
+/// Each recipient whose last Welcome publish (or ReInit Phase 1 preflight)
+/// found no route, with when maintenance next retries it.
 #[derive(Debug, Default)]
-pub(super) struct WelcomeRouteRetries(HashMap<MemberId, RouteRetry>);
+pub(super) struct WelcomeRouteRetries {
+    entries: HashMap<MemberId, RouteRetry>,
+    /// Recipients whose missing inbox route held a group's automatic ReInit
+    /// Phase 1 preflight: no owed Welcome exists yet, so
+    /// `plan_welcome_route_lookups` keeps these recipients active until the
+    /// route is resolved or the group leaves `ReInitAutoUpgradeStep::Commit`.
+    reinit_preflight: HashMap<GroupId, HashSet<MemberId>>,
+}
 
 #[derive(Debug)]
 struct RouteRetry {
@@ -56,7 +63,7 @@ impl WelcomeRouteRetries {
     /// the retry is due moves it, so the recipient's other Welcomes failing
     /// in the same pass, or an explicit publish in between, do not.
     fn failed(&mut self, recipient: &MemberId, now: Timestamp) {
-        let retry = self.0.entry(recipient.clone()).or_insert(RouteRetry {
+        let retry = self.entries.entry(recipient.clone()).or_insert(RouteRetry {
             failures: 0,
             retry_at: now,
             lookup_due: false,
@@ -80,7 +87,7 @@ impl WelcomeRouteRetries {
     /// (`0` accepted): pace a directory refresh so newly advertised inbox
     /// relays are discovered without holding the fanout's own retries.
     fn all_targets_failed(&mut self, recipient: &MemberId, now: Timestamp) {
-        let retry = self.0.entry(recipient.clone()).or_insert(RouteRetry {
+        let retry = self.entries.entry(recipient.clone()).or_insert(RouteRetry {
             failures: 0,
             retry_at: now,
             lookup_due: false,
@@ -95,9 +102,48 @@ impl WelcomeRouteRetries {
         retry.lookup_due = true;
     }
 
+    /// Record the recipients whose missing inbox routes held `group_id`'s
+    /// automatic ReInit Phase 1 preflight so `plan_welcome_route_lookups` asks
+    /// the host to resolve them before the next preflight retry.
+    fn note_reinit_preflight_missing_routes(
+        &mut self,
+        group_id: &GroupId,
+        missing: Vec<MemberId>,
+        now: Timestamp,
+    ) {
+        if missing.is_empty() {
+            self.reinit_preflight.remove(group_id);
+            return;
+        }
+        for recipient in &missing {
+            self.failed(recipient, now);
+        }
+        self.reinit_preflight
+            .insert(group_id.clone(), missing.into_iter().collect());
+    }
+
+    /// Clear any pending ReInit preflight missing-route lookups for `group_id`.
+    fn clear_reinit_preflight_group(&mut self, group_id: &GroupId) {
+        self.reinit_preflight.remove(group_id);
+    }
+
+    /// Group ids currently tracking ReInit preflight missing-route lookups.
+    fn reinit_preflight_groups(&self) -> Vec<GroupId> {
+        self.reinit_preflight.keys().cloned().collect()
+    }
+
+    /// Recipients currently held by any group's ReInit preflight missing-route
+    /// lookup.
+    fn reinit_preflight_recipients(&self) -> HashSet<MemberId> {
+        self.reinit_preflight
+            .values()
+            .flat_map(|recipients| recipients.iter().cloned())
+            .collect()
+    }
+
     /// Whether any recipient's lookup is owed.
     fn lookup_owed(&self) -> bool {
-        self.0.values().any(|retry| retry.lookup_due)
+        self.entries.values().any(|retry| retry.lookup_due)
     }
 
     /// Take up to `limit` owed lookups of recipients in `owed` and not in `running`.
@@ -108,7 +154,7 @@ impl WelcomeRouteRetries {
         owed: &HashSet<MemberId>,
     ) -> Vec<MemberId> {
         let mut taken = Vec::new();
-        for (recipient, retry) in &mut self.0 {
+        for (recipient, retry) in &mut self.entries {
             if taken.len() == limit {
                 break;
             }
@@ -120,29 +166,38 @@ impl WelcomeRouteRetries {
         taken
     }
 
+    fn clear_recipient_from_reinit_preflight(&mut self, recipient: &MemberId) {
+        self.reinit_preflight.retain(|_, recipients| {
+            recipients.remove(recipient);
+            !recipients.is_empty()
+        });
+    }
+
     /// A publish to `recipient` succeeded on at least one relay, or a missing
     /// route was resolved: forget its retry pacing.
     fn routed(&mut self, recipient: &MemberId) {
-        self.0.remove(recipient);
+        self.entries.remove(recipient);
+        self.clear_recipient_from_reinit_preflight(recipient);
     }
 
     /// A publish to `recipient` found a route: clear a route-less hold while
     /// preserving any `refresh_only` pacing window until a relay accepts.
     fn routed_for_attempt(&mut self, recipient: &MemberId) {
         if self
-            .0
+            .entries
             .get(recipient)
             .is_some_and(|retry| !retry.refresh_only)
         {
-            self.0.remove(recipient);
+            self.entries.remove(recipient);
         }
+        self.clear_recipient_from_reinit_preflight(recipient);
     }
 
     /// A lookup of `recipient`'s list ended without a route; it `failed`, or
     /// answered. Returns whether a route-less entry should record the lookup
     /// outcome on its owed Welcomes (`false` for `refresh_only` entries).
     fn looked_up(&mut self, recipient: &MemberId, failed: bool) -> bool {
-        let Some(retry) = self.0.get_mut(recipient) else {
+        let Some(retry) = self.entries.get_mut(recipient) else {
             return false;
         };
         if retry.refresh_only {
@@ -154,21 +209,21 @@ impl WelcomeRouteRetries {
 
     /// Whether the last lookup of `recipient`'s list failed.
     fn lookup_failed(&self, recipient: &MemberId) -> bool {
-        self.0
+        self.entries
             .get(recipient)
             .is_some_and(|retry| !retry.refresh_only && retry.lookup_failed)
     }
 
     /// Whether maintenance leaves `recipient`'s owed Welcomes alone at `now`.
     fn holds(&self, recipient: &MemberId, now: Timestamp) -> bool {
-        self.0
+        self.entries
             .get(recipient)
             .is_some_and(|retry| !retry.refresh_only && retry.retry_at > now)
     }
 
     /// The stored next route-retry timestamp for `recipient`, if paced.
     fn retry_at(&self, recipient: &MemberId) -> Option<Timestamp> {
-        self.0
+        self.entries
             .get(recipient)
             .filter(|retry| !retry.refresh_only)
             .map(|retry| retry.retry_at)
@@ -177,15 +232,17 @@ impl WelcomeRouteRetries {
     /// The stored next directory-refresh timestamp for `recipient`, if paced
     /// in `refresh_only` mode after all cached inbox relays failed.
     fn refresh_retry_at(&self, recipient: &MemberId) -> Option<Timestamp> {
-        self.0
+        self.entries
             .get(recipient)
             .filter(|retry| retry.refresh_only)
             .map(|retry| retry.retry_at)
     }
 
-    /// Forget every recipient no owed Welcome is addressed to.
+    /// Forget every recipient no owed Welcome or ReInit preflight is addressed to.
     fn retain(&mut self, owed: &HashSet<MemberId>) {
-        self.0.retain(|recipient, _| owed.contains(recipient));
+        let preflight = self.reinit_preflight_recipients();
+        self.entries
+            .retain(|recipient, _| owed.contains(recipient) || preflight.contains(recipient));
     }
 }
 
@@ -310,6 +367,24 @@ where
         })
     }
 
+    /// Note recipients whose missing inbox routes held `group_id`'s automatic
+    /// ReInit Phase 1 preflight so `plan_welcome_route_lookups` asks the host
+    /// to resolve them before the next preflight retry.
+    pub(super) fn note_reinit_preflight_missing_routes(
+        &self,
+        group_id: &GroupId,
+        missing: Vec<MemberId>,
+    ) {
+        self.lock_welcome_route_retries()
+            .note_reinit_preflight_missing_routes(group_id, missing, self.wall_clock.now());
+    }
+
+    /// Clear any pending ReInit preflight missing-route lookups for `group_id`.
+    pub(super) fn clear_reinit_preflight_missing_routes(&self, group_id: &GroupId) {
+        self.lock_welcome_route_retries()
+            .clear_reinit_preflight_group(group_id);
+    }
+
     /// Forget the pacing of every recipient no owed Welcome is addressed to.
     pub(super) fn retain_welcome_route_retries(&mut self, owed: &HashSet<MemberId>) {
         self.welcome_route_retries
@@ -343,18 +418,35 @@ where
         if running.is_empty() && (limit == 0 || !self.lock_welcome_route_retries().lookup_owed()) {
             return Ok(WelcomeRouteLookupPlan::default());
         }
-        let owed = self
+        let mut owed = self
             .owed_welcomes()?
             .into_iter()
             .map(|(_, recipient)| recipient)
             .collect::<HashSet<_>>();
+        let preflight_groups = self.lock_welcome_route_retries().reinit_preflight_groups();
+        let stale_groups = preflight_groups
+            .into_iter()
+            .filter(|group_id| match self.session.group_maintenance(group_id) {
+                Ok(state) => !matches!(
+                    state.and_then(|state| state.reinit_auto_upgrade),
+                    Some(schedule) if schedule.step == cgka_traits::ReInitAutoUpgradeStep::Commit
+                ),
+                // Do not treat a failed maintenance read as proof that the
+                // group left `Commit`; keep pending or running lookups intact.
+                Err(_) => false,
+            })
+            .collect::<Vec<_>>();
+        let mut retries = self.lock_welcome_route_retries();
+        for group_id in stale_groups {
+            retries.clear_reinit_preflight_group(&group_id);
+        }
+        owed.extend(retries.reinit_preflight_recipients());
         let stop = running
             .iter()
             .filter(|recipient| !owed.contains(*recipient))
             .cloned()
             .collect::<Vec<_>>();
         let free = limit.saturating_sub(running.len() - stop.len());
-        let mut retries = self.lock_welcome_route_retries();
         if self.welcome_store_read && self.unread_welcome_groups.is_empty() {
             retries.retain(&owed);
         }

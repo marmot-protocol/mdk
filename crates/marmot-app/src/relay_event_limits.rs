@@ -126,6 +126,10 @@ impl RelayEventLimits for AppRelayEventLimits {
         effective_limit(self.configured_limit(endpoint), max_message_length)
     }
 
+    fn cached_configured_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+        self.configured_limit(endpoint)
+    }
+
     async fn max_content_bytes(
         &self,
         endpoint: &TransportEndpoint,
@@ -278,5 +282,18 @@ mod tests {
             Some(999_990)
         );
         assert_eq!(effective_limit(None, Some(4)), Some(0));
+    }
+
+    #[test]
+    fn cached_configured_max_event_bytes_tracks_deployment_overrides_only() {
+        let limits = limits(&[("wss://configured.example", 2 * 1024 * 1024)]);
+        assert_eq!(
+            limits.cached_configured_max_event_bytes(&endpoint("wss://configured.example/")),
+            Some(2 * 1024 * 1024)
+        );
+        assert_eq!(
+            limits.cached_configured_max_event_bytes(&endpoint("wss://strfry.example/")),
+            None
+        );
     }
 }

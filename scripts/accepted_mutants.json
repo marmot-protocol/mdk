@@ -281,14 +281,6 @@
         "replace || with && in AccountDeviceRuntime<A, R, K>::send_due_reinit_auto_upgrades: if !self.reinit_auto_upgrade_tiers.any() «||» self.maintenance_is_paused() {",
         "replace || with && in AccountDeviceRuntime<A, R, K>::answer_owed_reinit_requests: if self.maintenance_is_paused() «||» self.reinit_offers_owed.is_empty() {"
       ]
-    },
-    {
-      "reason": "The Welcome that names its tree by reference is never the only one that does not fit, so the other size check gives the same answer.",
-      "mutants": [
-        "replace > with < in AccountDeviceRuntime<A, R, K>::reinit_phase2_undeliverable: .is_some_and(|len| len «>» self.ratchet_tree_inline_threshold_bytes());",
-        "replace > with == in AccountDeviceRuntime<A, R, K>::reinit_phase2_undeliverable: .is_some_and(|len| len «>» self.ratchet_tree_inline_threshold_bytes());",
-        "replace > with >= in AccountDeviceRuntime<A, R, K>::reinit_phase2_undeliverable: .is_some_and(|len| len «>» self.ratchet_tree_inline_threshold_bytes());"
-      ]
     }
   ],
   "crates/fs-private/src/replace.rs": [
