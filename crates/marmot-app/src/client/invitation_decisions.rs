@@ -597,10 +597,10 @@ impl AppClient {
             || (self.invitation_answers_await_epoch && !self.device_group_epoch_settling())
     }
 
-    /// Whether the trusted device group is still settling its epoch — either
-    /// resolving a local commit or holding pending convergence inputs — so an
-    /// epoch-pinned small-state send would be refused with
-    /// [`EngineError::AppMessageEpochUnsettled`].
+    /// Whether the trusted device group is still settling its epoch — resolving
+    /// a local commit, holding pending convergence inputs, or holding queued
+    /// outbound intents ahead of a new send — so an epoch-pinned small-state
+    /// send would be refused with [`EngineError::AppMessageEpochUnsettled`].
     fn device_group_epoch_settling(&self) -> bool {
         let Ok(Some(group_id)) = self.trusted_device_group() else {
             return false;
@@ -611,6 +611,10 @@ impl AppClient {
             || self
                 .runtime
                 .has_pending_convergence_inputs(&group_id)
+                .unwrap_or(false)
+            || self
+                .runtime
+                .has_queued_outbound_intents(&group_id)
                 .unwrap_or(false)
     }
 
