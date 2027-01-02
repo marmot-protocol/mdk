@@ -181,7 +181,11 @@ fn delayed_mirror_lookup_ordinary_failures_clear_untrusted_host_marker() {
     assert_eq!(host_row(&store, &asset), (2, Some(28), 1, 0, 0));
 
     let second = claim(&app, &asset, 28, 100);
-    assert!(app.fail_attachment_acquisition(&second, Some(90)).unwrap());
+    assert!(
+        app.fail_attachment_acquisition(&second, Some(90))
+            .unwrap()
+            .applied()
+    );
     assert_eq!(host_row(&store, &asset), (2, Some(90), 0, 1, 0));
     let snapshot = transfer(&app, "retryable-after-wait", true);
     assert_eq!(snapshot.state, AttachmentTransferState::RetryScheduled);
@@ -195,7 +199,11 @@ fn delayed_mirror_lookup_ordinary_failures_clear_untrusted_host_marker() {
     let first = claim(&app, &asset, 12, 100);
     app.block_attachment_untrusted_host(&first, 13).unwrap();
     let second = claim(&app, &asset, 28, 100);
-    assert!(app.fail_attachment_acquisition(&second, None).unwrap());
+    assert!(
+        app.fail_attachment_acquisition(&second, None)
+            .unwrap()
+            .applied()
+    );
     assert_eq!(host_row(&store, &asset), (4, None, 0, 1, 0));
     let snapshot = transfer(&app, "terminal-after-wait", true);
     assert_eq!(snapshot.state, AttachmentTransferState::Failed);
@@ -584,7 +592,11 @@ fn pause_promotion_race_keeps_live_claim_charged_in_both_orders() {
         if !pause_first {
             app.pause_automatic_attachments(14).unwrap();
         }
-        assert!(app.fail_attachment_acquisition(&job, Some(30)).unwrap());
+        assert!(
+            app.fail_attachment_acquisition(&job, Some(30))
+                .unwrap()
+                .applied()
+        );
         let (acquisitions, network): (u64, u64) = store
             .lock()
             .unwrap()
@@ -1444,7 +1456,11 @@ fn resume_untrusted_host_skips_exhausted_and_ineligible_rows() {
     assert!(app.retry_attachment_acquisition(&retried, 20).unwrap());
     assert_eq!(host_row(&store, &retried).2, 0);
     let second_job = claim(&app, &retried, 20, 120);
-    assert!(app.fail_attachment_acquisition(&second_job, None).unwrap());
+    assert!(
+        app.fail_attachment_acquisition(&second_job, None)
+            .unwrap()
+            .applied()
+    );
     let failed = transfer(&app, "retry-clears-host-block", true);
     assert_eq!(failed.state, AttachmentTransferState::Failed);
     assert_eq!(failed.policy_block_reason, None);
@@ -2321,7 +2337,11 @@ fn permission_loss_during_live_delayed_lookup_preserves_marker_through_resume() 
     // `acquisition_attempts` into `state=5` while preserving
     // `untrusted_host_blocked=1`.
     app.pause_automatic_attachments(35).unwrap();
-    assert!(app.fail_attachment_acquisition(&job, Some(400)).unwrap());
+    assert!(
+        app.fail_attachment_acquisition(&job, Some(400))
+            .unwrap()
+            .applied()
+    );
     assert_eq!(host_row(&store, &asset), (5, None, 1, 3, 3));
 
     // Permission returns after the 5-minute window: restores `state=2` with
@@ -2498,7 +2518,11 @@ fn mid_flight_storage_block_preserves_delayed_mirror_lookup_through_readmission(
 
     // Mid-flight low disk refunds the lookup into state 4 while preserving the
     // delayed-mirror marker and reporting StorageBlocked.
-    assert!(app.block_attachment_storage(&job, 1024, 35).unwrap());
+    assert!(
+        app.block_attachment_storage(&job, 1024, 35)
+            .unwrap()
+            .applied()
+    );
     assert_eq!(host_row(&store, &asset), (4, None, 1, 3, 3));
     assert_eq!(
         transfer(&app, "mid-flight-storage-mirror-lookup", true).state,
@@ -2554,7 +2578,11 @@ fn mid_flight_storage_block_preserves_delayed_mirror_lookup_through_readmission(
         32,
     )
     .unwrap();
-    assert!(app2.block_attachment_storage(&live_job, 1024, 35).unwrap());
+    assert!(
+        app2.block_attachment_storage(&live_job, 1024, 35)
+            .unwrap()
+            .applied()
+    );
     assert_eq!(host_row(&store2, &asset2), (5, None, 0, 3, 3));
     assert_eq!(app2.resume_permitted_attachments(40, [true; 4]).unwrap(), 1);
     assert_eq!(host_row(&store2, &asset2), (0, Some(47), 0, 3, 3));
@@ -2596,6 +2624,7 @@ fn prepare_after_failed_permission_pause_write_refunds_delayed_lookup_and_preser
     assert!(
         !app.fail_attachment_acquisition(&old_job, Some(120))
             .unwrap()
+            .applied()
     );
 
     // Permission restores after the 5-minute window: restores state=2 with
@@ -2740,7 +2769,11 @@ fn settlement_handles_null_sent_at_paused_404_and_tap_before_fail() {
     let job3 = claim(&app3, &asset3, 30, 90);
     app3.pause_automatic_attachments(32).unwrap();
     assert!(app3.promote_attachment_demand(&asset3, 33).unwrap());
-    assert!(app3.fail_attachment_acquisition(&job3, Some(40)).unwrap());
+    assert!(
+        app3.fail_attachment_acquisition(&job3, Some(40))
+            .unwrap()
+            .applied()
+    );
     assert_eq!(host_row(&store3, &asset3), (2, Some(40), 0, 3, 3));
 }
 

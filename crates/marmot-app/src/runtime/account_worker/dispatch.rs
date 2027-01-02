@@ -29,7 +29,7 @@ use super::{
     publish_device_group_changes, publish_device_link_activity_change, publish_settled_invitations,
     reply, reserve_media_http, reserve_prepared_group_image_upload, resolve_and_hydrate_group,
     respond_diagnosed, send_message_on_worker, serve_conversation_capture, spawn_media_http,
-    sync_summary_triggers_audit_tracker_update,
+    spawn_media_http_cooperative, sync_summary_triggers_audit_tracker_update,
 };
 #[cfg(test)]
 use super::{isolation_tests, overdue_component_recheck_for_test};
@@ -147,6 +147,7 @@ fn handle_lifecycle_command<'a>(
         recovery_runner,
         unit,
         sign_in_held,
+        media_http,
         ..
     } = context;
     let diagnostics = CommandDiagnostics::new(shared);
@@ -230,6 +231,7 @@ fn handle_lifecycle_command<'a>(
                     {
                         client.set_audit_recording(settings.enabled);
                     }
+                    media_http.audit.sync_active(client.audit.clone());
                 });
                 let _ = reply(respond, result, client);
                 true
@@ -1644,10 +1646,12 @@ fn handle_media_command<'a>(
                 .prepare_encrypted_media_upload_payload(&group_id, *request)
                 .await
             {
-                Ok((http, finish)) => spawn_media_http(
+                Ok((http, finish)) => spawn_media_http_cooperative(
                     media_http,
                     permit,
-                    http.with_tasks(media_http.tasks.clone()).run(),
+                    http.with_tasks(media_http.tasks.clone())
+                        .with_audit(media_http.audit.clone())
+                        .run(),
                     move |result| MediaHttpCompletion::Upload {
                         finish,
                         result: result.map(|(result, uploads)| (result, Box::new(uploads))),
@@ -1656,6 +1660,20 @@ fn handle_media_command<'a>(
                     },
                 ),
                 Err(err) => {
+                    if !matches!(err, AppError::UnknownGroup(_))
+                        && let Ok(resolved) = client.resolve_existing_group(&group_id)
+                        && let Some(audit) = crate::media::audit::AttachmentAuditRecorder::new(
+                            media_http.audit.clone(),
+                            hex::encode(resolved.as_slice()),
+                        )
+                    {
+                        let (_, category) = crate::media::audit::classify_upload_error(&err);
+                        if category == marmot_forensics::AttachmentFailureCategory::Cancelled {
+                            audit.record_upload_error_with_duration(None, None, &err, None, 0);
+                        } else {
+                            audit.record_upload_error(None, None, &err, None, started_at);
+                        }
+                    }
                     shared.observer.performance().record(
                         AppPerformanceOperation::MediaUpload,
                         started_at.elapsed(),
@@ -1700,6 +1718,12 @@ fn handle_media_command<'a>(
             };
             match prepared {
                 Ok(http) => {
+                    let audit_observation = http.audit_observation();
+                    let resolved = client
+                        .resolve_group_id(&group_id)
+                        .unwrap_or_else(|_| group_id.clone());
+                    let group_id_hex = hex::encode(resolved.as_slice());
+                    let audit_sink = media_http.audit.clone();
                     telemetry.record(
                         AppPerformanceOperation::MediaDownloadPreparation,
                         preparation_started.elapsed(),
@@ -1708,7 +1732,72 @@ fn handle_media_command<'a>(
                     spawn_media_http(
                         media_http,
                         permit,
-                        http.run(Some(telemetry)),
+                        async move {
+                            let result = http.run_with_classification(Some(telemetry)).await;
+                            if let Some(audit) = crate::media::audit::AttachmentAuditRecorder::new(
+                                audit_sink,
+                                group_id_hex,
+                            ) {
+                                let obs = crate::media::audit::snapshot_download_observation(
+                                    audit_observation.as_ref(),
+                                );
+                                let duration_ms = crate::media::audit::elapsed_ms(enqueued_at);
+                                match &result {
+                                    Ok(_) => {
+                                        audit.record_download(
+                                            obs.endpoint_url,
+                                            marmot_forensics::AttachmentDownloadStatus::Completed,
+                                            None,
+                                            obs.http_status,
+                                            0,
+                                            duration_ms,
+                                        );
+                                    }
+                                    Err(failure) => {
+                                        let category =
+                                            crate::media::audit::classify_download_failure(
+                                                failure,
+                                                obs.effective_failure_category(),
+                                            );
+                                        let outcome = match failure {
+                                            crate::media::AttachmentDownloadFailure::SizeLimit(..)
+                                            | crate::media::AttachmentDownloadFailure::UntrustedHost { .. }
+                                            | crate::media::AttachmentDownloadFailure::StorageBlocked { .. } => {
+                                                marmot_forensics::AttachmentDownloadStatus::Blocked
+                                            }
+                                            crate::media::AttachmentDownloadFailure::Retry(err)
+                                            | crate::media::AttachmentDownloadFailure::Stop(err)
+                                                if matches!(
+                                                    err,
+                                                    AppError::HeldForBlockedAccount
+                                                        | AppError::UnsafeMediaFetch(_)
+                                                        | AppError::MediaUnfetchable(_)
+                                                ) =>
+                                            {
+                                                marmot_forensics::AttachmentDownloadStatus::Blocked
+                                            }
+                                            crate::media::AttachmentDownloadFailure::Retry(_) => {
+                                                marmot_forensics::AttachmentDownloadStatus::RetryableFailure
+                                            }
+                                            crate::media::AttachmentDownloadFailure::Stop(_)
+                                            | crate::media::AttachmentDownloadFailure::MissingBlob(_)
+                                            | crate::media::AttachmentDownloadFailure::FileRequired => {
+                                                marmot_forensics::AttachmentDownloadStatus::TerminalFailure
+                                            }
+                                        };
+                                        audit.record_download(
+                                            obs.endpoint_url,
+                                            outcome,
+                                            Some(category),
+                                            obs.http_status,
+                                            0,
+                                            duration_ms,
+                                        );
+                                    }
+                                }
+                            }
+                            result
+                        },
                         move |result| MediaHttpCompletion::Download {
                             result,
                             respond,
@@ -1717,6 +1806,33 @@ fn handle_media_command<'a>(
                     )
                 }
                 Err(err) => {
+                    if !matches!(err, AppError::UnknownGroup(_))
+                        && let Ok(resolved) = client.resolve_existing_group(&group_id)
+                        && let Some(audit) = crate::media::audit::AttachmentAuditRecorder::new(
+                            media_http.audit.clone(),
+                            hex::encode(resolved.as_slice()),
+                        )
+                    {
+                        let outcome = if matches!(
+                            err,
+                            AppError::HeldForBlockedAccount
+                                | AppError::UnsafeMediaFetch(_)
+                                | AppError::MediaUnfetchable(_)
+                        ) {
+                            marmot_forensics::AttachmentDownloadStatus::Blocked
+                        } else {
+                            marmot_forensics::AttachmentDownloadStatus::TerminalFailure
+                        };
+                        let category = crate::media::audit::classify_download_error(&err);
+                        audit.record_download(
+                            None,
+                            outcome,
+                            Some(category),
+                            None,
+                            0,
+                            crate::media::audit::elapsed_ms(enqueued_at),
+                        );
+                    }
                     telemetry.record(
                         AppPerformanceOperation::MediaDownloadPreparation,
                         preparation_started.elapsed(),

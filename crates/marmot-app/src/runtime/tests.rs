@@ -885,6 +885,7 @@ mod live_notifications {
                 read_state: Default::default(),
                 relay_checks: tokio::sync::watch::channel(Default::default()).1,
                 tasks: Default::default(),
+                media_audit: crate::media::audit::MediaAuditSink::disabled(),
             },
         );
 
@@ -1543,6 +1544,7 @@ async fn device_link_activity_reads_only_the_selected_workers_published_view() {
             read_state,
             relay_checks: tokio::sync::watch::channel(Default::default()).1,
             tasks: Default::default(),
+            media_audit: crate::media::audit::MediaAuditSink::disabled(),
         },
     );
 
@@ -1615,6 +1617,7 @@ async fn worker_lookup_skips_reconcile() {
             read_state: Default::default(),
             relay_checks: tokio::sync::watch::channel(Default::default()).1,
             tasks: Default::default(),
+            media_audit: crate::media::audit::MediaAuditSink::disabled(),
         },
     );
     // A lifecycle transaction for another account must not hold up this worker.
@@ -3061,6 +3064,7 @@ async fn managed_account_worker_shutdown_aborts_unresponsive_task_after_timeout(
         read_state: Default::default(),
         relay_checks: tokio::sync::watch::channel(Default::default()).1,
         tasks: Default::default(),
+        media_audit: crate::media::audit::MediaAuditSink::disabled(),
     };
 
     let started = std::time::Instant::now();
@@ -5359,6 +5363,7 @@ async fn account_manager_shutdown_drains_worker_inserted_by_in_flight_catch_up()
                 read_state: Default::default(),
                 relay_checks: tokio::sync::watch::channel(Default::default()).1,
                 tasks: Default::default(),
+                media_audit: crate::media::audit::MediaAuditSink::disabled(),
             },
         );
     });
@@ -5803,6 +5808,7 @@ async fn finished_worker_is_replaced_on_first_requested_lookup() {
             read_state: Default::default(),
             relay_checks: tokio::sync::watch::channel(Default::default()).1,
             tasks: Default::default(),
+            media_audit: crate::media::audit::MediaAuditSink::disabled(),
         },
     );
 
@@ -5853,6 +5859,7 @@ async fn finished_worker_is_replaced_on_first_batch_reconcile() {
             read_state: Default::default(),
             relay_checks: tokio::sync::watch::channel(Default::default()).1,
             tasks: Default::default(),
+            media_audit: crate::media::audit::MediaAuditSink::disabled(),
         },
     );
 
@@ -8741,6 +8748,7 @@ async fn stuck_worker_reap_does_not_block_a_healthy_account() {
             read_state: Default::default(),
             relay_checks: tokio::sync::watch::channel(Default::default()).1,
             tasks: Default::default(),
+            media_audit: crate::media::audit::MediaAuditSink::disabled(),
         },
     );
 
@@ -8940,6 +8948,7 @@ async fn deactivation_completes_cleanup_after_worker_abort() {
             read_state: Default::default(),
             relay_checks: tokio::sync::watch::channel(Default::default()).1,
             tasks: Default::default(),
+            media_audit: crate::media::audit::MediaAuditSink::disabled(),
         },
     );
 
@@ -9229,6 +9238,7 @@ async fn catch_up_error_from_ready_account_takes_precedence_over_sibling_backoff
             read_state: Default::default(),
             relay_checks: tokio::sync::watch::channel(Default::default()).1,
             tasks: Default::default(),
+            media_audit: crate::media::audit::MediaAuditSink::disabled(),
         },
     );
 
@@ -13026,4 +13036,777 @@ async fn requested_rotation_marker_survives_worker_reconnect() {
     let _ = timeout(ACCOUNT_OPEN_TEST_DEADLINE, upload_task).await;
     server.abort();
     runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_across_real_worker_reconnect_emits_audit_row_and_respects_opt_out() {
+    use crate::client::upload_cleanup_tests::{EndpointReplies, UploadGate, gated_upload_endpoint};
+    use marmot_forensics::ForensicRecorder as _;
+
+    for opt_out_across_reconnect in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = marmot_account::AccountHome::open(dir.path());
+        let alice = home.create_account("alice").expect("create alice");
+        let relay = crate::tests::limited_relay::app_relay_builder().build();
+        relay.run().await.expect("start relay");
+        let relay_url = relay.url().await.to_string();
+        let gate = Arc::new(UploadGate::default());
+        let (upload_url, _puts, server) =
+            gated_upload_endpoint(Some(gate.clone()), EndpointReplies::default()).await;
+        let app = MarmotApp::with_relay_and_config(
+            dir.path(),
+            &relay_url,
+            crate::MarmotAppConfig::white_noise()
+                .with_deployment(crate::MarmotDeployment {
+                    new_group_media_endpoints: vec![upload_url.clone()],
+                    ..crate::MarmotDeployment::neutral()
+                })
+                .with_allow_loopback_relay_endpoints(true)
+                .with_allow_loopback_blob_endpoints(true)
+                .with_device_groups(false),
+        );
+        app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+            .unwrap();
+        let mut client = app.client("alice").await.expect("open alice");
+        let group = client
+            .create_group("upload audit reconnect", &[])
+            .await
+            .expect("create group")
+            .operation
+            .expect("eligible fixture members");
+        drop(client);
+
+        let runtime = MarmotAppRuntime::new(app.clone());
+        runtime.accounts().reconcile().await.expect("alice starts");
+        let audit_path = app
+            .audit_recorder_slot("alice")
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .and_then(|rec| rec.audit_log_path())
+            .expect("live worker opens v5 audit log");
+
+        let entered = gate.entered.notified();
+        let upload_runtime = runtime.clone();
+        let upload_group = group.clone();
+        let upload_url_req = upload_url.clone();
+        let upload_task = tokio::spawn(async move {
+            upload_runtime
+                .upload_media(
+                    "alice",
+                    &upload_group,
+                    crate::MediaUploadRequest {
+                        attachments: vec![crate::MediaUploadAttachmentRequest {
+                            file_name: "upload-reconnect-audit.bin".into(),
+                            media_type: "application/octet-stream".into(),
+                            plaintext: vec![9; 1024],
+                            dim: None,
+                            thumbhash: None,
+                        }],
+                        caption: None,
+                        send: true,
+                        blossom_server: Some(upload_url_req),
+                        message_tags: Vec::new(),
+                    },
+                )
+                .await
+        });
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, entered)
+            .await
+            .expect("upload entered PUT gate");
+
+        if opt_out_across_reconnect {
+            // Enter reconnect FIRST so the opt-out happens while the sink is
+            // actively in `MediaAuditSinkState::Reconnecting`, then let the
+            // upload complete while reconnecting before waking reopen.
+            let mut events = runtime.subscribe();
+            runtime
+                .shared_services()
+                .relay_plane()
+                .simulate_notification_consumer_exit_for_test();
+            timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+                loop {
+                    match events.recv().await {
+                        Ok(MarmotAppEvent::AccountError(error))
+                            if error.account_id_hex == alice.account_id_hex
+                                && error.message.starts_with("runtime receive failed") =>
+                        {
+                            break;
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            panic!("runtime events closed before receive failure");
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("consumer exit triggers reconnect loop");
+            timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+                while app
+                    .audit_recorder_slot("alice")
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("old audit recorder closed for reconnect");
+            runtime
+                .set_audit_log_settings(crate::AuditLogSettings { enabled: false })
+                .await
+                .unwrap();
+        } else {
+            // Trigger a real receive-session reconnect while the upload is in flight.
+            trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
+        }
+
+        gate.release.add_permits(1);
+        let uploaded = timeout(ACCOUNT_OPEN_TEST_DEADLINE, upload_task)
+            .await
+            .expect("upload task finished")
+            .expect("upload task joined")
+            .expect("upload succeeded");
+        assert!(uploaded.sent.is_some());
+
+        server.abort();
+        runtime.shutdown_and_close().await.unwrap();
+
+        let upload_rows: Vec<serde_json::Value> = std::fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                marmot_forensics::v5::Record::from_json(line.as_bytes()).unwrap();
+                serde_json::from_str::<serde_json::Value>(line).unwrap()
+            })
+            .filter(|v| v["event"]["type"] == "attachment_upload_outcome")
+            .collect();
+        if opt_out_across_reconnect {
+            assert!(
+                upload_rows.is_empty(),
+                "opt-out across reconnect must emit zero upload audit rows: {upload_rows:#?}"
+            );
+        } else {
+            assert_eq!(
+                upload_rows.len(),
+                1,
+                "upload finishing after real worker reconnect must emit exactly one audit row: {upload_rows:#?}"
+            );
+            let expected_endpoint =
+                marmot_forensics::v5::EndpointRef::from_normalized_url(&upload_url).unwrap();
+            assert_eq!(upload_rows[0]["event"]["outcome"], "succeeded");
+            assert_eq!(upload_rows[0]["event"]["http_status_class"], "2xx");
+            assert_eq!(
+                upload_rows[0]["event"]["endpoint_ref"],
+                expected_endpoint.as_str()
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_finishing_during_reconnect_backoff_flushes_on_graceful_shutdown() {
+    use crate::client::upload_cleanup_tests::{EndpointReplies, UploadGate, gated_upload_endpoint};
+    use marmot_forensics::ForensicRecorder as _;
+
+    for opt_out_before_shutdown in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = marmot_account::AccountHome::open(dir.path());
+        let alice = home.create_account("alice").expect("create alice");
+        let relay = crate::tests::limited_relay::app_relay_builder().build();
+        relay.run().await.expect("start relay");
+        let relay_url = relay.url().await.to_string();
+        let gate = Arc::new(UploadGate::default());
+        let (upload_url, _puts, server) =
+            gated_upload_endpoint(Some(gate.clone()), EndpointReplies::default()).await;
+        let app = MarmotApp::with_relay_and_config(
+            dir.path(),
+            &relay_url,
+            crate::MarmotAppConfig::white_noise()
+                .with_deployment(crate::MarmotDeployment {
+                    new_group_media_endpoints: vec![upload_url.clone()],
+                    ..crate::MarmotDeployment::neutral()
+                })
+                .with_allow_loopback_relay_endpoints(true)
+                .with_allow_loopback_blob_endpoints(true)
+                .with_device_groups(false),
+        );
+        app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+            .unwrap();
+        let mut client = app.client("alice").await.expect("open alice");
+        let group = client
+            .create_group("upload reconnect shutdown", &[])
+            .await
+            .expect("create group")
+            .operation
+            .expect("eligible fixture members");
+        drop(client);
+
+        let runtime = MarmotAppRuntime::new(app.clone());
+        runtime.accounts().reconcile().await.expect("alice starts");
+        let audit_path = app
+            .audit_recorder_slot("alice")
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .and_then(|rec| rec.audit_log_path())
+            .expect("live worker opens v5 audit log");
+        let worker_tasks = runtime
+            .accounts
+            .workers
+            .lock()
+            .await
+            .get(&alice.account_id_hex)
+            .expect("worker running")
+            .tasks
+            .clone();
+
+        let entered = gate.entered.notified();
+        let upload_runtime = runtime.clone();
+        let upload_group = group.clone();
+        let upload_url_req = upload_url.clone();
+        let upload_task = tokio::spawn(async move {
+            upload_runtime
+                .upload_media(
+                    "alice",
+                    &upload_group,
+                    crate::MediaUploadRequest {
+                        attachments: vec![crate::MediaUploadAttachmentRequest {
+                            file_name: "upload-backoff-shutdown.bin".into(),
+                            media_type: "application/octet-stream".into(),
+                            plaintext: vec![5; 1024],
+                            dim: None,
+                            thumbhash: None,
+                        }],
+                        caption: None,
+                        send: true,
+                        blossom_server: Some(upload_url_req),
+                        message_tags: Vec::new(),
+                    },
+                )
+                .await
+        });
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, entered)
+            .await
+            .expect("upload entered PUT gate");
+
+        // Force the worker into reconnect backoff and wait until the old
+        // client's recorder is closed while no replacement client has opened.
+        let reopens_before = startup_stage_snapshot(&runtime, RuntimeOp::WorkerReopen).completed;
+        let mut events = runtime.subscribe();
+        runtime
+            .shared_services()
+            .relay_plane()
+            .simulate_notification_consumer_exit_for_test();
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+            loop {
+                match events.recv().await {
+                    Ok(MarmotAppEvent::AccountError(error))
+                        if error.account_id_hex == alice.account_id_hex
+                            && error.message.starts_with("runtime receive failed") =>
+                    {
+                        break;
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        panic!("runtime events closed before receive failure");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("consumer exit triggers reconnect loop");
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+            while app
+                .audit_recorder_slot("alice")
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("old audit recorder closed for reconnect");
+
+        // Let the upload task complete while the worker is still in reconnect
+        // backoff (before any replacement client opens).
+        assert!(
+            worker_tasks.in_flight_count() >= 1,
+            "upload task must be running on media_http.tasks before releasing gate"
+        );
+        gate.release.add_permits(1);
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+            while worker_tasks.in_flight_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("in-flight upload task finished during reconnect backoff");
+        assert_eq!(
+            startup_stage_snapshot(&runtime, RuntimeOp::WorkerReopen).completed,
+            reopens_before,
+            "replacement client must not have opened yet"
+        );
+
+        if opt_out_before_shutdown {
+            app.set_audit_log_settings(crate::AuditLogSettings { enabled: false })
+                .unwrap();
+        }
+        // Gracefully shut down during reconnect backoff before any replacement
+        // client opens (keeping storage and root ownership open for the flush).
+        runtime.shutdown().await;
+        let _ = timeout(ACCOUNT_OPEN_TEST_DEADLINE, upload_task).await;
+        server.abort();
+
+        assert_eq!(
+            startup_stage_snapshot(&runtime, RuntimeOp::WorkerReopen).completed,
+            reopens_before,
+            "shutdown during reconnect backoff must exit without opening a replacement client"
+        );
+        let parsed: Vec<serde_json::Value> = std::fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                marmot_forensics::v5::Record::from_json(line.as_bytes()).unwrap();
+                serde_json::from_str::<serde_json::Value>(line).unwrap()
+            })
+            .collect();
+        let upload_rows: Vec<&serde_json::Value> = parsed
+            .iter()
+            .filter(|v| v["event"]["type"] == "attachment_upload_outcome")
+            .collect();
+        if opt_out_before_shutdown {
+            assert!(
+                upload_rows.is_empty(),
+                "opt-out before reconnect backoff shutdown must flush zero rows: {upload_rows:#?}"
+            );
+        } else {
+            assert_eq!(
+                upload_rows.len(),
+                1,
+                "graceful shutdown during reconnect backoff must flush buffered upload row: {upload_rows:#?}"
+            );
+            let expected_endpoint =
+                marmot_forensics::v5::EndpointRef::from_normalized_url(&upload_url).unwrap();
+            assert_eq!(upload_rows[0]["event"]["outcome"], "succeeded");
+            assert_eq!(upload_rows[0]["event"]["http_status_class"], "2xx");
+            assert_eq!(
+                upload_rows[0]["event"]["endpoint_ref"],
+                expected_endpoint.as_str()
+            );
+            assert_eq!(
+                parsed.last().unwrap()["event"]["type"],
+                "recording_session_stopped"
+            );
+        }
+        runtime.shutdown_and_close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_during_reconnect_off_then_on_emits_zero_rows_on_reopen_and_shutdown() {
+    use crate::client::upload_cleanup_tests::{EndpointReplies, UploadGate, gated_upload_endpoint};
+    use marmot_forensics::ForensicRecorder as _;
+
+    for shutdown_during_backoff in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = marmot_account::AccountHome::open(dir.path());
+        let alice = home.create_account("alice").expect("create alice");
+        let relay = crate::tests::limited_relay::app_relay_builder().build();
+        relay.run().await.expect("start relay");
+        let relay_url = relay.url().await.to_string();
+        let gate = Arc::new(UploadGate::default());
+        let (upload_url, _puts, server) =
+            gated_upload_endpoint(Some(gate.clone()), EndpointReplies::default()).await;
+        let app = MarmotApp::with_relay_and_config(
+            dir.path(),
+            &relay_url,
+            crate::MarmotAppConfig::white_noise()
+                .with_deployment(crate::MarmotDeployment {
+                    new_group_media_endpoints: vec![upload_url.clone()],
+                    ..crate::MarmotDeployment::neutral()
+                })
+                .with_allow_loopback_relay_endpoints(true)
+                .with_allow_loopback_blob_endpoints(true)
+                .with_device_groups(false),
+        );
+        app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+            .unwrap();
+        let mut client = app.client("alice").await.expect("open alice");
+        let group = client
+            .create_group("upload reconnect toggle", &[])
+            .await
+            .expect("create group")
+            .operation
+            .expect("eligible fixture members");
+        drop(client);
+
+        let runtime = MarmotAppRuntime::new(app.clone());
+        runtime.accounts().reconcile().await.expect("alice starts");
+        let audit_path = app
+            .audit_recorder_slot("alice")
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .and_then(|rec| rec.audit_log_path())
+            .expect("live worker opens v5 audit log");
+        let (worker_tasks, worker_commands) = {
+            let workers = runtime.accounts.workers.lock().await;
+            let worker = workers.get(&alice.account_id_hex).expect("worker running");
+            (worker.tasks.clone(), worker.commands.clone())
+        };
+
+        let entered = gate.entered.notified();
+        let upload_runtime = runtime.clone();
+        let upload_group = group.clone();
+        let upload_url_req = upload_url.clone();
+        let upload_task = tokio::spawn(async move {
+            upload_runtime
+                .upload_media(
+                    "alice",
+                    &upload_group,
+                    crate::MediaUploadRequest {
+                        attachments: vec![crate::MediaUploadAttachmentRequest {
+                            file_name: "upload-toggle-reconnect.bin".into(),
+                            media_type: "application/octet-stream".into(),
+                            plaintext: vec![7; 1024],
+                            dim: None,
+                            thumbhash: None,
+                        }],
+                        caption: None,
+                        send: true,
+                        blossom_server: Some(upload_url_req),
+                        message_tags: Vec::new(),
+                    },
+                )
+                .await
+        });
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, entered)
+            .await
+            .expect("upload entered PUT gate");
+
+        let reopens_before = startup_stage_snapshot(&runtime, RuntimeOp::WorkerReopen).completed;
+        let mut events = runtime.subscribe();
+        runtime
+            .shared_services()
+            .relay_plane()
+            .simulate_notification_consumer_exit_for_test();
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+            loop {
+                match events.recv().await {
+                    Ok(MarmotAppEvent::AccountError(error))
+                        if error.account_id_hex == alice.account_id_hex
+                            && error.message.starts_with("runtime receive failed") =>
+                    {
+                        break;
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        panic!("runtime events closed before receive failure");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("consumer exit triggers reconnect loop");
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+            while app
+                .audit_recorder_slot("alice")
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("old audit recorder closed for reconnect");
+
+        // Disable audit logging during reconnect backoff, let the upload finish
+        // while opted out, then re-enable logging before reopen or shutdown.
+        app.set_audit_log_settings(crate::AuditLogSettings { enabled: false })
+            .unwrap();
+        gate.release.add_permits(1);
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+            while worker_tasks.in_flight_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("upload task finished during opt-out");
+        assert_eq!(
+            startup_stage_snapshot(&runtime, RuntimeOp::WorkerReopen).completed,
+            reopens_before,
+            "replacement client must not have opened yet"
+        );
+        app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+            .unwrap();
+
+        if !shutdown_during_backoff {
+            // Wake the worker out of reconnect backoff so the replacement
+            // client opens with audit logging re-enabled and settles the upload.
+            let (respond, _rx) = oneshot::channel();
+            let _ =
+                worker_commands.try_send(LifecycleCommand::ConnectivityRestored { respond }.into());
+            let uploaded = timeout(ACCOUNT_OPEN_TEST_DEADLINE, upload_task)
+                .await
+                .expect("upload finished after reopen")
+                .expect("upload task joined")
+                .expect("upload succeeded");
+            assert!(uploaded.sent.is_some());
+            assert!(
+                startup_stage_snapshot(&runtime, RuntimeOp::WorkerReopen).completed
+                    > reopens_before,
+                "replacement client must have reopened"
+            );
+            runtime.shutdown().await;
+        } else {
+            runtime.shutdown().await;
+            let _ = timeout(ACCOUNT_OPEN_TEST_DEADLINE, upload_task).await;
+        }
+        server.abort();
+
+        let upload_rows: Vec<serde_json::Value> = std::fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                marmot_forensics::v5::Record::from_json(line.as_bytes()).unwrap();
+                serde_json::from_str::<serde_json::Value>(line).unwrap()
+            })
+            .filter(|v| v["event"]["type"] == "attachment_upload_outcome")
+            .collect();
+        assert!(
+            upload_rows.is_empty(),
+            "off-then-on toggle during reconnect (shutdown={shutdown_during_backoff}) must emit zero upload rows: {upload_rows:#?}"
+        );
+        runtime.shutdown_and_close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_and_close_stays_close_first_with_held_recorder_slot_and_second_runtime_acquires_root()
+ {
+    use crate::client::upload_cleanup_tests::{EndpointReplies, UploadGate, gated_upload_endpoint};
+    use marmot_forensics::ForensicRecorder as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = marmot_account::AccountHome::open(dir.path());
+    let alice = home.create_account("alice").expect("create alice");
+    let relay = crate::tests::limited_relay::app_relay_builder().build();
+    relay.run().await.expect("start relay");
+    let relay_url = relay.url().await.to_string();
+    let gate = Arc::new(UploadGate::default());
+    let (upload_url, _puts, server) =
+        gated_upload_endpoint(Some(gate.clone()), EndpointReplies::default()).await;
+    let config = crate::MarmotAppConfig::white_noise()
+        .with_deployment(crate::MarmotDeployment {
+            new_group_media_endpoints: vec![upload_url.clone()],
+            ..crate::MarmotDeployment::neutral()
+        })
+        .with_allow_loopback_relay_endpoints(true)
+        .with_allow_loopback_blob_endpoints(true)
+        .with_device_groups(false);
+
+    let app1 = MarmotApp::try_with_relays_and_account_home_and_config(
+        dir.path(),
+        vec![relay_url.clone()],
+        marmot_account::AccountHome::open(dir.path()),
+        config.clone(),
+    )
+    .expect("first runtime acquires exclusive root lease");
+    app1.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+    let mut client = app1.client("alice").await.expect("open alice");
+    let group = client
+        .create_group("root lease flush", &[])
+        .await
+        .expect("create group")
+        .operation
+        .expect("eligible fixture members");
+    drop(client);
+
+    let runtime1 = MarmotAppRuntime::new(app1.clone());
+    runtime1.accounts().reconcile().await.expect("alice starts");
+    let audit_path = app1
+        .audit_recorder_slot("alice")
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|weak| weak.upgrade())
+        .and_then(|rec| rec.audit_log_path())
+        .expect("live worker opens v5 audit log");
+    let worker_tasks = runtime1
+        .accounts
+        .workers
+        .lock()
+        .await
+        .get(&alice.account_id_hex)
+        .expect("worker running")
+        .tasks
+        .clone();
+
+    let entered = gate.entered.notified();
+    let upload_runtime = runtime1.clone();
+    let upload_group = group.clone();
+    let upload_url_req = upload_url.clone();
+    let upload_task = tokio::spawn(async move {
+        upload_runtime
+            .upload_media(
+                "alice",
+                &upload_group,
+                crate::MediaUploadRequest {
+                    attachments: vec![crate::MediaUploadAttachmentRequest {
+                        file_name: "upload-root-lease.bin".into(),
+                        media_type: "application/octet-stream".into(),
+                        plaintext: vec![3; 1024],
+                        dim: None,
+                        thumbhash: None,
+                    }],
+                    caption: None,
+                    send: true,
+                    blossom_server: Some(upload_url_req),
+                    message_tags: Vec::new(),
+                },
+            )
+            .await
+    });
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, entered)
+        .await
+        .expect("upload entered PUT gate");
+
+    let mut events = runtime1.subscribe();
+    runtime1
+        .shared_services()
+        .relay_plane()
+        .simulate_notification_consumer_exit_for_test();
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        loop {
+            match events.recv().await {
+                Ok(MarmotAppEvent::AccountError(error))
+                    if error.account_id_hex == alice.account_id_hex
+                        && error.message.starts_with("runtime receive failed") =>
+                {
+                    break;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("runtime events closed before receive failure");
+                }
+            }
+        }
+    })
+    .await
+    .expect("consumer exit triggers reconnect loop");
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while app1
+            .audit_recorder_slot("alice")
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("old audit recorder closed for reconnect");
+
+    gate.release.add_permits(1);
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while worker_tasks.in_flight_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("upload finished during reconnect backoff");
+
+    // Hold the account's recorder slot from another thread so any pre-close
+    // flush attempt would wedge; terminal `shutdown_and_close` must stay
+    // close-first and release storage and the root lease promptly anyway.
+    let recorder_slot = app1.audit_recorder_slot("alice");
+    let (slot_locked_tx, slot_locked_rx) = oneshot::channel();
+    let (release_slot_tx, release_slot_rx) = std::sync::mpsc::channel::<()>();
+    let slot_holder = std::thread::spawn(move || {
+        let guard = recorder_slot.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            guard.is_none(),
+            "old audit recorder slot must be empty during reconnect backoff"
+        );
+        let _ = slot_locked_tx.send(());
+        let _ = release_slot_rx.recv();
+        drop(guard);
+    });
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, slot_locked_rx)
+        .await
+        .expect("slot holder acquired recorder slot")
+        .expect("slot holder signaled lock");
+
+    runtime1.set_shutdown_grace_wait_for_test(Duration::from_millis(50));
+
+    let close_result = tokio::time::timeout(Duration::from_secs(5), runtime1.shutdown_and_close())
+        .await
+        .expect("shutdown_and_close must not wait on held audit recorder slot");
+    assert!(
+        close_result.is_ok(),
+        "shutdown_and_close must succeed: {close_result:?}"
+    );
+    assert!(app1.storage_is_closed());
+    assert!(
+        matches!(
+            app1.audit_log_settings(),
+            Err(AppError::Storage(
+                cgka_traits::storage::StorageError::Closed(_)
+            ))
+        ),
+        "closed app must fail audit_log_settings with StorageError::Closed"
+    );
+
+    // While the slot lock is still held, a second exclusive-root runtime
+    // acquires the released root cleanly.
+    let app2 = MarmotApp::try_with_relays_and_account_home_and_config(
+        dir.path(),
+        vec![relay_url],
+        marmot_account::AccountHome::open(dir.path()),
+        config,
+    )
+    .expect("second runtime acquires released root lease");
+    assert!(
+        app2.audit_log_settings()
+            .expect("second app reads persisted audit settings")
+            .enabled
+    );
+    let runtime2 = MarmotAppRuntime::new(app2.clone());
+
+    // Release the recorder slot so the old worker's late teardown flush runs
+    // against closed storage, verify the worker exits cleanly, and confirm no
+    // buffered upload row was written after close (before starting "alice" on
+    // `app2`).
+    let _ = release_slot_tx.send(());
+    slot_holder.join().expect("slot holder thread exited");
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, runtime1.shutdown())
+        .await
+        .expect("old worker exited cleanly after releasing recorder slot");
+    let _ = timeout(ACCOUNT_OPEN_TEST_DEADLINE, upload_task).await;
+    server.abort();
+
+    let upload_rows: Vec<serde_json::Value> = std::fs::read_to_string(&audit_path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            marmot_forensics::v5::Record::from_json(line.as_bytes()).unwrap();
+            serde_json::from_str::<serde_json::Value>(line).unwrap()
+        })
+        .filter(|v| v["event"]["type"] == "attachment_upload_outcome")
+        .collect();
+    assert!(
+        upload_rows.is_empty(),
+        "terminal close-first shutdown must drop buffered reconnect rows instead of writing after close: {upload_rows:#?}"
+    );
+
+    runtime2.shutdown_and_close().await.unwrap();
 }

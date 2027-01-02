@@ -136,6 +136,7 @@ pub(crate) struct MirrorBatch {
     transport: BlossomHttpTransport,
     rules: UploadRules,
     allow_loopback_http: bool,
+    audit: Option<super::audit::AttachmentAuditRecorder>,
 }
 
 impl MirrorBatch {
@@ -143,12 +144,14 @@ impl MirrorBatch {
         transport: &BlossomHttpTransport,
         rules: UploadRules,
         allow_loopback_http: bool,
+        audit: Option<super::audit::AttachmentAuditRecorder>,
     ) -> Self {
         Self {
             jobs: Vec::new(),
             transport: transport.clone(),
             rules,
             allow_loopback_http,
+            audit,
         }
     }
 
@@ -209,28 +212,66 @@ impl MirrorBatch {
                 (stop.clone(), tasks.token(), released.clone(), control);
             tasks.spawn(async move {
                 let _slot = slot;
-                tokio::select! {
-                    () = ended.cancelled() => {}
+                let mut run = std::pin::pin!(self.run(&copying));
+                let cancelled = tokio::select! {
+                    _ = &mut run => false,
+                    () = ended.cancelled() => true,
                     () = async {
                         host_control.cancelled().await;
                         if released_task.load(Ordering::Acquire) {
                             std::future::pending::<()>().await;
                         }
-                    } => {}
-                    () = self.run(&copying) => {}
+                    } => true,
+                };
+                if cancelled {
+                    // Propagate shutdown/host cancellation through the mirror's
+                    // transfer control instead of dropping `run` mid-flight so
+                    // an already-started PUT aborts immediately and still
+                    // records its `cancelled` audit row before exiting.
+                    copying.cancel();
+                    let _ = run.await;
                 }
             });
             return Ok(Some(BackgroundMirror(Some((stop, released)))));
         }
-        self.run(&control).await;
-        control.check()?;
+        let started = std::time::Instant::now();
+        let payload_bytes = self.jobs.first().map(|job| job.body.len);
+        let audit = self.audit.clone();
+        let ended = tasks.token();
+        let mut run = std::pin::pin!(self.run(&control));
+        let recorded_cancelled = tokio::select! {
+            recorded = &mut run => recorded,
+            () = ended.cancelled() => {
+                control.cancel();
+                run.await
+            }
+        };
+        if let Err(err) = control.check() {
+            if !recorded_cancelled && let Some(audit) = &audit {
+                audit.record_upload_error(
+                    None,
+                    Some(marmot_forensics::AttachmentUploadStage::Verify),
+                    &err,
+                    payload_bytes,
+                    started,
+                );
+            }
+            return Err(err);
+        }
         Ok(None)
     }
 
     /// Copies each ciphertext to the first of its servers that takes it.
-    async fn run(self, control: &Arc<MediaFileTransferControl>) {
+    ///
+    /// Returns `true` when cancellation aborted an attempted mirror PUT and
+    /// already recorded its `cancelled` audit row so the caller does not
+    /// emit a duplicate `Verify`/`Cancelled` row.
+    async fn run(self, control: &Arc<MediaFileTransferControl>) -> bool {
         let mut budget = BatchMirrorBudget::new();
         for job in self.jobs {
+            if control.is_cancelled() {
+                return false;
+            }
             let servers = job
                 .servers
                 .into_iter()
@@ -241,7 +282,7 @@ impl MirrorBatch {
             let mut attempt = 0;
             for server in servers {
                 if control.is_cancelled() {
-                    return;
+                    return false;
                 }
                 let Some(deadline) = budget.attempt_deadline(job.body.len, candidates - attempted)
                 else {
@@ -251,6 +292,7 @@ impl MirrorBatch {
                 attempt += 1;
                 let step = control.begin(MediaFileTransferPhase::Mirroring, job.body.len, attempt);
                 let started = tokio::time::Instant::now();
+                let attempt_started = std::time::Instant::now();
                 let outcome = blossom::upload_blossom_file_mirror(
                     &server.url,
                     &job.body,
@@ -263,16 +305,48 @@ impl MirrorBatch {
                 )
                 .await;
                 budget.consume(started.elapsed());
-                mirrored = outcome.is_ok();
-                if mirrored {
-                    break;
+                match outcome {
+                    Ok(success) => {
+                        if let Some(audit) = &self.audit {
+                            audit.record_upload(super::audit::UploadAuditOutcome {
+                                endpoint_url: Some(server.url.as_str()),
+                                stage: marmot_forensics::AttachmentUploadStage::Verify,
+                                outcome: marmot_forensics::AttachmentUploadStatus::Succeeded,
+                                failure_category: None,
+                                http_status: Some(success.status),
+                                payload_bytes: Some(job.body.len),
+                                duration_ms: super::audit::elapsed_ms(attempt_started),
+                            });
+                        }
+                        mirrored = true;
+                        break;
+                    }
+                    Err(failure) => {
+                        if let Some(audit) = &self.audit {
+                            audit.record_upload(super::audit::UploadAuditOutcome {
+                                endpoint_url: Some(server.url.as_str()),
+                                stage: failure.stage,
+                                outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                                failure_category: Some(failure.category),
+                                http_status: failure.status,
+                                payload_bytes: Some(job.body.len),
+                                duration_ms: super::audit::elapsed_ms(attempt_started),
+                            });
+                        }
+                        if control.is_cancelled() {
+                            return failure.category
+                                == marmot_forensics::AttachmentFailureCategory::Cancelled
+                                && self.audit.is_some();
+                        }
+                        budget.mark_failed(server.canonical_key);
+                    }
                 }
-                budget.mark_failed(server.canonical_key);
             }
             if !mirrored && attempted > 0 && !control.is_cancelled() {
                 warn_not_mirrored(attempted);
             }
         }
+        false
     }
 }
 

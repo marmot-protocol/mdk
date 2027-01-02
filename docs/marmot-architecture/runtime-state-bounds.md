@@ -178,6 +178,7 @@ re-delivery and expiry continue through the existing ingress deduplication and r
 | Avatar identity demand | 2,048 explicit registrations; 64 inspected per batch after directory version changes | Eviction removes registration; group deletion/account cache clear removes demand. Placeholder registrations remain eligible for later profile updates. No historical-roster crawl. |
 | Avatar upgrade ledger | At most one key per chat present at migration 0078 | Consumed in transactions of at most 64 rows; never recreated on restart. |
 | `app_prepared_group_image_upload` SQLCipher rows | 16 active staged/uploaded/failed artifacts and 128 consumed idempotency markers per account | Active artifacts expire after 7 days and consumed markers after 30 days; staging prunes expired rows, consumption evicts the oldest marker at the cap, and consumed rows erase their retained ciphertext/upload-secret copies. The founding MLS component remains authoritative after consumption. |
+| `MediaAuditSink` reconnect buffer (`src/media/audit.rs`) | At most 1,024 `AuditRecord` rows (`MAX_RECONNECT_BUFFERED_AUDIT_ROWS`) per account worker during reconnect | Populated only while a worker is reconnecting under an unbroken v5 audit-consent generation; excess rows above 1,024 are dropped rather than growing unbounded. Cleared immediately on `finish_reconnect` (flushed if consent held, discarded otherwise), `disable`, consent opt-out, or `take_pending_on_shutdown`. |
 
 ### `marmot-session` own-slot check (`src/runtime/own_slot.rs`)
 

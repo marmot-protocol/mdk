@@ -1292,3 +1292,557 @@ async fn small_bytes_and_surplus_batches_wait_for_their_copy() {
         drop(slots);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mirror_puts_emit_v5_audit_rows_for_failed_and_succeeded_foreground_and_detached_mirrors() {
+    let audit_dir = tempfile::tempdir().unwrap();
+    let (audit_path, recorder) = crate::media::tests::open_test_v5_recorder(&audit_dir);
+    let audit =
+        super::super::audit::AttachmentAuditRecorder::new(recorder.clone(), "aa".repeat(16))
+            .expect("v5 recorder enables attachment audit");
+
+    // 1. Foreground mirror: primary succeeds, first mirror returns 503, second succeeds 200.
+    let directory = tempfile::tempdir().unwrap();
+    let (_store_dir, catalog, media) = store();
+    let (path, _) = generated_source(directory.path(), 4096);
+    let staged = stage_generated(&catalog, &media, &path, 0);
+    let (primary_server, _primary_rx) = scripted_upload_server(vec![Reply::Descriptor]).await;
+    let (failing_mirror, _fail_rx) = scripted_upload_server(vec![Reply::Status(503)]).await;
+    let (ok_mirror, _ok_rx) = scripted_upload_server(vec![Reply::Descriptor]).await;
+    let allowed = ["blossom-v1".to_owned()];
+    let transport = BlossomHttpTransport::new(true);
+    let tasks = WorkerTaskScope::new();
+    let (_uploaded, mirrors) = upload_staged_with_audit(
+        &media,
+        vec![staged],
+        &super::super::UploadTargets {
+            primary: vec![primary_server.clone()],
+            mirror_trusted: vec![failing_mirror.clone(), ok_mirror.clone()],
+        },
+        1,
+        &[9u8; 32],
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V2,
+            default_endpoints: &[],
+            mirror_trusted_endpoints: &[],
+            allowed_locator_kinds: &allowed,
+            allow_loopback_http: true,
+        },
+        &transport,
+        Arc::default(),
+        UploadRules::File,
+        &tasks,
+        Some(&audit),
+    )
+    .await
+    .expect("primary upload succeeds");
+    assert!(
+        mirrors
+            .settle(Arc::default(), &tasks)
+            .await
+            .expect("best-effort foreground mirror preserves success")
+            .is_none()
+    );
+
+    // 2. Detached background mirror (>8 MiB): primary succeeds, first mirror fails 500,
+    //    second succeeds 200 asynchronously after `let_go()`.
+    let (bg_path, _) = generated_source(directory.path(), BACKGROUND_COPY_LEN);
+    let bg_staged = stage_generated(&catalog, &media, &bg_path, 1);
+    let (bg_primary, _bg_primary_rx) = scripted_upload_server(vec![Reply::Descriptor]).await;
+    let (bg_fail_mirror, _bg_fail_rx) = scripted_upload_server(vec![Reply::Status(500)]).await;
+    let bg_ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bg_ok_mirror = format!("http://{}", bg_ok_listener.local_addr().unwrap());
+    let mut bg_ok_rx = serve_uploads(bg_ok_listener, vec![Reply::Descriptor]);
+    let (_bg_uploaded, bg_mirrors) = upload_staged_with_audit(
+        &media,
+        vec![bg_staged],
+        &super::super::UploadTargets {
+            primary: vec![bg_primary.clone()],
+            mirror_trusted: vec![bg_fail_mirror.clone(), bg_ok_mirror.clone()],
+        },
+        1,
+        &[9u8; 32],
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V2,
+            default_endpoints: &[],
+            mirror_trusted_endpoints: &[],
+            allowed_locator_kinds: &allowed,
+            allow_loopback_http: true,
+        },
+        &transport,
+        Arc::default(),
+        UploadRules::File,
+        &tasks,
+        Some(&audit),
+    )
+    .await
+    .expect("large primary upload succeeds");
+    let bg_handle = bg_mirrors
+        .settle(Arc::default(), &tasks)
+        .await
+        .expect("detached mirror starts")
+        .expect("large file runs mirror in background");
+    bg_handle.let_go();
+    // Wait for the detached mirror PUT to arrive and settle its audit row.
+    tokio::time::timeout(std::time::Duration::from_secs(15), bg_ok_rx.recv())
+        .await
+        .expect("detached mirror reaches healthy server")
+        .expect("detached mirror payload received");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while tasks.in_flight_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("detached mirror task settles");
+    tasks.end().await;
+
+    let raw = std::fs::read_to_string(&audit_path).unwrap();
+    let rows: Vec<serde_json::Value> = raw
+        .lines()
+        .filter_map(|line| {
+            marmot_forensics::v5::Record::from_json(line.as_bytes()).unwrap();
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            (v["event"]["type"] == "attachment_upload_outcome").then_some(v)
+        })
+        .collect();
+    assert_eq!(
+        rows.len(),
+        6,
+        "expected 2 primary + 4 mirror rows: {rows:#?}"
+    );
+
+    let endpoint_ref = |url: &str| {
+        marmot_forensics::v5::EndpointRef::from_normalized_url(
+            &super::super::audit::normalized_blossom_endpoint_url(url).unwrap(),
+        )
+        .unwrap()
+    };
+
+    // Foreground: primary ok, mirror #1 503 failed, mirror #2 200 ok.
+    assert_eq!(
+        rows[0]["event"]["endpoint_ref"],
+        endpoint_ref(&primary_server).as_str()
+    );
+    assert_eq!(rows[0]["event"]["outcome"], "succeeded");
+    assert_eq!(
+        rows[1]["event"]["endpoint_ref"],
+        endpoint_ref(&failing_mirror).as_str()
+    );
+    assert_eq!(rows[1]["event"]["outcome"], "failed");
+    assert_eq!(rows[1]["event"]["failure_category"], "server_error");
+    assert_eq!(rows[1]["event"]["http_status_class"], "5xx");
+    assert_eq!(
+        rows[2]["event"]["endpoint_ref"],
+        endpoint_ref(&ok_mirror).as_str()
+    );
+    assert_eq!(rows[2]["event"]["stage"], "verify");
+    assert_eq!(rows[2]["event"]["outcome"], "succeeded");
+    assert_eq!(rows[2]["event"]["http_status_class"], "2xx");
+
+    // Detached background: primary ok, mirror #1 500 failed, mirror #2 200 ok.
+    assert_eq!(
+        rows[3]["event"]["endpoint_ref"],
+        endpoint_ref(&bg_primary).as_str()
+    );
+    assert_eq!(rows[3]["event"]["outcome"], "succeeded");
+    assert_eq!(
+        rows[4]["event"]["endpoint_ref"],
+        endpoint_ref(&bg_fail_mirror).as_str()
+    );
+    assert_eq!(rows[4]["event"]["outcome"], "failed");
+    assert_eq!(rows[4]["event"]["failure_category"], "server_error");
+    assert_eq!(rows[4]["event"]["http_status_class"], "5xx");
+    assert_eq!(
+        rows[5]["event"]["endpoint_ref"],
+        endpoint_ref(&bg_ok_mirror).as_str()
+    );
+    assert_eq!(rows[5]["event"]["stage"], "verify");
+    assert_eq!(rows[5]["event"]["outcome"], "succeeded");
+    assert_eq!(rows[5]["event"]["http_status_class"], "2xx");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_start_upload_cancellation_records_no_endpoint_and_zero_http_duration() {
+    let audit_dir = tempfile::tempdir().unwrap();
+    let (audit_path, recorder) = crate::media::tests::open_test_v5_recorder(&audit_dir);
+    let audit =
+        super::super::audit::AttachmentAuditRecorder::new(recorder.clone(), "bb".repeat(16))
+            .expect("v5 recorder enables attachment audit");
+
+    let directory = tempfile::tempdir().unwrap();
+    let (_store_dir, catalog, media) = store();
+    let (path, _) = generated_source(directory.path(), 4096);
+    let staged = stage_generated(&catalog, &media, &path, 0);
+    let (retry_server, _retry_rx) = scripted_upload_server(vec![Reply::Status(503)]).await;
+    let allowed = ["blossom-v1".to_owned()];
+    let transport = BlossomHttpTransport::new(true);
+    let tasks = WorkerTaskScope::new();
+
+    // Cancel as soon as pass 1 enters retry backoff so the next HTTP attempt
+    // never starts and records cancellation without an endpoint or HTTP duration.
+    let control = Arc::new(MediaFileTransferControl::default());
+    let watcher_control = control.clone();
+    let cancel_task = tokio::spawn(async move {
+        loop {
+            if watcher_control.progress().phase == MediaFileTransferPhase::Retrying {
+                watcher_control.cancel();
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    let err = upload_staged_with_audit(
+        &media,
+        vec![staged],
+        &super::super::UploadTargets {
+            primary: vec![retry_server.clone()],
+            mirror_trusted: vec![],
+        },
+        1,
+        &[7u8; 32],
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V2,
+            default_endpoints: &[],
+            mirror_trusted_endpoints: &[],
+            allowed_locator_kinds: &allowed,
+            allow_loopback_http: true,
+        },
+        &transport,
+        control,
+        UploadRules::File,
+        &tasks,
+        Some(&audit),
+    )
+    .await
+    .err()
+    .expect("cancelled upload must fail");
+    assert!(matches!(err, AppError::InvalidEncryptedMedia(_)));
+    cancel_task.await.unwrap();
+
+    // Also verify pre-cancelled control before upload starts emits no endpoint and 0ms.
+    let staged2 = stage_generated(&catalog, &media, &path, 1);
+    let pre_cancelled = Arc::new(MediaFileTransferControl::default());
+    pre_cancelled.cancel();
+    let err2 = upload_staged_with_audit(
+        &media,
+        vec![staged2],
+        &super::super::UploadTargets {
+            primary: vec![retry_server],
+            mirror_trusted: vec![],
+        },
+        1,
+        &[7u8; 32],
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V2,
+            default_endpoints: &[],
+            mirror_trusted_endpoints: &[],
+            allowed_locator_kinds: &allowed,
+            allow_loopback_http: true,
+        },
+        &transport,
+        pre_cancelled,
+        UploadRules::File,
+        &tasks,
+        Some(&audit),
+    )
+    .await
+    .err()
+    .expect("pre-cancelled upload must fail");
+    assert!(matches!(err2, AppError::InvalidEncryptedMedia(_)));
+    tasks.end().await;
+
+    let raw = std::fs::read_to_string(&audit_path).unwrap();
+    let rows: Vec<serde_json::Value> = raw
+        .lines()
+        .filter_map(|line| {
+            marmot_forensics::v5::Record::from_json(line.as_bytes()).unwrap();
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            (v["event"]["type"] == "attachment_upload_outcome").then_some(v)
+        })
+        .collect();
+    assert_eq!(
+        rows.len(),
+        3,
+        "expected 503 + backoff cancel + pre-cancel rows: {rows:#?}"
+    );
+    assert_eq!(rows[0]["event"]["failure_category"], "server_error");
+    assert_eq!(rows[1]["event"]["stage"], "http");
+    assert_eq!(rows[1]["event"]["outcome"], "failed");
+    assert_eq!(rows[1]["event"]["failure_category"], "cancelled");
+    assert!(
+        rows[1]["event"].get("endpoint_ref").is_none(),
+        "pre-start HTTP cancellation must omit endpoint_ref: {}",
+        rows[1]
+    );
+    assert_eq!(rows[1]["event"]["duration_ms"], 0);
+    assert_eq!(rows[2]["event"]["stage"], "encrypt");
+    assert_eq!(rows[2]["event"]["outcome"], "failed");
+    assert_eq!(rows[2]["event"]["failure_category"], "cancelled");
+    assert_eq!(rows[2]["event"]["duration_ms"], 0);
+    assert!(
+        rows[2]["event"].get("endpoint_ref").is_none(),
+        "pre-start encrypt cancellation must omit endpoint_ref: {}",
+        rows[2]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detached_mirror_cancellation_after_put_start_records_cancelled_audit_row() {
+    use tokio::io::AsyncReadExt;
+
+    for cancel_via_shutdown in [true, false] {
+        let audit_dir = tempfile::tempdir().unwrap();
+        let (audit_path, recorder) = crate::media::tests::open_test_v5_recorder(&audit_dir);
+        let audit =
+            super::super::audit::AttachmentAuditRecorder::new(recorder.clone(), "cc".repeat(16))
+                .expect("v5 recorder enables attachment audit");
+
+        let directory = tempfile::tempdir().unwrap();
+        let (_store_dir, catalog, media) = store();
+        let (bg_path, _) = generated_source(directory.path(), BACKGROUND_COPY_LEN);
+        let bg_staged = stage_generated(&catalog, &media, &bg_path, 0);
+        let (primary_server, _primary_rx) = scripted_upload_server(vec![Reply::Descriptor]).await;
+
+        // Hold the mirror PUT connection open after reading request bytes so we
+        // cancel the detached mirror strictly after the server has received PUT.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hold_mirror = format!("http://{}", listener.local_addr().unwrap());
+        let (hit_tx, mut hit_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            let mut release_rx = release_rx;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hit_tx = hit_tx.clone();
+                let mut rx = release_rx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = hit_tx.send(());
+                    let _ = rx.wait_for(|done| *done).await;
+                });
+                let _ = &mut release_rx;
+            }
+        });
+
+        let allowed = ["blossom-v1".to_owned()];
+        let transport = BlossomHttpTransport::new(true);
+        let tasks = WorkerTaskScope::new();
+        let host_control = Arc::new(MediaFileTransferControl::default());
+        let (_uploaded, mirrors) = upload_staged_with_audit(
+            &media,
+            vec![bg_staged],
+            &super::super::UploadTargets {
+                primary: vec![primary_server.clone()],
+                mirror_trusted: vec![hold_mirror.clone()],
+            },
+            1,
+            &[9u8; 32],
+            MediaOperationPolicy {
+                version: EncryptedMediaVersion::V2,
+                default_endpoints: &[],
+                mirror_trusted_endpoints: &[],
+                allowed_locator_kinds: &allowed,
+                allow_loopback_http: true,
+            },
+            &transport,
+            host_control.clone(),
+            UploadRules::File,
+            &tasks,
+            Some(&audit),
+        )
+        .await
+        .expect("large primary upload succeeds");
+
+        let bg_handle = mirrors
+            .settle(host_control.clone(), &tasks)
+            .await
+            .expect("detached mirror starts")
+            .expect("large file runs mirror in background");
+
+        if cancel_via_shutdown {
+            bg_handle.let_go();
+            tokio::time::timeout(std::time::Duration::from_secs(10), hit_rx.recv())
+                .await
+                .expect("detached mirror reached hold server")
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), tasks.end())
+                .await
+                .expect("worker shutdown cancels detached mirror promptly");
+        } else {
+            tokio::time::timeout(std::time::Duration::from_secs(10), hit_rx.recv())
+                .await
+                .expect("detached mirror reached hold server")
+                .unwrap();
+            host_control.cancel();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while tasks.in_flight_count() > 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("host cancellation stops detached mirror promptly");
+            drop(bg_handle);
+            tasks.end().await;
+        }
+
+        let _ = release_tx.send(true);
+        server_task.abort();
+
+        let raw = std::fs::read_to_string(&audit_path).unwrap();
+        let rows: Vec<serde_json::Value> = raw
+            .lines()
+            .filter_map(|line| {
+                marmot_forensics::v5::Record::from_json(line.as_bytes()).unwrap();
+                let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                (v["event"]["type"] == "attachment_upload_outcome").then_some(v)
+            })
+            .collect();
+        assert_eq!(
+            rows.len(),
+            2,
+            "cancel_via_shutdown={cancel_via_shutdown}: expected primary + cancelled mirror rows: {rows:#?}"
+        );
+        let mirror_ref = marmot_forensics::v5::EndpointRef::from_normalized_url(
+            &super::super::audit::normalized_blossom_endpoint_url(&hold_mirror).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rows[0]["event"]["outcome"], "succeeded");
+        assert_eq!(rows[1]["event"]["endpoint_ref"], mirror_ref.as_str());
+        assert_eq!(rows[1]["event"]["stage"], "http");
+        assert_eq!(rows[1]["event"]["outcome"], "failed");
+        assert_eq!(rows[1]["event"]["failure_category"], "cancelled");
+        assert!(
+            rows[1]["event"].get("http_status_class").is_none(),
+            "cancelled mirror PUT without response must omit http_status_class: {}",
+            rows[1]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_mirror_cancellation_records_single_cancelled_audit_row() {
+    use tokio::io::AsyncReadExt;
+
+    for cancel_via_shutdown in [true, false] {
+        let audit_dir = tempfile::tempdir().unwrap();
+        let (audit_path, recorder) = crate::media::tests::open_test_v5_recorder(&audit_dir);
+        let audit =
+            super::super::audit::AttachmentAuditRecorder::new(recorder.clone(), "dd".repeat(16))
+                .expect("v5 recorder enables attachment audit");
+
+        let directory = tempfile::tempdir().unwrap();
+        let (_store_dir, catalog, media) = store();
+        let (fg_path, _) = generated_source(directory.path(), 4096);
+        let fg_staged = stage_generated(&catalog, &media, &fg_path, 0);
+        let (primary_server, _primary_rx) = scripted_upload_server(vec![Reply::Descriptor]).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hold_mirror = format!("http://{}", listener.local_addr().unwrap());
+        let (hit_tx, mut hit_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            let mut release_rx = release_rx;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hit_tx = hit_tx.clone();
+                let mut rx = release_rx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = hit_tx.send(());
+                    let _ = rx.wait_for(|done| *done).await;
+                });
+                let _ = &mut release_rx;
+            }
+        });
+
+        let allowed = ["blossom-v1".to_owned()];
+        let transport = BlossomHttpTransport::new(true);
+        let tasks = WorkerTaskScope::new();
+        let host_control = Arc::new(MediaFileTransferControl::default());
+        let (_uploaded, mirrors) = upload_staged_with_audit(
+            &media,
+            vec![fg_staged],
+            &super::super::UploadTargets {
+                primary: vec![primary_server.clone()],
+                mirror_trusted: vec![hold_mirror.clone()],
+            },
+            1,
+            &[9u8; 32],
+            MediaOperationPolicy {
+                version: EncryptedMediaVersion::V2,
+                default_endpoints: &[],
+                mirror_trusted_endpoints: &[],
+                allowed_locator_kinds: &allowed,
+                allow_loopback_http: true,
+            },
+            &transport,
+            host_control.clone(),
+            UploadRules::File,
+            &tasks,
+            Some(&audit),
+        )
+        .await
+        .expect("small primary upload succeeds");
+
+        let settle_tasks = tasks.clone();
+        let settle_control = host_control.clone();
+        let settle_task =
+            tokio::spawn(async move { mirrors.settle(settle_control, &settle_tasks).await });
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), hit_rx.recv())
+            .await
+            .expect("foreground mirror reached hold server")
+            .unwrap();
+
+        if cancel_via_shutdown {
+            tokio::time::timeout(std::time::Duration::from_secs(10), tasks.end())
+                .await
+                .expect("worker shutdown cancels foreground mirror promptly");
+        } else {
+            host_control.cancel();
+        }
+
+        let Err(err) = tokio::time::timeout(std::time::Duration::from_secs(10), settle_task)
+            .await
+            .expect("foreground mirror settles promptly after cancellation")
+            .unwrap()
+        else {
+            panic!("cancelled foreground mirror must return cancelled error");
+        };
+        assert!(
+            matches!(&err, crate::AppError::InvalidEncryptedMedia(msg) if msg.contains("cancelled")),
+            "unexpected foreground mirror cancellation error: {err:?}"
+        );
+        if !cancel_via_shutdown {
+            tasks.end().await;
+        }
+
+        let _ = release_tx.send(true);
+        server_task.abort();
+
+        let raw = std::fs::read_to_string(&audit_path).unwrap();
+        let rows: Vec<serde_json::Value> = raw
+            .lines()
+            .filter_map(|line| {
+                marmot_forensics::v5::Record::from_json(line.as_bytes()).unwrap();
+                let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                (v["event"]["type"] == "attachment_upload_outcome").then_some(v)
+            })
+            .collect();
+        assert_eq!(
+            rows.len(),
+            2,
+            "cancel_via_shutdown={cancel_via_shutdown}: expected primary + single cancelled mirror row (no duplicate verify/cancelled): {rows:#?}"
+        );
+        let mirror_ref = marmot_forensics::v5::EndpointRef::from_normalized_url(
+            &super::super::audit::normalized_blossom_endpoint_url(&hold_mirror).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rows[0]["event"]["outcome"], "succeeded");
+        assert_eq!(rows[1]["event"]["endpoint_ref"], mirror_ref.as_str());
+        assert_eq!(rows[1]["event"]["stage"], "http");
+        assert_eq!(rows[1]["event"]["outcome"], "failed");
+        assert_eq!(rows[1]["event"]["failure_category"], "cancelled");
+    }
+}

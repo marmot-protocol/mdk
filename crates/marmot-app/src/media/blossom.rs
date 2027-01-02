@@ -17,6 +17,11 @@ use url::{Host, Url};
 use super::AttachmentDownloadFailure;
 use super::attachment_resume::BODY_IDLE_TIMEOUT;
 use super::attachment_resume::NetworkPollError;
+use super::audit::{
+    DownloadObservationHandle, classify_download_error, classify_download_failure,
+    classify_http_status_failure, clear_download_attempt_outcome, record_download_endpoint,
+    record_download_failure_category, record_download_http_status,
+};
 use super::host_safety::{
     is_loopback_host, parse_profile_image_fetch_url, parse_profile_image_redirect_url,
     reject_non_public_ip, validate_blossom_fetch_url, validate_blossom_fetch_url_with_max_len,
@@ -25,6 +30,7 @@ use super::host_safety::{
 use super::upload_retry::UploadFailure;
 use crate::performance_timer::PerformanceTimer;
 use crate::{AppError, unix_now_seconds};
+use marmot_forensics::AttachmentFailureCategory;
 use marmot_observability::AppPerformanceOperation;
 use marmot_observability::PerformanceRecorder;
 
@@ -889,6 +895,11 @@ struct BlossomBlobDescriptor {
     size: Option<u64>,
 }
 
+pub(crate) struct BlossomUploadSuccess {
+    pub(crate) url: String,
+    pub(crate) status: u16,
+}
+
 /// One attempt to upload an in-memory attachment. It streams the body in
 /// chunks, so a server that stops taking it fails over like a staged upload's.
 pub(super) async fn upload_blossom_attachment(
@@ -897,9 +908,8 @@ pub(super) async fn upload_blossom_attachment(
     digest: [u8; 32],
     signer: &dyn MarmotNostrSigner,
     transport: &BlossomHttpTransport,
-) -> Result<String, UploadFailure> {
-    // The host watches no upload of bytes it handed over.
-    let control = std::sync::Arc::<super::file_transfer::MediaFileTransferControl>::default();
+    control: std::sync::Arc<super::file_transfer::MediaFileTransferControl>,
+) -> Result<BlossomUploadSuccess, UploadFailure> {
     let step = control.begin(
         super::file_transfer::MediaFileTransferPhase::Uploading,
         blob.len() as u64,
@@ -960,6 +970,7 @@ pub(crate) async fn upload_blossom_blob_with_content_type(
         ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN,
     )
     .await
+    .map(|ok| ok.url)
     .map_err(AppError::from)
 }
 
@@ -1025,7 +1036,7 @@ pub(crate) async fn upload_blossom_file(
     control: std::sync::Arc<super::file_transfer::MediaFileTransferControl>,
     step: super::file_transfer::TransferStep,
     rules: UploadRules,
-) -> Result<String, UploadFailure> {
+) -> Result<BlossomUploadSuccess, UploadFailure> {
     let deadline = if rules == UploadRules::File {
         file_upload_timeout(file.len)
     } else {
@@ -1063,7 +1074,7 @@ pub(crate) async fn upload_blossom_file_mirror(
     step: super::file_transfer::TransferStep,
     rules: UploadRules,
     deadline: Duration,
-) -> Result<String, AppError> {
+) -> Result<BlossomUploadSuccess, UploadFailure> {
     match tokio::time::timeout(
         deadline,
         upload_blossom_file_inner(
@@ -1081,10 +1092,22 @@ pub(crate) async fn upload_blossom_file_mirror(
     )
     .await
     {
-        Ok(result) => result.map_err(AppError::from),
+        Ok(result) => result,
         Err(_) => {
-            control.check()?;
-            Err(AppError::MediaUploadTimedOut)
+            if let Err(err) = control.check() {
+                return Err(UploadFailure::http(
+                    err,
+                    false,
+                    None,
+                    AttachmentFailureCategory::Cancelled,
+                ));
+            }
+            Err(UploadFailure::http(
+                AppError::MediaUploadTimedOut,
+                false,
+                None,
+                AttachmentFailureCategory::Timeout,
+            ))
         }
     }
 }
@@ -1096,44 +1119,72 @@ async fn upload_blossom_file_inner(
     transport: &BlossomHttpTransport,
     control: std::sync::Arc<super::file_transfer::MediaFileTransferControl>,
     options: FileUploadOptions,
-) -> Result<String, UploadFailure> {
+) -> Result<BlossomUploadSuccess, UploadFailure> {
     use futures::TryStreamExt;
     control.check()?;
     let mut sent = 0u64;
     let progress = control.clone();
     let (upload_progress, upload_observer) = tokio::sync::watch::channel(0u64);
     let stream_progress = upload_progress.clone();
-    let stream = (file.open)()?.and_then(move |chunk| {
-        sent = sent.saturating_add(chunk.len() as u64);
-        let result = if progress.is_cancelled() {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "media transfer cancelled",
-            ))
-        } else {
-            progress.advance_step(options.step, sent);
-            if !chunk.is_empty() {
-                stream_progress.send_replace(sent);
-            }
-            Ok(chunk)
-        };
-        futures::future::ready(result)
-    });
+    let local_read_error = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stream_local_read_error = local_read_error.clone();
+    let stream = (file.open)()?
+        .map_err(move |err| {
+            stream_local_read_error.store(true, std::sync::atomic::Ordering::Release);
+            err
+        })
+        .and_then(move |chunk| {
+            sent = sent.saturating_add(chunk.len() as u64);
+            let result = if progress.is_cancelled() {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "media transfer cancelled",
+                ))
+            } else {
+                progress.advance_step(options.step, sent);
+                if !chunk.is_empty() {
+                    stream_progress.send_replace(sent);
+                }
+                Ok(chunk)
+            };
+            futures::future::ready(result)
+        });
     let body = reqwest::Body::wrap_stream(stream);
     let hash = hex::encode(file.digest);
     let file_rules = options.rules == UploadRules::File;
     let result = tokio::select! {
-        error = upload_stalled(upload_observer) => Err(error.into()),
+        error = upload_stalled(upload_observer) => Err(UploadFailure::http(
+            error,
+            false,
+            None,
+            AttachmentFailureCategory::Timeout,
+        )),
         result = upload_blossom_body(server, body, file.len, &hash, signer, transport,
             BLOSSOM_UPLOAD_CONTENT_TYPE, None, file_rules, options.deadline,
             ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN) => result,
         () = control.cancelled() => {
-            return Err(AppError::InvalidEncryptedMedia("media transfer cancelled".into()).into());
+            return Err(UploadFailure::http(
+                AppError::InvalidEncryptedMedia("media transfer cancelled".into()),
+                false,
+                None,
+                AttachmentFailureCategory::Cancelled,
+            ));
         }
     };
     drop(upload_progress);
     control.check()?;
-    result
+    result.map_err(|failure| {
+        if local_read_error.load(std::sync::atomic::Ordering::Acquire) {
+            UploadFailure::http(
+                failure.error,
+                false,
+                None,
+                AttachmentFailureCategory::LocalIo,
+            )
+        } else {
+            failure
+        }
+    })
 }
 
 #[expect(
@@ -1156,8 +1207,9 @@ async fn upload_blossom_body(
     deadline: Duration,
     // Maximum allowed descriptor URL length (2,048 for media; 2,176 for ratchet trees).
     max_descriptor_url_len: usize,
-) -> Result<String, UploadFailure> {
-    let (upload_url, server_host) = blossom_endpoint(server, "upload")?;
+) -> Result<BlossomUploadSuccess, UploadFailure> {
+    let (upload_url, server_host) = blossom_endpoint(server, "upload")
+        .map_err(|err| UploadFailure::auth(err, false, AttachmentFailureCategory::PolicyBlocked))?;
     let upload_transport = BlossomHttpTransport {
         kind: MediaHttpKind::Upload,
         ..transport.clone()
@@ -1172,13 +1224,24 @@ async fn upload_blossom_body(
             AppError::BlobStore(_)
                 if lookup_started.elapsed() < upload_transport.candidate_startup_timeout =>
             {
-                UploadFailure::connection(error)
+                UploadFailure::auth(error, true, AttachmentFailureCategory::Dns)
             }
-            error => error.into(),
+            AppError::UnsafeMediaFetch(_) => {
+                UploadFailure::auth(error, false, AttachmentFailureCategory::PolicyBlocked)
+            }
+            error => UploadFailure::auth(error, false, AttachmentFailureCategory::Dns),
         })?;
     let authorization =
         blossom_authorization_header(signer, &server_host, blob_hash_hex, "upload", "Upload Blob")
-            .await?;
+            .await
+            .map_err(|err| {
+                let category = if matches!(err, AppError::MediaUploadTimedOut) {
+                    AttachmentFailureCategory::Timeout
+                } else {
+                    AttachmentFailureCategory::AuthSigning
+                };
+                UploadFailure::auth(err, false, category)
+            })?;
     let started = tokio::time::Instant::now();
     let response = client
         .put(upload_url.clone())
@@ -1190,41 +1253,91 @@ async fn upload_blossom_body(
         .body(body)
         .send()
         .await
-        .map_err(|error| UploadFailure::connection(reqwest_upload_error(error)))?;
+        .map_err(|error| {
+            let category = if error.is_timeout() {
+                AttachmentFailureCategory::Timeout
+            } else {
+                AttachmentFailureCategory::Connect
+            };
+            let app_err = reqwest_upload_error(error);
+            let transient = !matches!(app_err, AppError::MediaUploadTimedOut);
+            UploadFailure::http(app_err, transient, None, category)
+        })?;
     let status = response.status();
     if !status.is_success() {
         let error = blossom_upload_status_error(response).await;
         return Err(UploadFailure::from_status(status, error));
     }
+    let status_code = status.as_u16();
     let descriptor_body = tokio::time::timeout(
         MEDIA_HTTP_READ_TIMEOUT,
-        read_limited_blossom_body_until(response, MAX_BLOSSOM_DESCRIPTOR_BYTES, None, None),
+        read_limited_blossom_body_until(response, MAX_BLOSSOM_DESCRIPTOR_BYTES, None, None, None),
     )
     .await
-    .map_err(|_| AppError::MediaUploadTimedOut)?
+    .map_err(|_| {
+        UploadFailure::http(
+            AppError::MediaUploadTimedOut,
+            false,
+            Some(status_code),
+            AttachmentFailureCategory::Timeout,
+        )
+    })?
     .map_err(|failure| match failure {
         // The request's own deadline ran out during the answer.
         AttachmentDownloadFailure::Retry(_) if started.elapsed() >= deadline => {
-            AppError::MediaUploadTimedOut.into()
+            UploadFailure::http(
+                AppError::MediaUploadTimedOut,
+                false,
+                Some(status_code),
+                AttachmentFailureCategory::Timeout,
+            )
         }
         // The server took the body and the connection broke during the answer.
-        AttachmentDownloadFailure::Retry(error) => UploadFailure::connection(error),
-        _ => AppError::BlobStore("upload descriptor exceeds size limit".into()).into(),
+        AttachmentDownloadFailure::Retry(error) => UploadFailure::http(
+            error,
+            true,
+            Some(status_code),
+            AttachmentFailureCategory::Connect,
+        ),
+        _ => UploadFailure::http(
+            AppError::BlobStore("upload descriptor exceeds size limit".into()),
+            false,
+            Some(status_code),
+            AttachmentFailureCategory::InvalidResponse,
+        ),
     })?;
-    let descriptor = serde_json::from_slice::<BlossomBlobDescriptor>(&descriptor_body)
-        .map_err(|_| AppError::BlobStore("upload returned an invalid descriptor".into()))?;
+    let descriptor =
+        serde_json::from_slice::<BlossomBlobDescriptor>(&descriptor_body).map_err(|_| {
+            UploadFailure::verify(
+                AppError::BlobStore("upload returned an invalid descriptor".into()),
+                Some(status_code),
+                AttachmentFailureCategory::InvalidResponse,
+            )
+        })?;
     if require_descriptor_digest_and_size
         && (descriptor.size.is_none() || descriptor.sha256.is_none())
     {
-        return Err(AppError::BlobStore("upload descriptor omitted size or hash".into()).into());
+        return Err(UploadFailure::verify(
+            AppError::BlobStore("upload descriptor omitted size or hash".into()),
+            Some(status_code),
+            AttachmentFailureCategory::InvalidResponse,
+        ));
     }
     if descriptor.size.is_some_and(|size| size != body_len) {
-        return Err(AppError::BlobStore("upload descriptor size did not match blob".into()).into());
+        return Err(UploadFailure::verify(
+            AppError::BlobStore("upload descriptor size did not match blob".into()),
+            Some(status_code),
+            AttachmentFailureCategory::IntegrityMismatch,
+        ));
     }
     if let Some(sha256) = descriptor.sha256.as_deref()
         && sha256.to_ascii_lowercase() != blob_hash_hex
     {
-        return Err(AppError::BlobStore("upload descriptor hash did not match blob".into()).into());
+        return Err(UploadFailure::verify(
+            AppError::BlobStore("upload descriptor hash did not match blob".into()),
+            Some(status_code),
+            AttachmentFailureCategory::IntegrityMismatch,
+        ));
     }
     let url = descriptor
         .url
@@ -1233,30 +1346,58 @@ async fn upload_blossom_body(
             blossom_blob_url_with_extension(server, blob_hash_hex, fallback_extension)
         });
     if url.len() > max_descriptor_url_len {
-        return Err(AppError::BlobStore(format!(
-            "unsafe upload descriptor URL: URL exceeds {max_descriptor_url_len} bytes"
-        ))
-        .into());
+        return Err(UploadFailure::verify(
+            AppError::BlobStore(format!(
+                "unsafe upload descriptor URL: URL exceeds {max_descriptor_url_len} bytes"
+            )),
+            Some(status_code),
+            AttachmentFailureCategory::PolicyBlocked,
+        ));
     }
-    let parsed_url = Url::parse(&url)
-        .map_err(|_| AppError::BlobStore("upload descriptor URL is invalid".into()))?;
-    validate_blossom_redirect_host(&upload_url, &parsed_url)
-        .map_err(|err| AppError::BlobStore(format!("unsafe upload descriptor host: {err}")))?;
+    let parsed_url = Url::parse(&url).map_err(|_| {
+        UploadFailure::verify(
+            AppError::BlobStore("upload descriptor URL is invalid".into()),
+            Some(status_code),
+            AttachmentFailureCategory::InvalidResponse,
+        )
+    })?;
+    validate_blossom_redirect_host(&upload_url, &parsed_url).map_err(|err| {
+        UploadFailure::verify(
+            AppError::BlobStore(format!("unsafe upload descriptor host: {err}")),
+            Some(status_code),
+            AttachmentFailureCategory::PolicyBlocked,
+        )
+    })?;
     validate_blossom_fetch_url_with_max_len(
         &parsed_url,
         transport.allow_loopback_http,
         max_descriptor_url_len,
     )
-    .map_err(|err| AppError::BlobStore(format!("unsafe upload descriptor URL: {err}")))?;
+    .map_err(|err| {
+        UploadFailure::verify(
+            AppError::BlobStore(format!("unsafe upload descriptor URL: {err}")),
+            Some(status_code),
+            AttachmentFailureCategory::PolicyBlocked,
+        )
+    })?;
     let content_hash = blossom_content_hash_from_url(&url).ok_or_else(|| {
-        AppError::BlobStore("upload descriptor URL did not include blob hash".into())
+        UploadFailure::verify(
+            AppError::BlobStore("upload descriptor URL did not include blob hash".into()),
+            Some(status_code),
+            AttachmentFailureCategory::InvalidResponse,
+        )
     })?;
     if content_hash != blob_hash_hex {
-        return Err(
-            AppError::BlobStore("upload descriptor URL hash did not match blob".into()).into(),
-        );
+        return Err(UploadFailure::verify(
+            AppError::BlobStore("upload descriptor URL hash did not match blob".into()),
+            Some(status_code),
+            AttachmentFailureCategory::IntegrityMismatch,
+        ));
     }
-    Ok(url)
+    Ok(BlossomUploadSuccess {
+        url,
+        status: status_code,
+    })
 }
 
 /// Deletes the blob `blob_hash_hex` from `server` (BUD-02 `DELETE
@@ -1383,7 +1524,8 @@ pub(crate) async fn upload_ratchet_tree_blob(
         ratchet_tree_upload_timeout(len),
         RATCHET_TREE_MAX_LOCATOR_VALUE_LEN,
     )
-    .await?;
+    .await?
+    .url;
     let locator = cgka_traits::RatchetTreeLocator::canonical_blossom_v1(server, blob_sha256)
         .map_err(|err| AppError::BlobStore(err.to_owned()))?;
     if descriptor_url != locator.value
@@ -1646,6 +1788,7 @@ pub(crate) async fn fetch_blossom_file_with_transport(
     .await
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "file-backed resumable Blossom download carries transport, sink, hash, limits, control, resume, and optional trusted-origin redirect constraint"
@@ -1660,14 +1803,51 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
     observation: Arc<super::attachment_resume::AttachmentResume>,
     trusted_origins: Option<&[String]>,
 ) -> Result<super::file_transfer::DownloadedCiphertext, AttachmentDownloadFailure> {
+    fetch_blossom_file_with_transport_and_origins_and_observation(
+        url,
+        transport,
+        directory,
+        expected_hash,
+        max_bytes,
+        control,
+        observation,
+        trusted_origins,
+        None,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "file-backed resumable Blossom download carries transport, sink, hash, limits, control, resume, optional trusted-origin redirect constraint, and optional audit observation"
+)]
+pub(crate) async fn fetch_blossom_file_with_transport_and_origins_and_observation(
+    url: &str,
+    transport: &BlossomHttpTransport,
+    directory: &std::path::Path,
+    expected_hash: [u8; 32],
+    max_bytes: u64,
+    control: Arc<super::file_transfer::MediaFileTransferControl>,
+    observation: Arc<super::attachment_resume::AttachmentResume>,
+    trusted_origins: Option<&[String]>,
+    audit_observation: Option<&DownloadObservationHandle>,
+) -> Result<super::file_transfer::DownloadedCiphertext, AttachmentDownloadFailure> {
     use super::file_transfer::{CiphertextSource, DownloadedCiphertext, PrivateMediaFile};
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
     const CHECKPOINT: usize = storage_sqlite::ATTACHMENT_CHECKPOINT_BYTES;
-    let mut current = Url::parse(url)
-        .map_err(|_| AppError::InvalidEncryptedMedia("media URL is invalid".into()))?;
-    validate_blossom_fetch_url(&current, transport.allow_loopback_http)
-        .map_err(|_| AppError::UnsafeMediaFetch("unsafe Blossom file URL".into()))?;
+    let mut current = Url::parse(url).map_err(|_| {
+        record_download_failure_category(audit_observation, AttachmentFailureCategory::Validation);
+        AppError::InvalidEncryptedMedia("media URL is invalid".into())
+    })?;
+    record_download_endpoint(audit_observation, current.as_str());
+    validate_blossom_fetch_url(&current, transport.allow_loopback_http).map_err(|_| {
+        record_download_failure_category(
+            audit_observation,
+            AttachmentFailureCategory::PolicyBlocked,
+        );
+        AppError::UnsafeMediaFetch("unsafe Blossom file URL".into())
+    })?;
     let deadline = tokio::time::Instant::now() + transport.transfer_timeout;
     let mut restarted_range = false;
     let mut redirects = 0;
@@ -1700,9 +1880,28 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
         let startup_deadline =
             deadline.min(tokio::time::Instant::now() + transport.candidate_startup_timeout);
         let client = tokio::select! {
-            result = tokio::time::timeout_at(startup_deadline, transport.client_for_url(&current)) =>
-                result.map_err(|_| AppError::BlobStore("file download startup timed out".into()))??,
-            () = control.cancelled() => return Err(AttachmentDownloadFailure::Stop(AppError::InvalidEncryptedMedia("media transfer cancelled".into()))),
+            result = tokio::time::timeout_at(startup_deadline, transport.client_for_url(&current)) => {
+                match result {
+                    Ok(Ok(client)) => client,
+                    Ok(Err(err)) => {
+                        let cat = if matches!(err, AppError::UnsafeMediaFetch(_)) {
+                            AttachmentFailureCategory::PolicyBlocked
+                        } else {
+                            AttachmentFailureCategory::Dns
+                        };
+                        record_download_failure_category(audit_observation, cat);
+                        return Err(err.into());
+                    }
+                    Err(_) => {
+                        record_download_failure_category(audit_observation, AttachmentFailureCategory::Timeout);
+                        return Err(AppError::BlobStore("file download startup timed out".into()).into());
+                    }
+                }
+            }
+            () = control.cancelled() => {
+                record_download_failure_category(audit_observation, AttachmentFailureCategory::Cancelled);
+                return Err(AttachmentDownloadFailure::Stop(AppError::InvalidEncryptedMedia("media transfer cancelled".into())));
+            }
         };
         let mut request = client
             .get(current.clone())
@@ -1716,13 +1915,35 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
         let response = tokio::select! {
             result = tokio::time::timeout_at(startup_deadline,
                 request.send()) => {
-                result.map_err(|_| AppError::BlobStore("file download timed out".into()))?
-                    .map_err(reqwest_blob_error)?
+                match result {
+                    Ok(Ok(resp)) => resp,
+                    Ok(Err(err)) => {
+                        let cat = if err.is_timeout() {
+                            AttachmentFailureCategory::Timeout
+                        } else {
+                            AttachmentFailureCategory::Connect
+                        };
+                        record_download_failure_category(audit_observation, cat);
+                        return Err(reqwest_blob_error(err).into());
+                    }
+                    Err(_) => {
+                        record_download_failure_category(audit_observation, AttachmentFailureCategory::Timeout);
+                        return Err(AppError::BlobStore("file download timed out".into()).into());
+                    }
+                }
             }
-            () = control.cancelled() => return Err(AttachmentDownloadFailure::Stop(AppError::InvalidEncryptedMedia("media transfer cancelled".into()))),
+            () = control.cancelled() => {
+                record_download_failure_category(audit_observation, AttachmentFailureCategory::Cancelled);
+                return Err(AttachmentDownloadFailure::Stop(AppError::InvalidEncryptedMedia("media transfer cancelled".into())));
+            }
         };
+        record_download_http_status(audit_observation, response.status().as_u16());
         if response.status().is_redirection() {
             if redirects >= BLOSSOM_REDIRECT_LIMIT {
+                record_download_failure_category(
+                    audit_observation,
+                    AttachmentFailureCategory::Redirect,
+                );
                 return Err(AttachmentDownloadFailure::Stop(AppError::BlobStore(
                     "file redirect limit exceeded".into(),
                 )));
@@ -1731,20 +1952,41 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| AppError::BlobStore("file redirect Location unavailable".into()))?;
-            let next = current
-                .join(location)
-                .map_err(|_| AppError::BlobStore("invalid file redirect".into()))?;
-            validate_blossom_redirect_target(&current, &next, transport.allow_loopback_http)?;
+                .ok_or_else(|| {
+                    record_download_failure_category(
+                        audit_observation,
+                        AttachmentFailureCategory::Redirect,
+                    );
+                    AppError::BlobStore("file redirect Location unavailable".into())
+                })?;
+            let next = current.join(location).map_err(|_| {
+                record_download_failure_category(
+                    audit_observation,
+                    AttachmentFailureCategory::Redirect,
+                );
+                AppError::BlobStore("invalid file redirect".into())
+            })?;
+            validate_blossom_redirect_target(&current, &next, transport.allow_loopback_http)
+                .inspect_err(|err| {
+                    record_download_failure_category(
+                        audit_observation,
+                        classify_download_error(err),
+                    );
+                })?;
             if let Some(origins) = trusted_origins
                 && !storage_sqlite::url_matches_trusted_origins(next.as_str(), origins)
             {
+                record_download_failure_category(
+                    audit_observation,
+                    AttachmentFailureCategory::PolicyBlocked,
+                );
                 return Err(AttachmentDownloadFailure::Stop(AppError::UnsafeMediaFetch(
                     "attachment redirect target is outside trusted deployment origins".into(),
                 )));
             }
             redirects += 1;
             current = next;
+            clear_download_attempt_outcome(audit_observation);
             continue;
         }
         let partial_response = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
@@ -1753,6 +1995,10 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
             .get(reqwest::header::CONTENT_ENCODING)
             .is_some_and(|value| value.as_bytes() != b"identity")
         {
+            record_download_failure_category(
+                audit_observation,
+                AttachmentFailureCategory::InvalidResponse,
+            );
             return Err(AttachmentDownloadFailure::Stop(AppError::BlobStore(
                 "encoded file response cannot be resumed".into(),
             )));
@@ -1761,12 +2007,17 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
             && prefix.is_some()
             && !restarted_range
         {
+            clear_download_attempt_outcome(audit_observation);
             observation.clear(Some(&current)).await?;
             restarted_range = true;
             continue;
         }
         if response.status() != reqwest::StatusCode::OK && !partial_response {
             let status = response.status();
+            record_download_failure_category(
+                audit_observation,
+                classify_http_status_failure(status.as_u16()),
+            );
             let error =
                 AppError::BlobStore(format!("file download returned HTTP {}", status.as_u16()));
             return Err(if status == reqwest::StatusCode::NOT_FOUND {
@@ -1781,6 +2032,10 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
         let etag = super::attachment_resume::strong_etag(response.headers());
         if partial_response {
             let Some(identity) = prefix.as_ref().map(|part| &part.identity) else {
+                record_download_failure_category(
+                    audit_observation,
+                    AttachmentFailureCategory::InvalidResponse,
+                );
                 return Err(AttachmentDownloadFailure::Stop(AppError::BlobStore(
                     "unexpected file partial response".into(),
                 )));
@@ -1788,17 +2043,30 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
             if !super::attachment_resume::valid_range(&response, prefix_length, identity.total)
                 || etag != Some(identity.etag.as_str())
             {
-                observation.clear(Some(&current)).await?;
                 if !restarted_range {
+                    clear_download_attempt_outcome(audit_observation);
+                    observation.clear(Some(&current)).await?;
                     restarted_range = true;
                     continue;
                 }
+                observation
+                    .clear(Some(&current))
+                    .await
+                    .inspect_err(|_| clear_download_attempt_outcome(audit_observation))?;
+                record_download_failure_category(
+                    audit_observation,
+                    AttachmentFailureCategory::InvalidResponse,
+                );
                 return Err(AttachmentDownloadFailure::Stop(AppError::BlobStore(
                     "invalid file partial response".into(),
                 )));
             }
         }
         let too_large = || {
+            record_download_failure_category(
+                audit_observation,
+                AttachmentFailureCategory::PolicyBlocked,
+            );
             AttachmentDownloadFailure::SizeLimit(
                 AppError::BlobStore("file download exceeds transfer bound".into()),
                 limit,
@@ -1834,7 +2102,10 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
         let (mut hash, mut len) = match prefix {
             Some(part) if partial_response => (part.hash, part.received),
             _ => {
-                observation.clear(Some(&current)).await?;
+                observation
+                    .clear(Some(&current))
+                    .await
+                    .inspect_err(|_| clear_download_attempt_outcome(audit_observation))?;
                 (Sha256::new(), 0)
             }
         };
@@ -1871,11 +2142,30 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
             let chunk = tokio::select! {
                 result = tokio::time::timeout_at(read_deadline, response.chunk()) => {
                     match result {
-                        Ok(result) => result.map_err(|error| AttachmentDownloadFailure::from(reqwest_blob_error(error))),
-                        Err(_) => Err(AppError::BlobStore("file download stalled".into()).into()),
+                        Ok(Ok(chunk)) => Ok(chunk),
+                        Ok(Err(error)) => {
+                            record_download_failure_category(
+                                audit_observation,
+                                super::audit::classify_reqwest_error(&error),
+                            );
+                            Err(AttachmentDownloadFailure::from(reqwest_blob_error(error)))
+                        }
+                        Err(_) => {
+                            record_download_failure_category(
+                                audit_observation,
+                                AttachmentFailureCategory::Timeout,
+                            );
+                            Err(AppError::BlobStore("file download stalled".into()).into())
+                        }
                     }
                 }
-                () = control.cancelled() => return Err(AttachmentDownloadFailure::Stop(AppError::InvalidEncryptedMedia("media transfer cancelled".into()))),
+                () = control.cancelled() => {
+                    record_download_failure_category(
+                        audit_observation,
+                        AttachmentFailureCategory::Cancelled,
+                    );
+                    return Err(AttachmentDownloadFailure::Stop(AppError::InvalidEncryptedMedia("media transfer cancelled".into())));
+                }
             };
             let chunk = match chunk {
                 Ok(chunk) => chunk,
@@ -1885,7 +2175,14 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
                     {
                         observation
                             .save(identity.clone(), saved as usize, pending)
-                            .await?;
+                            .await
+                            .inspect_err(|save_err| {
+                                clear_download_attempt_outcome(audit_observation);
+                                record_download_failure_category(
+                                    audit_observation,
+                                    classify_download_failure(save_err, None),
+                                );
+                            })?;
                     }
                     return Err(error);
                 }
@@ -1899,7 +2196,14 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
                 .filter(|length| *length <= limit)
                 .ok_or_else(too_large)?;
             if total.is_some_and(|total| len > total) {
-                observation.clear(Some(&current)).await?;
+                observation
+                    .clear(Some(&current))
+                    .await
+                    .inspect_err(|_| clear_download_attempt_outcome(audit_observation))?;
+                record_download_failure_category(
+                    audit_observation,
+                    AttachmentFailureCategory::InvalidResponse,
+                );
                 return Err(AttachmentDownloadFailure::Stop(AppError::BlobStore(
                     "file response exceeds size bound".into(),
                 )));
@@ -1923,10 +2227,15 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
             if let Some((_, writer)) = staged.as_mut() {
                 for part in chunk.chunks(super::file_transfer::FILE_TRANSFER_BUFFER_BYTES) {
                     control.check()?;
-                    writer
-                        .write_all(part)
-                        .await
-                        .map_err(|_| AppError::BlobStore("file download staging failed".into()))?;
+                    writer.write_all(part).await.map_err(|err| {
+                        let cat = if err.kind() == std::io::ErrorKind::StorageFull {
+                            AttachmentFailureCategory::StorageFull
+                        } else {
+                            AttachmentFailureCategory::LocalIo
+                        };
+                        record_download_failure_category(audit_observation, cat);
+                        AppError::Io(err)
+                    })?;
                 }
             }
             if let Some(identity) = &identity {
@@ -1936,7 +2245,8 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
                     let checkpoint = std::mem::replace(&mut pending, remainder);
                     observation
                         .save(identity.clone(), saved as usize, checkpoint)
-                        .await?;
+                        .await
+                        .inspect_err(|_| clear_download_attempt_outcome(audit_observation))?;
                     saved += CHECKPOINT as u64;
                 }
             }
@@ -1953,13 +2263,25 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
             {
                 observation
                     .save(identity.clone(), saved as usize, pending)
-                    .await?;
+                    .await
+                    .inspect_err(|_| clear_download_attempt_outcome(audit_observation))?;
             }
+            record_download_failure_category(
+                audit_observation,
+                AttachmentFailureCategory::InvalidResponse,
+            );
             return Err(AppError::BlobStore("file response truncated".into()).into());
         }
         let digest: [u8; 32] = hash.finalize().into();
         if digest != expected_hash {
-            observation.clear(Some(&current)).await?;
+            observation
+                .clear(Some(&current))
+                .await
+                .inspect_err(|_| clear_download_attempt_outcome(audit_observation))?;
+            record_download_failure_category(
+                audit_observation,
+                AttachmentFailureCategory::IntegrityMismatch,
+            );
             let error = AppError::MediaDownloadFailed("media ciphertext hash mismatch".into());
             // A saved prefix can be stale despite valid Range headers. Clear it
             // and permit a fresh durable retry, as the in-memory sink does.
@@ -1971,10 +2293,15 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
         }
         let source = match (staged, identity) {
             (Some((mut file, mut writer)), _) => {
-                writer
-                    .flush()
-                    .await
-                    .map_err(|_| AppError::BlobStore("file download staging failed".into()))?;
+                writer.flush().await.map_err(|err| {
+                    let cat = if err.kind() == std::io::ErrorKind::StorageFull {
+                        AttachmentFailureCategory::StorageFull
+                    } else {
+                        AttachmentFailureCategory::LocalIo
+                    };
+                    record_download_failure_category(audit_observation, cat);
+                    AppError::Io(err)
+                })?;
                 drop(writer);
                 file.len = len;
                 file.digest = digest;
@@ -1984,9 +2311,17 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
                 // The tail completes the checkpoint, so verification and
                 // publication read every byte from the wire file.
                 if !pending.is_empty() {
-                    observation.save(identity, saved as usize, pending).await?;
+                    observation
+                        .save(identity, saved as usize, pending)
+                        .await
+                        .inspect_err(|_| clear_download_attempt_outcome(audit_observation))?;
                 }
-                CiphertextSource::Wire(observation.completed_wire(&current, len).await?)
+                CiphertextSource::Wire(
+                    observation
+                        .completed_wire(&current, len)
+                        .await
+                        .inspect_err(|_| clear_download_attempt_outcome(audit_observation))?,
+                )
             }
             (None, None) => unreachable!("a body without a validator always stages"),
         };
@@ -2050,13 +2385,33 @@ pub(super) async fn fetch_blossom_blob_classified_until_with_origins(
     deadline: tokio::time::Instant,
     trusted_origins: Option<Vec<String>>,
 ) -> Result<FetchedBlob, AttachmentDownloadFailure> {
-    fetch_blossom_blob_bounded_classified_with_origins(
+    fetch_blossom_blob_classified_until_with_origins_and_observation(
+        url,
+        transport,
+        telemetry,
+        deadline,
+        trusted_origins,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn fetch_blossom_blob_classified_until_with_origins_and_observation(
+    url: &str,
+    transport: &BlossomHttpTransport,
+    telemetry: Option<&PerformanceRecorder>,
+    deadline: tokio::time::Instant,
+    trusted_origins: Option<Vec<String>>,
+    audit_observation: Option<&DownloadObservationHandle>,
+) -> Result<FetchedBlob, AttachmentDownloadFailure> {
+    fetch_blossom_blob_bounded_classified_with_origins_and_observation(
         url,
         transport,
         telemetry,
         deadline,
         transport.download_limit,
         trusted_origins,
+        audit_observation,
     )
     .await
 }
@@ -2069,13 +2424,46 @@ pub(super) async fn fetch_blossom_blob_bounded_classified_with_origins(
     max_bytes: u64,
     trusted_origins: Option<Vec<String>>,
 ) -> Result<FetchedBlob, AttachmentDownloadFailure> {
-    let current = Url::parse(url)
-        .map_err(|_| AppError::InvalidEncryptedMedia("media URL is invalid".into()))?;
-    validate_blossom_fetch_url(&current, transport.allow_loopback_http)
-        .map_err(|err| AppError::UnsafeMediaFetch(format!("unsafe Blossom URL: {err}")))?;
+    fetch_blossom_blob_bounded_classified_with_origins_and_observation(
+        url,
+        transport,
+        telemetry,
+        deadline,
+        max_bytes,
+        trusted_origins,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn fetch_blossom_blob_bounded_classified_with_origins_and_observation(
+    url: &str,
+    transport: &BlossomHttpTransport,
+    telemetry: Option<&PerformanceRecorder>,
+    deadline: tokio::time::Instant,
+    max_bytes: u64,
+    trusted_origins: Option<Vec<String>>,
+    audit_observation: Option<&DownloadObservationHandle>,
+) -> Result<FetchedBlob, AttachmentDownloadFailure> {
+    let current = Url::parse(url).map_err(|_| {
+        record_download_failure_category(audit_observation, AttachmentFailureCategory::Validation);
+        AppError::InvalidEncryptedMedia("media URL is invalid".into())
+    })?;
+    record_download_endpoint(audit_observation, current.as_str());
+    validate_blossom_fetch_url(&current, transport.allow_loopback_http).map_err(|err| {
+        record_download_failure_category(
+            audit_observation,
+            AttachmentFailureCategory::PolicyBlocked,
+        );
+        AppError::UnsafeMediaFetch(format!("unsafe Blossom URL: {err}"))
+    })?;
     if let Some(origins) = trusted_origins.as_deref()
         && !storage_sqlite::url_matches_trusted_origins(current.as_str(), origins)
     {
+        record_download_failure_category(
+            audit_observation,
+            AttachmentFailureCategory::PolicyBlocked,
+        );
         return Err(AttachmentDownloadFailure::Stop(AppError::UnsafeMediaFetch(
             "attachment URL is outside trusted deployment origins".into(),
         )));
@@ -2087,6 +2475,7 @@ pub(super) async fn fetch_blossom_blob_bounded_classified_with_origins(
         Some(transport.candidate_startup_timeout),
         telemetry,
         transport.resume.as_ref(),
+        audit_observation,
         move |url| {
             let transport = transport.clone();
             async move { transport.client_for_url(&url).await }
@@ -2283,6 +2672,7 @@ where
         startup_timeout,
         telemetry,
         None,
+        None,
         client_for_url,
         redirect_target,
     )
@@ -2296,12 +2686,22 @@ fn download_phase_result<T, E>(
     telemetry: Option<&PerformanceRecorder>,
     operation: AppPerformanceOperation,
     started: PerformanceTimer,
+    audit_observation: Option<&DownloadObservationHandle>,
 ) -> Result<Result<T, E>, AttachmentDownloadFailure> {
     let result = match result {
-        Ok(Err(NetworkPollError::Revoked(error))) => return Err(error),
+        Ok(Err(NetworkPollError::Revoked(error))) => {
+            record_download_failure_category(
+                audit_observation,
+                classify_download_failure(&error, None),
+            );
+            return Err(error);
+        }
         Ok(Err(NetworkPollError::Operation(error))) => Ok(Err(error)),
         Ok(Ok(value)) => Ok(Ok(value)),
-        Err(_) => Err(AppError::BlobStore("request timed out".into()).into()),
+        Err(_) => {
+            record_download_failure_category(audit_observation, AttachmentFailureCategory::Timeout);
+            Err(AppError::BlobStore("request timed out".into()).into())
+        }
     };
     record_download_phase(telemetry, operation, started, matches!(result, Ok(Ok(_))));
     result
@@ -2309,7 +2709,7 @@ fn download_phase_result<T, E>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "redirect state, limits, deadline and client factory are separate loop inputs"
+    reason = "shared resumable fetch loop takes URL, bounds, timing, telemetry, resume handle, audit observation, client factory, and redirect validator"
 )]
 async fn fetch_http_resumable<C, CFut, R>(
     mut current: Url,
@@ -2318,6 +2718,7 @@ async fn fetch_http_resumable<C, CFut, R>(
     startup_timeout: Option<Duration>,
     telemetry: Option<&PerformanceRecorder>,
     resume: Option<&Arc<super::attachment_resume::AttachmentResume>>,
+    audit_observation: Option<&DownloadObservationHandle>,
     mut client_for_url: C,
     mut redirect_target: R,
 ) -> Result<FetchedBlob, AttachmentDownloadFailure>
@@ -2399,12 +2800,21 @@ where
             telemetry,
             AppPerformanceOperation::MediaDownloadHostSetup,
             host_setup_started,
+            audit_observation,
         )?
-        .map_err(|error| match error {
-            AppError::UnsafeMediaFetch(detail) if redirects > 0 => AppError::BlobStore(format!(
-                "redirect target refused by destination policy after a permitted request: {detail}"
-            )),
-            other => other,
+        .map_err(|error| {
+            let cat = if matches!(error, AppError::UnsafeMediaFetch(_)) {
+                AttachmentFailureCategory::PolicyBlocked
+            } else {
+                AttachmentFailureCategory::Dns
+            };
+            record_download_failure_category(audit_observation, cat);
+            match error {
+                AppError::UnsafeMediaFetch(detail) if redirects > 0 => AppError::BlobStore(format!(
+                    "redirect target refused by destination policy after a permitted request: {detail}"
+                )),
+                other => other,
+            }
         })?;
         let (remaining, operation_remaining) = time_left()?;
         let mut request = client.get(current.clone()).timeout(remaining);
@@ -2428,24 +2838,34 @@ where
             telemetry,
             AppPerformanceOperation::MediaDownloadResponseHeaders,
             response_headers_started,
+            audit_observation,
         )? {
             Ok(response) => response,
             Err(error) => {
                 if error.is_connect() && !retried {
                     retried = true;
+                    clear_download_attempt_outcome(audit_observation);
                     tokio::time::sleep_until(
                         (tokio::time::Instant::now() + BLOSSOM_RETRY_BACKOFF).min(retry_deadline),
                     )
                     .await;
                     continue;
                 }
+                let cat = if error.is_timeout() {
+                    AttachmentFailureCategory::Timeout
+                } else {
+                    AttachmentFailureCategory::Connect
+                };
+                record_download_failure_category(audit_observation, cat);
                 return Err(reqwest_blob_error(error).into());
             }
         };
         let status = response.status();
+        record_download_http_status(audit_observation, status.as_u16());
         let content_type = response_content_type(&response);
         if status.is_server_error() && !retried {
             retried = true;
+            clear_download_attempt_outcome(audit_observation);
             drop(response);
             tokio::time::sleep_until(
                 (tokio::time::Instant::now() + BLOSSOM_RETRY_BACKOFF).min(retry_deadline),
@@ -2463,6 +2883,7 @@ where
                     || (status == reqwest::StatusCode::PARTIAL_CONTENT && changed))
                 && !restarted_range
             {
+                clear_download_attempt_outcome(audit_observation);
                 context.clear(Some(&current)).await?;
                 restarted_range = true;
                 continue;
@@ -2477,11 +2898,16 @@ where
                 })
             {
                 if partial.is_some() && !restarted_range {
+                    clear_download_attempt_outcome(audit_observation);
                     context.clear(Some(&current)).await?;
                     restarted_range = true;
                     continue;
                 }
                 let _ = context.clear(Some(&current)).await;
+                record_download_failure_category(
+                    audit_observation,
+                    AttachmentFailureCategory::InvalidResponse,
+                );
                 return Err(AttachmentDownloadFailure::Stop(AppError::BlobStore(
                     "invalid partial response".into(),
                 )));
@@ -2491,6 +2917,10 @@ where
                     && status != reqwest::StatusCode::PARTIAL_CONTENT
                 {
                     let _ = context.clear(Some(&current)).await;
+                    record_download_failure_category(
+                        audit_observation,
+                        AttachmentFailureCategory::InvalidResponse,
+                    );
                     return Err(AttachmentDownloadFailure::Stop(AppError::BlobStore(
                         "unexpected media response".into(),
                     )));
@@ -2516,8 +2946,15 @@ where
                     retry_deadline,
                     context,
                     prefix,
+                    audit_observation,
                 )
                 .await;
+                if let Err(ref error) = result {
+                    super::audit::record_download_failure_category_if_unset(
+                        audit_observation,
+                        classify_download_failure(error, None),
+                    );
+                }
                 if matches!(
                     result,
                     Err(AttachmentDownloadFailure::Stop(_)
@@ -2534,14 +2971,21 @@ where
             }
         }
         if status.is_success() {
-            return read_limited_blossom_body_until(
+            let result = read_limited_blossom_body_until(
                 response,
                 max_body_bytes,
                 Some(retry_deadline),
                 telemetry,
+                audit_observation,
             )
-            .await
-            .map(|bytes| FetchedBlob {
+            .await;
+            if let Err(ref error) = result {
+                super::audit::record_download_failure_category_if_unset(
+                    audit_observation,
+                    classify_download_failure(error, None),
+                );
+            }
+            return result.map(|bytes| FetchedBlob {
                 bytes,
                 response_url: current,
                 resumed: false,
@@ -2549,6 +2993,10 @@ where
             });
         }
         if !status.is_redirection() {
+            record_download_failure_category(
+                audit_observation,
+                classify_http_status_failure(status.as_u16()),
+            );
             let error = AppError::BlobStore(format!("download returned HTTP {}", status.as_u16()));
             // A content-addressed blob the server reports absent or gone will
             // not reappear at this locator; other statuses may be transient.
@@ -2560,6 +3008,10 @@ where
         }
 
         if redirects >= BLOSSOM_REDIRECT_LIMIT {
+            record_download_failure_category(
+                audit_observation,
+                AttachmentFailureCategory::Redirect,
+            );
             return Err(AppError::BlobStore(format!(
                 "media redirect chain exceeded {BLOSSOM_REDIRECT_LIMIT} hops"
             ))
@@ -2569,12 +3021,25 @@ where
             .headers()
             .get(reqwest::header::LOCATION)
             .ok_or_else(|| {
+                record_download_failure_category(
+                    audit_observation,
+                    AttachmentFailureCategory::Redirect,
+                );
                 AppError::BlobStore("redirect response did not include Location".into())
             })?
             .to_str()
-            .map_err(|_| AppError::BlobStore("redirect Location header is invalid".into()))?;
+            .map_err(|_| {
+                record_download_failure_category(
+                    audit_observation,
+                    AttachmentFailureCategory::Redirect,
+                );
+                AppError::BlobStore("redirect Location header is invalid".into())
+            })?;
         // A retryable redirect failure does not invalidate the saved representation.
-        current = redirect_target(&current, location)?;
+        current = redirect_target(&current, location).inspect_err(|err| {
+            record_download_failure_category(audit_observation, classify_download_error(err));
+        })?;
+        clear_download_attempt_outcome(audit_observation);
         redirects += 1;
     }
 }
@@ -3015,7 +3480,7 @@ pub(crate) async fn read_limited_blossom_body(
     response: reqwest::Response,
     max_bytes: u64,
 ) -> Result<Vec<u8>, AppError> {
-    read_limited_blossom_body_until(response, max_bytes, None, None)
+    read_limited_blossom_body_until(response, max_bytes, None, None, None)
         .await
         .map_err(AttachmentDownloadFailure::into_error)
 }
@@ -3039,10 +3504,15 @@ async fn read_limited_blossom_body_until(
     max_bytes: u64,
     first_byte_deadline: Option<tokio::time::Instant>,
     telemetry: Option<&PerformanceRecorder>,
+    audit_observation: Option<&DownloadObservationHandle>,
 ) -> Result<Vec<u8>, AttachmentDownloadFailure> {
     if let Some(content_length) = response.content_length()
         && content_length > max_bytes
     {
+        record_download_failure_category(
+            audit_observation,
+            AttachmentFailureCategory::PolicyBlocked,
+        );
         return Err(AttachmentDownloadFailure::Stop(AppError::BlobStore(
             format!("download exceeds {max_bytes} bytes"),
         )));
@@ -3063,14 +3533,38 @@ async fn read_limited_blossom_body_until(
                     first_byte_started,
                     false,
                 );
+                record_download_failure_category(
+                    audit_observation,
+                    AttachmentFailureCategory::Timeout,
+                );
                 return Err(AppError::BlobStore("request timed out".into()).into());
             }
             tokio::time::timeout(remaining, response.chunk())
                 .await
-                .map_err(|_| AppError::BlobStore("request timed out".into()))
-                .and_then(|result| result.map_err(reqwest_blob_error))
+                .map_err(|_| {
+                    record_download_failure_category(
+                        audit_observation,
+                        AttachmentFailureCategory::Timeout,
+                    );
+                    AppError::BlobStore("request timed out".into())
+                })
+                .and_then(|result| {
+                    result.map_err(|err| {
+                        record_download_failure_category(
+                            audit_observation,
+                            super::audit::classify_reqwest_error(&err),
+                        );
+                        reqwest_blob_error(err)
+                    })
+                })
         } else {
-            response.chunk().await.map_err(reqwest_blob_error)
+            response.chunk().await.map_err(|err| {
+                record_download_failure_category(
+                    audit_observation,
+                    super::audit::classify_reqwest_error(&err),
+                );
+                reqwest_blob_error(err)
+            })
         };
         let next = match next_result {
             Ok(next) => next,
@@ -3927,12 +4421,399 @@ mod tests {
             ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN,
         )
         .await
-        .unwrap_err();
+        .err()
+        .expect("upload should time out");
         assert!(
             half_an_answer.is_finished(),
             "the deadline must end while the answer is read"
         );
         let error = AppError::from(failure);
         assert!(matches!(error, AppError::MediaUploadTimedOut), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn broken_mid_upload_send_is_connect_and_stream_read_error_is_local_io() {
+        use crate::media::tests::read_headers;
+        use futures::StreamExt;
+        use sha2::{Digest, Sha256};
+        use tokio::io::AsyncReadExt;
+
+        // 1. Server accepts PUT, reads headers + a small prefix of the body,
+        //    and closes the socket before the body finishes.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let drop_mid_body = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(&mut socket);
+            let _headers = read_headers(&mut reader).await;
+            let mut prefix = [0u8; 16];
+            let _ = reader.read(&mut prefix).await;
+            drop(socket);
+        });
+
+        let payload = vec![0x5au8; 512 * 1024];
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        let control =
+            std::sync::Arc::<crate::media::file_transfer::MediaFileTransferControl>::default();
+        let step = control.begin(
+            crate::media::file_transfer::MediaFileTransferPhase::Uploading,
+            payload.len() as u64,
+            1,
+        );
+        let failure = upload_blossom_file(
+            &server,
+            &FileUploadBody::from_bytes(Bytes::from(payload), digest),
+            &nostr::prelude::Keys::generate(),
+            &BlossomHttpTransport::new(true),
+            control,
+            step,
+            UploadRules::Bytes,
+        )
+        .await
+        .err()
+        .expect("mid-body socket drop must fail upload");
+        drop_mid_body.await.unwrap();
+        assert_eq!(
+            failure.category,
+            AttachmentFailureCategory::Connect,
+            "broken mid-upload send must classify as connect"
+        );
+
+        // 2. Body stream yields an I/O error mid-upload -> LocalIo (non-transient).
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server2 = format!("http://{}", listener2.local_addr().unwrap());
+        let drain_server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener2.accept().await {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = socket.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+        });
+        let failing_body = FileUploadBody {
+            len: 64 * 1024,
+            digest: [0x11u8; 32],
+            open: Box::new(|| {
+                let chunks: Vec<std::io::Result<Vec<u8>>> = vec![
+                    Ok(vec![0xabu8; 4096]),
+                    Err(std::io::Error::other("simulated staged read failure")),
+                ];
+                Ok(futures::stream::iter(chunks).boxed())
+            }),
+        };
+        let control2 =
+            std::sync::Arc::<crate::media::file_transfer::MediaFileTransferControl>::default();
+        let step2 = control2.begin(
+            crate::media::file_transfer::MediaFileTransferPhase::Uploading,
+            failing_body.len,
+            1,
+        );
+        let io_failure = upload_blossom_file(
+            &server2,
+            &failing_body,
+            &nostr::prelude::Keys::generate(),
+            &BlossomHttpTransport::new(true),
+            control2,
+            step2,
+            UploadRules::File,
+        )
+        .await
+        .err()
+        .expect("body stream I/O error must fail upload");
+        drain_server.abort();
+        assert_eq!(
+            io_failure.category,
+            AttachmentFailureCategory::LocalIo,
+            "staged file stream read error must classify as local_io"
+        );
+        assert!(
+            !io_failure.transient,
+            "staged file stream read error must be non-transient"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn broken_download_send_before_headers_is_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/{}",
+            listener.local_addr().unwrap(),
+            "aa".repeat(32)
+        );
+        let drop_server = tokio::spawn(async move {
+            // Serve up to 2 attempts (initial + connect retry) by immediately
+            // closing the accepted socket before sending response headers.
+            for _ in 0..2 {
+                if let Ok((socket, _)) = listener.accept().await {
+                    drop(socket);
+                }
+            }
+        });
+        let obs = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::media::audit::AttachmentEndpointOutcome::default(),
+        ));
+        let transport = BlossomHttpTransport::new(true);
+        let parsed = Url::parse(&url).unwrap();
+        let res = fetch_http_resumable(
+            parsed,
+            1024,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+            Some(&obs),
+            |target| {
+                let transport = transport.clone();
+                async move { transport.client_for_url(&target).await }
+            },
+            |_, _| Err(AppError::BlobStore("unexpected redirect".into())),
+        )
+        .await;
+        drop_server.abort();
+        assert!(res.is_err());
+        let snap = crate::media::audit::snapshot_download_observation(Some(&obs));
+        assert_eq!(
+            snap.failure_category,
+            Some(AttachmentFailureCategory::Connect),
+            "broken download send before headers must classify as connect"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn broken_mid_body_download_reset_is_connect() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/{}",
+            listener.local_addr().unwrap(),
+            "bb".repeat(32)
+        );
+        let reset_server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = socket.read(&mut req).await;
+                // Send 200 OK claiming 65536 bytes, send only 64 bytes, then
+                // force a TCP RST (`SO_LINGER = 0`) so the client hits a real
+                // mid-body socket error inside `response.chunk()`.
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = socket.write_all(&[0x5au8; 64]).await;
+                let _ = socket.flush().await;
+                let _ = socket.set_zero_linger();
+                drop(socket);
+            }
+        });
+        let obs = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::media::audit::AttachmentEndpointOutcome::default(),
+        ));
+        let transport = BlossomHttpTransport::new(true);
+        let parsed = Url::parse(&url).unwrap();
+        let res = fetch_http_resumable(
+            parsed,
+            128 * 1024,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+            Some(&obs),
+            |target| {
+                let transport = transport.clone();
+                async move { transport.client_for_url(&target).await }
+            },
+            |_, _| Err(AppError::BlobStore("unexpected redirect".into())),
+        )
+        .await;
+        reset_server.await.unwrap();
+        assert!(res.is_err());
+        let snap = crate::media::audit::snapshot_download_observation(Some(&obs));
+        assert_eq!(
+            snap.failure_category,
+            Some(AttachmentFailureCategory::Connect),
+            "mid-body TCP reset on interactive download must classify as connect: {snap:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn checkpoint_cleanup_failure_after_416_clears_stale_http_status() {
+        use crate::media::attachment_resume::{AttachmentResume, write_checkpoint};
+        use sha2::{Digest as _, Sha256};
+        use storage_sqlite::{
+            AttachmentPartialIdentity, StoredAccountGroup, StoredAccountState, StoredAppEvent,
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let storage = app.account_storage("alice").unwrap();
+        let media = app.account_media_store("alice", &storage).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let digest = "cc".repeat(32);
+        let url = format!("http://{}/{digest}", listener.local_addr().unwrap());
+        let group_hex = "aa".repeat(32);
+        let msg_hex = "11".repeat(32);
+        let src_hex = "22".repeat(32);
+        let app_storage = storage.app_storage();
+        app_storage
+            .save_account_projection_state(
+                &StoredAccountState {
+                    label: "alice".into(),
+                    groups: vec![StoredAccountGroup {
+                        group_id_hex: group_hex.clone(),
+                        endpoint: String::new(),
+                        profile_name: String::new(),
+                        profile_description: String::new(),
+                        image_hash_hex: String::new(),
+                        image_key_hex: String::new(),
+                        image_nonce_hex: String::new(),
+                        image_upload_key_hex: String::new(),
+                        image_media_type: None,
+                        admin_keys_hex: String::new(),
+                        archived: false,
+                        pending_confirmation: false,
+                        member_count: None,
+                        direct_member_ids_hex: None,
+                        presentation_member_ids_hex: None,
+                        welcomer_account_id_hex: None,
+                        via_welcome_message_id_hex: None,
+                        nostr_routing_last_epoch: 0,
+                        prior_nostr_routes: vec![],
+                        self_membership: Default::default(),
+                        reinitialized: false,
+                        components: vec![],
+                    }],
+                    ..Default::default()
+                },
+                100,
+                300,
+            )
+            .unwrap();
+        app_storage
+            .record_app_event(&StoredAppEvent {
+                group_id_hex: group_hex.clone(),
+                message_id_hex: msg_hex.clone(),
+                source_message_id_hex: Some(src_hex.clone()),
+                source_epoch: Some(1),
+                direction: "received".into(),
+                sender: "33".repeat(32),
+                plaintext: String::new(),
+                kind: 9,
+                tags: vec![vec![
+                    "imeta".into(),
+                    "v 2".into(),
+                    format!("locator blossom-v1 {url}"),
+                    format!("x {digest}"),
+                    format!("ox {}", "dd".repeat(32)),
+                    format!("n {}", "44".repeat(12)),
+                    "m application/octet-stream".into(),
+                    "filename clip.bin".into(),
+                    "size 1024".into(),
+                ]],
+                recorded_at: 10,
+                received_at: 10,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+        let entry = app_storage
+            .attachment_history_page(&group_hex, 10, None)
+            .unwrap()
+            .entries
+            .remove(0);
+        let now = crate::unix_now_seconds();
+        let storage_sqlite::AttachmentDemand::Requested(asset) = app_storage
+            .request_attachment_acquisition(&group_hex, &entry, [0; 32], now)
+            .unwrap()
+        else {
+            panic!("expected attachment demand");
+        };
+        let job = app_storage
+            .claim_attachment_acquisition(&asset, now, now + 1200)
+            .unwrap()
+            .expect("claim attachment job");
+
+        let ciphertext_digest = [0x22u8; 32];
+        let identity = AttachmentPartialIdentity {
+            ciphertext_digest,
+            locator_digest: Sha256::digest(url.as_bytes()).into(),
+            etag: "\"v1\"".into(),
+            total: 1024,
+        };
+        assert!(write_checkpoint(&app_storage, &media, &job, &identity, 0, &[0x11u8; 64]).unwrap());
+
+        let media_for_server = media.clone();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = socket.read(&mut req).await;
+                // Close the media store after `load_prefix` already sent the
+                // Range request so `resume.clear()` after HTTP 416 fails.
+                media_for_server.close();
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let obs = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::media::audit::AttachmentEndpointOutcome::default(),
+        ));
+        let transport = BlossomHttpTransport::new(true);
+        let parsed = Url::parse(&url).unwrap();
+        let resume = std::sync::Arc::new(AttachmentResume {
+            storage: storage.clone(),
+            job,
+            ciphertext_digest,
+            media,
+            directory: dir.path().to_path_buf(),
+            policy: crate::runtime::attachment_controls::default_policy(
+                &crate::MarmotAppConfig::white_noise(),
+            ),
+            automatic: false,
+            explicit_permission: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            permission: None,
+            finishing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            updates: None,
+            tasks: crate::runtime::account_worker::WorkerTaskScope::default(),
+        });
+        let Err(err) = fetch_http_resumable(
+            parsed,
+            2048,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
+            None,
+            Some(&resume),
+            Some(&obs),
+            |target| {
+                let transport = transport.clone();
+                async move { transport.client_for_url(&target).await }
+            },
+            |_, _| Err(AppError::BlobStore("unexpected redirect".into())),
+        )
+        .await
+        else {
+            panic!("failing 416 checkpoint cleanup must fail");
+        };
+        server_task.await.unwrap();
+        let snap = crate::media::audit::snapshot_download_observation(Some(&obs));
+        assert_eq!(
+            snap.http_status, None,
+            "checkpoint cleanup failure after 416 must clear stale 416 http_status: {snap:?}"
+        );
+        assert_eq!(
+            crate::media::audit::classify_download_failure(&err, snap.effective_failure_category()),
+            AttachmentFailureCategory::LocalIo,
+            "checkpoint cleanup failure after 416 must classify as local_io"
+        );
     }
 }

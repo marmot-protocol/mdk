@@ -1060,6 +1060,23 @@ fn sample_v5_only_kinds() -> Vec<AuditEventKind> {
             missing_own_count: Some(2),
             outcome_reason: Some(SiblingRecoveryReason::ForkLocalOwnMessages),
         },
+        AuditEventKind::AttachmentUploadOutcome {
+            endpoint_url: Some("https://blossom.example/".into()),
+            stage: AttachmentUploadStage::Http,
+            outcome: AttachmentUploadStatus::Failed,
+            failure_category: Some(AttachmentFailureCategory::ServerError),
+            http_status_class: Some(HttpStatusClass::Status5xx),
+            byte_size_bucket: AttachmentByteSizeBucket::From1To4Mib,
+            duration_ms: 412,
+        },
+        AuditEventKind::AttachmentDownloadOutcome {
+            endpoint_url: Some("https://blossom.example/".into()),
+            outcome: AttachmentDownloadStatus::RetryableFailure,
+            failure_category: Some(AttachmentFailureCategory::RateLimited),
+            http_status_class: Some(HttpStatusClass::Status4xx),
+            retry_count: 2,
+            duration_ms: 195,
+        },
         AuditEventKind::TransportCursorAdvanced {
             trigger: TransportCursorTrigger::LivePromotion,
             cursor_before_secs: Some(1_700_000_000),
@@ -2039,7 +2056,7 @@ fn v5_recorder_covers_every_existing_operational_kind_with_strict_typed_rows() {
             assert!(uncovered.insert(tag, fields).is_none());
         }
     }
-    assert_eq!(expected[2..].iter().collect::<BTreeSet<_>>().len(), 58);
+    assert_eq!(expected[2..].iter().collect::<BTreeSet<_>>().len(), 60);
     uncovered
         .get_mut("ingest_entry")
         .unwrap()
@@ -2087,6 +2104,7 @@ fn v5_recorder_covers_every_existing_operational_kind_with_strict_typed_rows() {
         assert_eq!(value["producer"]["mdk_revision"], serde_json::Value::Null);
         assert!(value["seq"].as_str().unwrap().parse::<u64>().unwrap() > 0);
         assert!(!line.contains("wss://"));
+        assert!(!line.contains("https://"));
         assert!(!line.contains("unknown group"));
     }
     uncovered.retain(|_, fields| !fields.is_empty());

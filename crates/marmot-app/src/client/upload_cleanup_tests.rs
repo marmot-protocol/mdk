@@ -1240,7 +1240,12 @@ async fn a_re_upload_dropped_before_its_first_poll_cancels_the_host_transfer() {
         .await
         .unwrap();
     let reupload = client
-        .prepare_reupload_after_epoch_change(&mut finish, &result, true)
+        .prepare_reupload_after_epoch_change(
+            &mut finish,
+            &result,
+            true,
+            client.audit.clone().into(),
+        )
         .unwrap()
         .expect("the commit overtook the upload");
     assert!(!control.is_cancelled());
@@ -1314,7 +1319,12 @@ async fn an_upload_whose_group_was_quarantined_is_not_uploaded_again() {
     assert_eq!(client.quarantined_groups().len(), 1);
     assert!(
         client
-            .prepare_reupload_after_epoch_change(&mut upload.finish, &upload.result, true)
+            .prepare_reupload_after_epoch_change(
+                &mut upload.finish,
+                &upload.result,
+                true,
+                client.audit.clone().into(),
+            )
             .unwrap()
             .is_none(),
         "a quarantined group gets no re-upload"
@@ -1342,7 +1352,12 @@ async fn an_upload_whose_group_awaits_hydration_is_uploaded_again() {
     );
     assert!(
         client
-            .prepare_reupload_after_epoch_change(&mut upload.finish, &upload.result, true)
+            .prepare_reupload_after_epoch_change(
+                &mut upload.finish,
+                &upload.result,
+                true,
+                client.audit.clone().into(),
+            )
             .unwrap()
             .is_some(),
         "the hydrated group's upload goes again"
@@ -3106,7 +3121,12 @@ async fn a_key_rotation_waits_for_an_upload_in_flight() {
     let (result, uploads) = boxed(|| http.run()).await.unwrap();
     assert!(
         client
-            .prepare_reupload_after_epoch_change(&mut finish, &result, true)
+            .prepare_reupload_after_epoch_change(
+                &mut finish,
+                &result,
+                true,
+                client.audit.clone().into(),
+            )
             .unwrap()
             .is_none(),
         "nothing overtook the upload"

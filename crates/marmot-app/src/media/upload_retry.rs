@@ -7,8 +7,10 @@
 
 use std::time::Duration;
 
+use super::audit::{classify_http_status_failure, classify_upload_error};
 use super::upload_error_summary;
 use crate::AppError;
+use marmot_forensics::{AttachmentFailureCategory, AttachmentUploadStage};
 
 /// Pause before each extra pass. Together they outlast a short signal loss.
 const UPLOAD_RETRY_DELAYS: [Duration; 3] = [
@@ -29,19 +31,71 @@ pub(crate) struct UploadFailure {
     /// server answered that it is busy or broken. A refusal, a rejected host
     /// and an answer that does not describe the body are final. So is a time
     /// limit, so that a stalled server does not multiply the wait.
-    transient: bool,
+    pub(super) transient: bool,
+    pub(super) stage: AttachmentUploadStage,
+    pub(super) status: Option<u16>,
+    pub(super) category: AttachmentFailureCategory,
 }
 
 impl UploadFailure {
     /// A connection that failed or broke, unless it ran into a time limit.
+    #[cfg(test)]
     pub(super) fn connection(error: AppError) -> Self {
+        let (_, category) = classify_upload_error(&error);
         Self {
             transient: !matches!(error, AppError::MediaUploadTimedOut),
+            stage: AttachmentUploadStage::Http,
+            status: None,
+            category,
+            error,
+        }
+    }
+
+    pub(super) fn auth(
+        error: AppError,
+        transient: bool,
+        category: AttachmentFailureCategory,
+    ) -> Self {
+        Self {
+            transient,
+            stage: AttachmentUploadStage::Auth,
+            status: None,
+            category,
+            error,
+        }
+    }
+
+    pub(super) fn http(
+        error: AppError,
+        transient: bool,
+        status: Option<u16>,
+        category: AttachmentFailureCategory,
+    ) -> Self {
+        Self {
+            transient,
+            stage: AttachmentUploadStage::Http,
+            status,
+            category,
+            error,
+        }
+    }
+
+    pub(super) fn verify(
+        error: AppError,
+        status: Option<u16>,
+        category: AttachmentFailureCategory,
+    ) -> Self {
+        Self {
+            transient: false,
+            stage: AttachmentUploadStage::Verify,
+            status,
+            category,
             error,
         }
     }
 
     pub(super) fn from_status(status: reqwest::StatusCode, error: AppError) -> Self {
+        let code = status.as_u16();
         Self {
             error,
             transient: status.is_server_error()
@@ -51,15 +105,22 @@ impl UploadFailure {
                         | reqwest::StatusCode::TOO_EARLY
                         | reqwest::StatusCode::TOO_MANY_REQUESTS
                 ),
+            stage: AttachmentUploadStage::Http,
+            status: Some(code),
+            category: classify_http_status_failure(code),
         }
     }
 }
 
 impl From<AppError> for UploadFailure {
     fn from(error: AppError) -> Self {
+        let (stage, category) = classify_upload_error(&error);
         Self {
             error,
             transient: false,
+            stage,
+            status: None,
+            category,
         }
     }
 }

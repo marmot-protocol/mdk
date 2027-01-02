@@ -457,10 +457,27 @@ impl AppClient {
     /// shutdown signal. Writes the stop row, then closes the file for every
     /// clone of the recorder, so nothing that outlives the worker can append
     /// to it. Dropping a client on another path never emits stop; its file
-    /// closes when the client, which holds every clone, is dropped.
+    /// closes when the client and the worker's `MediaAuditSink` (which
+    /// disables on `MediaHttpContext::drop`) drop their recorder clones.
     pub(crate) fn finish_audit_recording(&self) {
         self.audit
             .finish(marmot_forensics::v5::RecordingStopReason::CleanRuntimeShutdown);
+    }
+
+    /// Close this client's audit recorder without writing a stop row, swapping
+    /// every clone (including any off-worker media tasks that outlive this
+    /// client across a reconnect) to `NoopRecorder` so the old file handle is
+    /// closed before a replacement client opens the log and no surviving clone
+    /// can write concurrently or past a later opt-out.
+    ///
+    /// Returns `true` if the closed recorder was actively recording v5 rows.
+    pub(crate) fn close_audit_recording(&self) -> bool {
+        let slot = self.app.audit_recorder_slot(&self.state.label);
+        let mut registration = slot.lock().unwrap_or_else(|p| p.into_inner());
+        let was_v5 = self.audit.records_v5();
+        self.audit.swap(Box::new(marmot_forensics::NoopRecorder));
+        *registration = None;
+        was_v5
     }
 
     /// Rotate the live forensic recorder iff it is the one appending to

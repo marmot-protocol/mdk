@@ -388,7 +388,7 @@ pub(super) fn spawn_http_response(response: Vec<u8>) -> String {
     spawn_http_responses(vec![response])
 }
 
-pub(super) async fn read_headers(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> String {
+pub(crate) async fn read_headers(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> String {
     use tokio::io::AsyncBufReadExt;
     let mut headers = String::new();
     while !headers.ends_with("\r\n\r\n") {
@@ -400,7 +400,7 @@ pub(super) async fn read_headers(reader: &mut (impl tokio::io::AsyncBufRead + Un
     headers
 }
 
-pub(super) async fn read_upload_body(
+pub(crate) async fn read_upload_body(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     headers: &str,
 ) -> Vec<u8> {
@@ -5795,6 +5795,7 @@ async fn fetch_encrypted_media_blob_distinguishes_trusted_404_from_410_and_integ
         &allowed,
         &transport,
         None,
+        None,
     )
     .await
     .unwrap_err();
@@ -5819,6 +5820,7 @@ async fn fetch_encrypted_media_blob_distinguishes_trusted_404_from_410_and_integ
         false,
         &allowed,
         &transport,
+        None,
         None,
     )
     .await
@@ -5851,6 +5853,7 @@ async fn fetch_encrypted_media_blob_distinguishes_trusted_404_from_410_and_integ
         &allowed,
         &transport,
         None,
+        None,
     )
     .await
     .unwrap_err();
@@ -5865,4 +5868,396 @@ async fn fetch_encrypted_media_blob_distinguishes_trusted_404_from_410_and_integ
         "trusted integrity mismatch must report missing_on_trusted = false, got {err_corrupt:?}"
     );
     server_corrupt.abort();
+}
+
+pub(super) fn open_test_v5_recorder(
+    dir: &tempfile::TempDir,
+) -> (std::path::PathBuf, marmot_forensics::SharedRecorder) {
+    let path = dir.path().join("audit-v5.jsonl");
+    let recorder = marmot_forensics::JsonlRecorder::open_v5_with_account_ref(
+        &path,
+        "11".repeat(16),
+        Some("22".repeat(16)),
+        marmot_forensics::v5::Producer {
+            mdk_revision: None,
+            build_profile: marmot_forensics::v5::BuildProfile::Debug,
+            platform: marmot_forensics::v5::Platform::Other,
+            host_build: None,
+        },
+    )
+    .unwrap();
+    (
+        path,
+        marmot_forensics::SharedRecorder::new(Box::new(recorder)),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_and_download_v5_audit_outcomes_omit_urls_filenames_and_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let (audit_path, recorder) = open_test_v5_recorder(&dir);
+    let group_hex = "ab".repeat(16);
+    let audit = super::audit::AttachmentAuditRecorder::new(recorder.clone(), group_hex)
+        .expect("v5 recorder must enable attachment audit");
+
+    assert!(
+        super::audit::AttachmentAuditRecorder::new(
+            marmot_forensics::SharedRecorder::disabled(),
+            "ab".repeat(16),
+        )
+        .is_none(),
+        "disabled NoopRecorder must produce no attachment audit recorder"
+    );
+
+    let failing_server = spawn_http_response(http_status_response(500, "Internal Server Error"));
+    let succeeding_server = spawn_http_response(http_json_response("{}"));
+    let endpoints = [
+        blossom_endpoint(failing_server.clone()),
+        blossom_endpoint(succeeding_server.clone()),
+    ];
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret_filename = "confidential-audit-evidence.png";
+    let secret_plaintext = b"TOP-SECRET-PLAINTEXT-PAYLOAD-4093".to_vec();
+    let request = MediaUploadRequest {
+        message_tags: Vec::new(),
+        attachments: vec![MediaUploadAttachmentRequest {
+            file_name: secret_filename.to_owned(),
+            media_type: "image/png".to_owned(),
+            plaintext: secret_plaintext.clone(),
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send: false,
+        blossom_server: None,
+    };
+
+    let transport = BlossomHttpTransport::new(true);
+    let (uploaded, _mirrors) = upload_encrypted_media_with_audit(
+        request,
+        42,
+        &media_secret(),
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V2,
+            default_endpoints: &endpoints,
+            mirror_trusted_endpoints: &[],
+            allowed_locator_kinds: &allowed,
+            allow_loopback_http: true,
+        },
+        &transport,
+        Some(&audit),
+    )
+    .await
+    .expect("fallback server should accept upload");
+    assert_eq!(uploaded.attachments.len(), 1);
+
+    // Pre-upload validation failure at encrypt stage.
+    let empty_req = MediaUploadRequest {
+        message_tags: Vec::new(),
+        attachments: vec![MediaUploadAttachmentRequest {
+            file_name: secret_filename.to_owned(),
+            media_type: "image/png".to_owned(),
+            plaintext: Vec::new(),
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send: false,
+        blossom_server: None,
+    };
+    let err = upload_encrypted_media_with_audit(
+        empty_req,
+        42,
+        &media_secret(),
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V2,
+            default_endpoints: &endpoints,
+            mirror_trusted_endpoints: &[],
+            allowed_locator_kinds: &allowed,
+            allow_loopback_http: true,
+        },
+        &transport,
+        Some(&audit),
+    )
+    .await
+    .err()
+    .expect("empty upload must fail");
+    assert!(matches!(err, AppError::InvalidEncryptedMedia(_)));
+
+    // Observed download failure against a 404 server.
+    let missing_server = spawn_http_response(http_not_found_response());
+    let obs = super::audit::new_download_observation(&recorder)
+        .expect("v5 recorder must create download observation");
+    let mut reference = uploaded.attachments[0].reference.clone();
+    reference.locators = vec![MediaLocator {
+        kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+        value: blossom::blossom_blob_url(&missing_server, &reference.ciphertext_sha256),
+    }];
+    let dl_err = download_encrypted_media_classified_with_policy_and_observation(
+        reference,
+        MediaKey::EpochSecret(&media_secret()),
+        &[],
+        &[],
+        true,
+        &allowed,
+        &transport,
+        None,
+        Some(&obs),
+    )
+    .await
+    .unwrap_err();
+    let snap = super::audit::snapshot_download_observation(Some(&obs));
+    let category =
+        super::audit::classify_download_failure(&dl_err, snap.effective_failure_category());
+    audit.record_download(
+        snap.endpoint_url,
+        marmot_forensics::AttachmentDownloadStatus::TerminalFailure,
+        Some(category),
+        snap.http_status,
+        0,
+        15,
+    );
+
+    let raw_log = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(!raw_log.contains("http://"));
+    assert!(!raw_log.contains(secret_filename));
+    assert!(!raw_log.contains("image/png"));
+    assert!(!raw_log.contains("TOP-SECRET-PLAINTEXT-PAYLOAD-4093"));
+    assert!(!raw_log.contains(&hex::encode(media_secret())));
+    assert!(!raw_log.contains("endpoint_url"));
+
+    let mut upload_rows = Vec::new();
+    let mut download_rows = Vec::new();
+    for line in raw_log.lines() {
+        let parsed = marmot_forensics::v5::Record::from_json(line.as_bytes()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        match value["event"]["type"].as_str() {
+            Some("attachment_upload_outcome") => upload_rows.push((parsed, value)),
+            Some("attachment_download_outcome") => download_rows.push((parsed, value)),
+            _ => {}
+        }
+    }
+
+    assert_eq!(upload_rows.len(), 3);
+    let expected_failing_ref = marmot_forensics::v5::EndpointRef::from_normalized_url(
+        &super::audit::normalized_blossom_endpoint_url(&failing_server).unwrap(),
+    )
+    .unwrap();
+    let expected_succeeding_ref = marmot_forensics::v5::EndpointRef::from_normalized_url(
+        &super::audit::normalized_blossom_endpoint_url(&succeeding_server).unwrap(),
+    )
+    .unwrap();
+    let expected_missing_ref = marmot_forensics::v5::EndpointRef::from_normalized_url(
+        &super::audit::normalized_blossom_endpoint_url(&missing_server).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(upload_rows[0].1["event"]["stage"], "http");
+    assert_eq!(upload_rows[0].1["event"]["outcome"], "failed");
+    assert_eq!(
+        upload_rows[0].1["event"]["failure_category"],
+        "server_error"
+    );
+    assert_eq!(upload_rows[0].1["event"]["http_status_class"], "5xx");
+    assert_eq!(
+        upload_rows[0].1["event"]["endpoint_ref"],
+        expected_failing_ref.as_str()
+    );
+    assert_eq!(
+        upload_rows[0].1["event"]["byte_size_bucket"],
+        "under_64_kib"
+    );
+
+    assert_eq!(upload_rows[1].1["event"]["stage"], "verify");
+    assert_eq!(upload_rows[1].1["event"]["outcome"], "succeeded");
+    assert_eq!(upload_rows[1].1["event"]["http_status_class"], "2xx");
+    assert!(upload_rows[1].1["event"].get("failure_category").is_none());
+    assert_eq!(
+        upload_rows[1].1["event"]["endpoint_ref"],
+        expected_succeeding_ref.as_str()
+    );
+
+    assert_eq!(upload_rows[2].1["event"]["stage"], "encrypt");
+    assert_eq!(upload_rows[2].1["event"]["outcome"], "failed");
+    assert_eq!(upload_rows[2].1["event"]["failure_category"], "validation");
+    assert!(upload_rows[2].1["event"].get("endpoint_ref").is_none());
+    assert!(upload_rows[2].1["event"].get("http_status_class").is_none());
+
+    assert_eq!(download_rows.len(), 1);
+    assert_eq!(download_rows[0].1["event"]["outcome"], "terminal_failure");
+    assert_eq!(
+        download_rows[0].1["event"]["failure_category"],
+        "client_rejected"
+    );
+    assert_eq!(download_rows[0].1["event"]["http_status_class"], "4xx");
+    assert_eq!(download_rows[0].1["event"]["retry_count"], 0);
+    assert_eq!(
+        download_rows[0].1["event"]["endpoint_ref"],
+        expected_missing_ref.as_str()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirected_download_preserves_blossom_endpoint_ref_and_retry_clears_stale_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let (audit_path, recorder) = open_test_v5_recorder(&dir);
+    let audit = super::audit::AttachmentAuditRecorder::new(recorder.clone(), "cd".repeat(16))
+        .expect("v5 recorder must enable attachment audit");
+
+    // 1. Upload to Blossom server A, then download via server A redirecting to
+    //    sharded CDN path on server B: upload and download MUST hash to the
+    //    identical `endpoint_ref` for server A with zero hash/shard leakage.
+    let (reference, encrypted_blob) = attachment_worker_fixture(b"redirect-endpoint-identity-4093");
+    let cdn_server = spawn_http_response(http_ok_response(&encrypted_blob));
+    let sharded_cdn_location = format!("{cdn_server}/uploads2/a/b/{}", reference.ciphertext_sha256);
+    let blossom_server = spawn_http_responses(vec![
+        http_json_response("{}"),
+        http_redirect_response(&sharded_cdn_location),
+    ]);
+    let endpoints = [blossom_endpoint(blossom_server.clone())];
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let transport = BlossomHttpTransport::new(true);
+
+    let (_uploaded, _mirrors) = upload_encrypted_media_with_audit(
+        MediaUploadRequest {
+            message_tags: Vec::new(),
+            attachments: vec![MediaUploadAttachmentRequest {
+                file_name: "fixture.bin".to_owned(),
+                media_type: "application/octet-stream".to_owned(),
+                plaintext: b"redirect-endpoint-identity-4093".to_vec(),
+                dim: None,
+                thumbhash: None,
+            }],
+            caption: None,
+            send: false,
+            blossom_server: None,
+        },
+        3,
+        &[7; 32],
+        MediaOperationPolicy {
+            version: EncryptedMediaVersion::V2,
+            default_endpoints: &endpoints,
+            mirror_trusted_endpoints: &[],
+            allowed_locator_kinds: &allowed,
+            allow_loopback_http: true,
+        },
+        &transport,
+        Some(&audit),
+    )
+    .await
+    .expect("upload to blossom_server succeeds");
+
+    let mut redirect_reference = reference.clone();
+    redirect_reference.locators = vec![MediaLocator {
+        kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+        value: format!(
+            "{blossom_server}/blobs/{}/download",
+            reference.ciphertext_sha256
+        ),
+    }];
+    let obs = super::audit::new_download_observation(&recorder).unwrap();
+    let downloaded = download_encrypted_media_classified_with_policy_and_observation(
+        redirect_reference,
+        MediaKey::EpochSecret(&[7; 32]),
+        &[],
+        &[],
+        true,
+        &allowed,
+        &transport,
+        None,
+        Some(&obs),
+    )
+    .await
+    .expect("redirected download succeeds");
+    assert_eq!(downloaded.plaintext, b"redirect-endpoint-identity-4093");
+
+    let snap = super::audit::snapshot_download_observation(Some(&obs));
+    audit.record_download(
+        snap.endpoint_url,
+        marmot_forensics::AttachmentDownloadStatus::Completed,
+        None,
+        snap.http_status,
+        0,
+        12,
+    );
+
+    let raw = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(!raw.contains(&reference.ciphertext_sha256));
+    assert!(!raw.contains("uploads2"));
+    let rows: Vec<serde_json::Value> = raw
+        .lines()
+        .filter_map(|line| {
+            marmot_forensics::v5::Record::from_json(line.as_bytes()).unwrap();
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            matches!(
+                v["event"]["type"].as_str(),
+                Some("attachment_upload_outcome" | "attachment_download_outcome")
+            )
+            .then_some(v)
+        })
+        .collect();
+    assert_eq!(rows.len(), 2);
+    let expected_blossom_ref = marmot_forensics::v5::EndpointRef::from_normalized_url(
+        &super::audit::normalized_blossom_endpoint_url(&blossom_server).unwrap(),
+    )
+    .unwrap();
+    let unexpected_cdn_ref = marmot_forensics::v5::EndpointRef::from_normalized_url(
+        &super::audit::normalized_blossom_endpoint_url(&cdn_server).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(expected_blossom_ref, unexpected_cdn_ref);
+    assert_eq!(
+        rows[0]["event"]["endpoint_ref"],
+        expected_blossom_ref.as_str()
+    );
+    assert_eq!(
+        rows[1]["event"]["endpoint_ref"],
+        expected_blossom_ref.as_str(),
+        "redirected download must keep the selected Blossom server endpoint_ref"
+    );
+    assert_eq!(rows[1]["event"]["http_status_class"], "2xx");
+
+    // 2. In-place retry after HTTP 503 followed by connection refused must
+    //    clear the stale 5xx status so it never pairs with a connect error.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let flaky_addr = listener.local_addr().unwrap();
+    let flaky_server = format!("http://{flaky_addr}");
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0_u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(&http_status_response(503, "Service Unavailable"));
+        }
+        // Drop listener immediately so the in-place retry gets connection refused.
+        drop(listener);
+    });
+    let mut flaky_reference = reference;
+    flaky_reference.locators = vec![MediaLocator {
+        kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+        value: blossom::blossom_blob_url(&flaky_server, &flaky_reference.ciphertext_sha256),
+    }];
+    let flaky_obs = super::audit::new_download_observation(&recorder).unwrap();
+    let err = download_encrypted_media_classified_with_policy_and_observation(
+        flaky_reference,
+        MediaKey::EpochSecret(&[7; 32]),
+        &[],
+        &[],
+        true,
+        &allowed,
+        &transport,
+        None,
+        Some(&flaky_obs),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AttachmentDownloadFailure::Retry(_)));
+    let flaky_snap = super::audit::snapshot_download_observation(Some(&flaky_obs));
+    assert_eq!(
+        flaky_snap.http_status, None,
+        "in-place retry must clear stale 503 before the second attempt"
+    );
+    assert_eq!(
+        flaky_snap.failure_category,
+        Some(marmot_forensics::AttachmentFailureCategory::Connect)
+    );
 }

@@ -41,8 +41,8 @@ use crate::groups::{
 use crate::ids::{admin_pubkey_from_account_id_hex, admin_pubkey_from_member_id};
 use crate::media::{
     BlossomHttpTransport, EncryptedMediaVersion, MediaOperationPolicy,
-    fetch_group_image_with_transport, prepare_group_image_upload, upload_encrypted_media,
-    upload_group_image, upload_prepared_group_image,
+    fetch_group_image_with_transport, prepare_group_image_upload, upload_group_image,
+    upload_prepared_group_image,
 };
 use crate::messages::{
     AppMessageIntent, build_inner_event, build_inner_event_with_media_reply, encode_inner_event,
@@ -346,6 +346,7 @@ pub(crate) struct EncryptedMediaUploadHttp {
     fallback_policy: storage_sqlite::AttachmentDownloadPolicy,
     tasks: crate::runtime::account_worker::WorkerTaskScope,
     retention_group: GroupId,
+    audit: crate::media::audit::MediaAuditSink,
 }
 
 impl EncryptedMediaUploadHttp {
@@ -354,6 +355,11 @@ impl EncryptedMediaUploadHttp {
         tasks: crate::runtime::account_worker::WorkerTaskScope,
     ) -> Self {
         self.tasks = tasks;
+        self
+    }
+
+    pub(crate) fn with_audit(mut self, audit: crate::media::audit::MediaAuditSink) -> Self {
+        self.audit = audit;
         self
     }
 
@@ -402,6 +408,11 @@ impl EncryptedMediaUploadHttp {
         let source_epoch = self.source_epoch;
         let control = cancel_on_drop.0.clone();
         let staging_cancel = cancel.clone();
+        let audit = crate::media::audit::AttachmentAuditRecorder::new(
+            self.audit.clone(),
+            hex::encode(group.as_slice()),
+        );
+        let started = std::time::Instant::now();
         let outcome = async move {
             let staging = tasks
                 .spawn_blocking(move || {
@@ -422,11 +433,38 @@ impl EncryptedMediaUploadHttp {
                 .await
                 .map_err(|_| AppError::BlockingTask("media staging failed".into()));
             let result = match staging {
-                Ok(Ok(staging)) => self.upload(Arc::new(staging), &mut uploads).await,
-                Ok(Err(error)) | Err(error) => Err(error),
+                Ok(Ok(staging)) => {
+                    self.upload(Arc::new(staging), &mut uploads, audit.as_ref())
+                        .await
+                }
+                Ok(Err(error)) | Err(error) => {
+                    if let Some(audit) = audit.as_ref() {
+                        audit.record_upload_error(
+                            None,
+                            Some(marmot_forensics::AttachmentUploadStage::Encrypt),
+                            &error,
+                            None,
+                            started,
+                        );
+                    }
+                    Err(error)
+                }
             };
             match result.and_then(|result| {
-                control.as_ref().map_or(Ok(()), |control| control.check())?;
+                if let Some(control) = control.as_ref()
+                    && let Err(error) = control.check()
+                {
+                    if let Some(audit) = audit.as_ref() {
+                        audit.record_upload_error(
+                            None,
+                            Some(marmot_forensics::AttachmentUploadStage::Verify),
+                            &error,
+                            result.attachments.first().map(|a| a.encrypted_size_bytes),
+                            started,
+                        );
+                    }
+                    return Err(error);
+                }
                 Ok(result)
             }) {
                 Ok(result) => Ok((result, uploads)),
@@ -447,6 +485,7 @@ impl EncryptedMediaUploadHttp {
         self,
         staging: Arc<crate::media::outgoing::SendStaging>,
         uploads: &mut crate::media::outgoing::OutgoingUploads,
+        audit: Option<&crate::media::audit::AttachmentAuditRecorder>,
     ) -> Result<MediaUploadResult, AppError> {
         let tasks = self.tasks.clone();
         let cancel = tasks.token();
@@ -459,7 +498,22 @@ impl EncryptedMediaUploadHttp {
         };
         let mut result = match self.request {
             crate::media::file_transfer::MediaUploadPayload::Files(sources, control) => {
-                let targets = crate::media::upload_targets(sources.server().clone(), policy)?;
+                let stage_started = std::time::Instant::now();
+                let targets = match crate::media::upload_targets(sources.server().clone(), policy) {
+                    Ok(targets) => targets,
+                    Err(err) => {
+                        if let Some(audit) = audit {
+                            audit.record_upload_error(
+                                None,
+                                Some(marmot_forensics::AttachmentUploadStage::Auth),
+                                &err,
+                                None,
+                                stage_started,
+                            );
+                        }
+                        return Err(err);
+                    }
+                };
                 let (stage, stage_control, version, stage_cancel) = (
                     staging.clone(),
                     control.clone(),
@@ -508,25 +562,60 @@ impl EncryptedMediaUploadHttp {
                     .await
                     .map_err(|_| AppError::BlockingTask("media staging failed".into()))?;
                 uploads.absorb(staged);
-                let (result, mirrors) = crate::media::outgoing::upload_staged(
-                    staging.media(),
-                    sources?,
-                    &targets,
-                    self.source_epoch,
-                    self.media_secret.as_ref(),
-                    policy,
-                    &self.transport,
-                    control.clone(),
-                    crate::media::UploadRules::File,
-                    &tasks,
-                )
-                .await?;
+                let sources = match sources {
+                    Ok(sources) => sources,
+                    Err(err) => {
+                        if let Some(audit) = audit {
+                            audit.record_upload_error(
+                                None,
+                                Some(marmot_forensics::AttachmentUploadStage::Encrypt),
+                                &err,
+                                None,
+                                stage_started,
+                            );
+                        }
+                        return Err(err);
+                    }
+                };
+                let mut upload_fut =
+                    std::pin::pin!(crate::media::outgoing::upload_staged_with_audit(
+                        staging.media(),
+                        sources,
+                        &targets,
+                        self.source_epoch,
+                        self.media_secret.as_ref(),
+                        policy,
+                        &self.transport,
+                        control.clone(),
+                        crate::media::UploadRules::File,
+                        &tasks,
+                        audit,
+                    ));
+                let (result, mirrors) = tokio::select! {
+                    outcome = &mut upload_fut => outcome?,
+                    () = cancel.cancelled() => {
+                        control.cancel();
+                        upload_fut.await?
+                    }
+                };
                 uploads.set_mirror(mirrors.settle(control.clone(), &tasks).await?);
                 control.begin(crate::MediaFileTransferPhase::Finishing, 0, 0);
                 result
             }
             crate::media::file_transfer::MediaUploadPayload::Bytes(mut request) => {
-                crate::media::validate_media_upload_batch(&request.attachments)?;
+                let stage_started = std::time::Instant::now();
+                if let Err(err) = crate::media::validate_media_upload_batch(&request.attachments) {
+                    if let Some(audit) = audit {
+                        audit.record_upload_error(
+                            None,
+                            Some(marmot_forensics::AttachmentUploadStage::Encrypt),
+                            &err,
+                            None,
+                            stage_started,
+                        );
+                    }
+                    return Err(err);
+                }
                 let (stage, stage_cancel) = (staging.clone(), cancel.clone());
                 let (result_tx, result_rx) = tokio::sync::oneshot::channel();
                 let mut reserved = uploads.handoff();
@@ -574,16 +663,55 @@ impl EncryptedMediaUploadHttp {
                     .await
                     .map_err(|_| AppError::BlockingTask("media staging failed".into()))?;
                 uploads.absorb(reserved);
-                staged?;
-                let (result, mirrors) = upload_encrypted_media(
+                if let Err(err) = staged {
+                    if let Some(audit) = audit {
+                        audit.record_upload_error(
+                            None,
+                            Some(marmot_forensics::AttachmentUploadStage::Encrypt),
+                            &err,
+                            None,
+                            stage_started,
+                        );
+                    }
+                    return Err(err);
+                }
+                let bytes_control = Arc::new(crate::MediaFileTransferControl::default());
+                let cancel_control = Arc::clone(&bytes_control);
+                let cancel_token = cancel.clone();
+                let cancel_guard = tokio::spawn(async move {
+                    cancel_token.cancelled().await;
+                    cancel_control.cancel();
+                });
+                let upload_outcome = crate::media::upload_encrypted_media_with_audit_and_control(
                     request,
                     self.source_epoch,
                     self.media_secret.as_ref(),
                     policy,
                     &self.transport,
+                    audit,
+                    Arc::clone(&bytes_control),
                 )
-                .await?;
-                uploads.set_mirror(mirrors.settle(Arc::default(), &tasks).await?);
+                .await;
+                cancel_guard.abort();
+                let (result, mirrors) = match upload_outcome {
+                    Ok(ok) => ok,
+                    Err(_) if cancel.is_cancelled() => return Err(AppError::TransportClosed),
+                    Err(err) => return Err(err),
+                };
+                let mirror_control = Arc::new(crate::MediaFileTransferControl::default());
+                let mirror_cancel_control = Arc::clone(&mirror_control);
+                let mirror_cancel_token = cancel.clone();
+                let mirror_cancel_guard = tokio::spawn(async move {
+                    mirror_cancel_token.cancelled().await;
+                    mirror_cancel_control.cancel();
+                });
+                let settled = mirrors.settle(mirror_control, &tasks).await;
+                mirror_cancel_guard.abort();
+                uploads.set_mirror(match settled {
+                    Ok(mirror) => mirror,
+                    Err(_) if cancel.is_cancelled() => return Err(AppError::TransportClosed),
+                    Err(err) => return Err(err),
+                });
                 result
             }
         };
@@ -596,7 +724,8 @@ impl EncryptedMediaUploadHttp {
         // expired. The message itself has not been sent yet.
         let tokens = uploads.tokens().to_vec();
         let descriptors = result.clone();
-        tasks
+        let bind_started = std::time::Instant::now();
+        let bind_res = tasks
             .spawn_blocking(move || {
                 if cancel.is_cancelled() {
                     return Err(AppError::TransportClosed);
@@ -604,8 +733,22 @@ impl EncryptedMediaUploadHttp {
                 staging.bind(&tokens, &descriptors)
             })
             .await
-            .map_err(|_| AppError::BlockingTask("media staging failed".into()))??;
-        Ok(result)
+            .map_err(|_| AppError::BlockingTask("media staging failed".into()));
+        match bind_res {
+            Ok(Ok(())) => Ok(result),
+            Ok(Err(err)) | Err(err) => {
+                if let Some(audit) = audit {
+                    audit.record_upload_error(
+                        None,
+                        Some(marmot_forensics::AttachmentUploadStage::Verify),
+                        &err,
+                        result.attachments.first().map(|a| a.encrypted_size_bytes),
+                        bind_started,
+                    );
+                }
+                Err(err)
+            }
+        }
     }
 }
 
@@ -676,6 +819,12 @@ pub(crate) struct EncryptedMediaUploadFinish {
     hold: upload_holds::UploadHold,
 }
 
+impl EncryptedMediaUploadFinish {
+    pub(crate) fn group_id(&self) -> &GroupId {
+        &self.group_id
+    }
+}
+
 /// How many times an upload whose group moved to a new epoch while it was on
 /// the network is encrypted and uploaded again before the stale epoch is
 /// reported. Each is a full transfer, so a group that keeps committing faster
@@ -704,6 +853,7 @@ pub(crate) struct StagedReupload {
     control: Option<Arc<crate::MediaFileTransferControl>>,
     /// The first upload's server rules, so a server that took it takes this.
     rules: crate::media::UploadRules,
+    audit: crate::media::audit::MediaAuditSink,
 }
 
 impl StagedReupload {
@@ -740,11 +890,33 @@ impl StagedReupload {
     ) -> Result<(MediaUploadResult, crate::media::outgoing::OutgoingUploads), AppError> {
         // The first ciphertext is not sent, so its copy is no use.
         uploads.set_mirror(None);
+        let audit = crate::media::audit::AttachmentAuditRecorder::new(
+            self.audit.clone(),
+            self.group_id_hex.clone(),
+        );
+        let started = std::time::Instant::now();
         let result = self
-            .upload(previous, &mut uploads, control.clone(), &tasks)
+            .upload(
+                previous,
+                &mut uploads,
+                control.clone(),
+                &tasks,
+                audit.as_ref(),
+            )
             .await
             .and_then(|result| {
-                control.check()?;
+                if let Err(error) = control.check() {
+                    if let Some(audit) = audit.as_ref() {
+                        audit.record_upload_error(
+                            None,
+                            Some(marmot_forensics::AttachmentUploadStage::Verify),
+                            &error,
+                            result.attachments.first().map(|a| a.encrypted_size_bytes),
+                            started,
+                        );
+                    }
+                    return Err(error);
+                }
                 Ok(result)
             });
         // Finished either way: only a drop mid-upload stops the transfer, so a
@@ -765,13 +937,26 @@ impl StagedReupload {
         uploads: &mut crate::media::outgoing::OutgoingUploads,
         control: Arc<crate::MediaFileTransferControl>,
         tasks: &crate::runtime::account_worker::WorkerTaskScope,
+        audit: Option<&crate::media::audit::AttachmentAuditRecorder>,
     ) -> Result<MediaUploadResult, AppError> {
         use crate::media::file_transfer::MEDIA_AEAD_TAG_BYTES;
+        let stage_started = std::time::Instant::now();
+        let payload_bytes = previous.attachments.first().map(|a| a.encrypted_size_bytes);
         let tokens = uploads.tokens().to_vec();
         if tokens.len() != previous.attachments.len() {
-            return Err(AppError::InvalidEncryptedMedia(
+            let err = AppError::InvalidEncryptedMedia(
                 "staged uploads do not match their descriptors".into(),
-            ));
+            );
+            if let Some(audit) = audit {
+                audit.record_upload_error(
+                    None,
+                    Some(marmot_forensics::AttachmentUploadStage::Encrypt),
+                    &err,
+                    payload_bytes,
+                    stage_started,
+                );
+            }
+            return Err(err);
         }
         let policy = MediaOperationPolicy {
             version: self.version,
@@ -780,14 +965,28 @@ impl StagedReupload {
             allowed_locator_kinds: &self.allowed_locator_kinds,
             allow_loopback_http: self.allow_loopback_http,
         };
-        let targets = crate::media::upload_targets(self.server.clone(), policy)?;
+        let targets = match crate::media::upload_targets(self.server.clone(), policy) {
+            Ok(targets) => targets,
+            Err(err) => {
+                if let Some(audit) = audit {
+                    audit.record_upload_error(
+                        None,
+                        Some(marmot_forensics::AttachmentUploadStage::Auth),
+                        &err,
+                        payload_bytes,
+                        stage_started,
+                    );
+                }
+                return Err(err);
+            }
+        };
         let (storage, version, staged_tokens, read_cancel) = (
             self.storage.clone(),
             self.version,
             tokens.clone(),
             tasks.token(),
         );
-        let sources = tasks
+        let sources = match tasks
             .spawn_blocking(move || {
                 if read_cancel.is_cancelled() {
                     return Err(AppError::TransportClosed);
@@ -822,20 +1021,46 @@ impl StagedReupload {
                     .collect::<Result<Vec<_>, AppError>>()
             })
             .await
-            .map_err(|_| AppError::BlockingTask("media staging failed".into()))??;
-        let (mut result, mirrors) = crate::media::outgoing::upload_staged(
-            &self.media,
-            sources,
-            &targets,
-            self.source_epoch,
-            self.media_secret.as_ref(),
-            policy,
-            &self.transport,
-            control.clone(),
-            self.rules,
-            tasks,
-        )
-        .await?;
+            .map_err(|_| AppError::BlockingTask("media staging failed".into()))
+        {
+            Ok(Ok(sources)) => sources,
+            Ok(Err(err)) | Err(err) => {
+                if let Some(audit) = audit {
+                    audit.record_upload_error(
+                        None,
+                        Some(marmot_forensics::AttachmentUploadStage::Encrypt),
+                        &err,
+                        payload_bytes,
+                        stage_started,
+                    );
+                }
+                return Err(err);
+            }
+        };
+        let cancel = tasks.token();
+        let (mut result, mirrors) = {
+            let upload_fut = crate::media::outgoing::upload_staged_with_audit(
+                &self.media,
+                sources,
+                &targets,
+                self.source_epoch,
+                self.media_secret.as_ref(),
+                policy,
+                &self.transport,
+                control.clone(),
+                self.rules,
+                tasks,
+                audit,
+            );
+            tokio::pin!(upload_fut);
+            tokio::select! {
+                outcome = &mut upload_fut => outcome?,
+                () = cancel.cancelled() => {
+                    control.cancel();
+                    upload_fut.await?
+                }
+            }
+        };
         uploads.set_mirror(mirrors.settle(control.clone(), tasks).await?);
         control.begin(crate::MediaFileTransferPhase::Finishing, 0, 0);
         for attachment in &mut result.attachments {
@@ -848,7 +1073,8 @@ impl StagedReupload {
             result.clone(),
             tasks.token(),
         );
-        tasks
+        let rebind_started = std::time::Instant::now();
+        let rebind_res = tasks
             .spawn_blocking(move || {
                 if rebind_cancel.is_cancelled() {
                     return Err(AppError::TransportClosed);
@@ -863,8 +1089,22 @@ impl StagedReupload {
                 Ok::<_, AppError>(())
             })
             .await
-            .map_err(|_| AppError::BlockingTask("media rebind failed".into()))??;
-        Ok(result)
+            .map_err(|_| AppError::BlockingTask("media rebind failed".into()));
+        match rebind_res {
+            Ok(Ok(())) => Ok(result),
+            Ok(Err(err)) | Err(err) => {
+                if let Some(audit) = audit {
+                    audit.record_upload_error(
+                        None,
+                        Some(marmot_forensics::AttachmentUploadStage::Verify),
+                        &err,
+                        result.attachments.first().map(|a| a.encrypted_size_bytes),
+                        rebind_started,
+                    );
+                }
+                Err(err)
+            }
+        }
     }
 }
 
@@ -917,6 +1157,7 @@ pub(crate) struct EncryptedMediaDownloadHttp {
     allow_untrusted_locators: bool,
     allowed_locator_kinds: Vec<String>,
     transport: BlossomHttpTransport,
+    audit_observation: Option<crate::media::audit::DownloadObservationHandle>,
 }
 
 pub(crate) enum AcquiredMediaBody {
@@ -924,14 +1165,23 @@ pub(crate) enum AcquiredMediaBody {
     /// An authenticated ciphertext that publication decrypts into the store.
     File(crate::media::file_transfer::DownloadedFileBody),
     /// Completed without a body: identical content was already retained in
-    /// the media store, or the job no longer needed one.
+    /// the media store.
     Retained,
+    /// The acquisition attempt was superseded (cancelled, removed, completed,
+    /// or reclaimed by another owner) and needs no publication or audit row.
+    Superseded,
 }
 
 impl EncryptedMediaDownloadHttp {
     #[cfg(all(test, feature = "test-policy-overrides"))]
     pub(crate) fn opens_with_imported_key(&self) -> bool {
         matches!(self.key, MediaDownloadKey::File(_))
+    }
+
+    pub(crate) fn audit_observation(
+        &self,
+    ) -> Option<crate::media::audit::DownloadObservationHandle> {
+        self.audit_observation.clone()
     }
 
     pub(crate) async fn run_acquisition(
@@ -945,11 +1195,16 @@ impl EncryptedMediaDownloadHttp {
         let allow_untrusted = self.allow_untrusted_locators;
         let kinds = self.allowed_locator_kinds.clone();
         let transport = self.transport.clone();
+        let audit_observation = self.audit_observation.clone();
         let directory = resume.directory.join("media-staging");
         let result = self.run_classified(resume.clone()).await;
         match result {
             Ok(result) => Ok(AcquiredMediaBody::Memory(result)),
             Err(crate::media::AttachmentDownloadFailure::FileRequired) => {
+                crate::media::audit::replace_download_observation(
+                    audit_observation.as_ref(),
+                    Default::default(),
+                );
                 let control = Arc::new(crate::MediaFileTransferControl::default());
                 struct CancelOnDrop(Arc<crate::MediaFileTransferControl>);
                 impl Drop for CancelOnDrop {
@@ -959,7 +1214,7 @@ impl EncryptedMediaDownloadHttp {
                 }
                 let _cancel = CancelOnDrop(control.clone());
                 resume.phase(0).await?;
-                let file = crate::media::file_transfer::download_file(
+                let file = crate::media::file_transfer::download_file_with_observation(
                     reference,
                     key.as_key(),
                     &trusted_endpoints,
@@ -971,6 +1226,7 @@ impl EncryptedMediaDownloadHttp {
                     crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES,
                     control,
                     Arc::new(resume.clone()),
+                    audit_observation.as_ref(),
                 )
                 .await?;
                 resume
@@ -987,7 +1243,7 @@ impl EncryptedMediaDownloadHttp {
     ) -> Result<MediaDownloadResult, crate::media::AttachmentDownloadFailure> {
         let resume = Arc::new(resume);
         let transport = self.transport.with_resume(resume.clone());
-        let result = crate::media::download_encrypted_media_classified_with_policy(
+        let result = crate::media::download_encrypted_media_classified_with_policy_and_observation(
             self.reference,
             self.key.as_key(),
             &self.trusted_blob_endpoints,
@@ -996,6 +1252,7 @@ impl EncryptedMediaDownloadHttp {
             &self.allowed_locator_kinds,
             &transport,
             None,
+            self.audit_observation.as_ref(),
         )
         .await;
         if matches!(
@@ -1008,13 +1265,14 @@ impl EncryptedMediaDownloadHttp {
         result
     }
 
-    /// Run the prepared fetch and crypto work, optionally recording only the
-    /// reviewed aggregate phase histograms.
-    pub(crate) async fn run(
+    /// Run the prepared fetch and crypto work, preserving the downloader's
+    /// typed retry/policy/terminal failure classification for forensic audit
+    /// recording.
+    pub(crate) async fn run_with_classification(
         self,
         telemetry: Option<PerformanceRecorder>,
-    ) -> Result<MediaDownloadResult, AppError> {
-        crate::media::download_encrypted_media_classified_with_policy(
+    ) -> Result<MediaDownloadResult, crate::media::AttachmentDownloadFailure> {
+        crate::media::download_encrypted_media_classified_with_policy_and_observation(
             self.reference,
             self.key.as_key(),
             &self.trusted_blob_endpoints,
@@ -1023,9 +1281,21 @@ impl EncryptedMediaDownloadHttp {
             &self.allowed_locator_kinds,
             &self.transport,
             telemetry.as_ref(),
+            self.audit_observation.as_ref(),
         )
         .await
-        .map_err(crate::media::AttachmentDownloadFailure::into_error)
+    }
+
+    /// Run the prepared fetch and crypto work, optionally recording only the
+    /// reviewed aggregate phase histograms.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn run(
+        self,
+        telemetry: Option<PerformanceRecorder>,
+    ) -> Result<MediaDownloadResult, AppError> {
+        self.run_with_classification(telemetry)
+            .await
+            .map_err(crate::media::AttachmentDownloadFailure::into_error)
     }
 }
 
@@ -7845,6 +8115,9 @@ impl AppClient {
         group_id: &GroupId,
         request: crate::media::file_transfer::MediaUploadPayload,
     ) -> Result<(EncryptedMediaUploadHttp, EncryptedMediaUploadFinish), AppError> {
+        if let crate::media::file_transfer::MediaUploadPayload::Files(_, ref control) = request {
+            control.check()?;
+        }
         let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_chat_hydrated(group_id)?;
         self.ensure_group_application_messages_allowed(group_id)?;
@@ -7895,6 +8168,10 @@ impl AppClient {
                 fallback_policy,
                 tasks: crate::runtime::account_worker::WorkerTaskScope::new(),
                 retention_group: group_id.clone(),
+                audit: crate::media::audit::MediaAuditSink::live(
+                    self.audit.clone(),
+                    self.app.audit_consent_tracker(),
+                ),
             },
             EncryptedMediaUploadFinish {
                 group_id: group_id.clone(),
@@ -8000,6 +8277,7 @@ impl AppClient {
         finish: &mut EncryptedMediaUploadFinish,
         result: &MediaUploadResult,
         caller_waiting: bool,
+        audit: crate::media::audit::MediaAuditSink,
     ) -> Result<Option<StagedReupload>, AppError> {
         if !caller_waiting && !finish.should_send {
             return Ok(None);
@@ -8078,6 +8356,7 @@ impl AppClient {
             media,
             control: finish.control.clone(),
             rules: finish.rules,
+            audit,
         }))
     }
 
@@ -8333,6 +8612,7 @@ impl AppClient {
                 .blossom_http_transport
                 .clone()
                 .with_download_limit(max_bytes),
+            audit_observation: crate::media::audit::new_download_observation(&self.audit),
         }))
     }
 
@@ -8448,6 +8728,7 @@ impl AppClient {
             allow_untrusted_locators: true,
             allowed_locator_kinds: policy.allowed_locator_kinds,
             transport: self.blossom_http_transport.clone(),
+            audit_observation: crate::media::audit::new_download_observation(&self.audit),
         })
     }
 
@@ -8738,7 +9019,7 @@ impl AppClient {
         Ok(chain)
     }
 
-    fn resolve_existing_group(&self, group_id: &GroupId) -> Result<GroupId, AppError> {
+    pub(crate) fn resolve_existing_group(&self, group_id: &GroupId) -> Result<GroupId, AppError> {
         let group = self.resolve_group_id(group_id)?;
         self.ensure_group(&group)?;
         Ok(group)

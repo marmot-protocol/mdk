@@ -9151,6 +9151,9 @@ impl AccountManager {
                     let unit = WorkerUnitGauge::default();
                     let (commands, command_rx) = WorkerCommands::host_channel(8, unit.clone());
                     let tasks = account_worker::WorkerTaskScope::new();
+                    let media_audit = crate::media::audit::MediaAuditSink::disabled_with_consent(
+                        self.app.audit_consent_tracker(),
+                    );
                     let (read_state_tx, read_state) = read_state_channel();
                     let (relay_checks_tx, relay_checks) = watch::channel(Default::default());
                     let (unlinked_tx, unlinked_rx) = oneshot::channel();
@@ -9173,6 +9176,7 @@ impl AccountManager {
                             read_state: read_state_tx,
                             relay_checks: relay_checks_tx,
                             tasks: tasks.clone(),
+                            media_audit: media_audit.clone(),
                         },
                         command_rx,
                         ready_tx,
@@ -9191,6 +9195,7 @@ impl AccountManager {
                             read_state,
                             relay_checks,
                             tasks,
+                            media_audit,
                         },
                     );
                     ready_receivers.push((account_id, Instant::now(), ready_rx, startup_progress));
@@ -9604,6 +9609,23 @@ impl AccountManager {
         self.worker_lane(account_ref)
             .await
             .map(|lane| lane.commands)
+    }
+
+    pub(super) async fn media_audit_sink(
+        &self,
+        account_id_hex: &str,
+    ) -> Option<crate::media::audit::MediaAuditSink> {
+        let workers = self.workers.lock().await;
+        let worker = workers.get(account_id_hex)?;
+        if worker.ready
+            && !worker.handle.is_finished()
+            && !worker.commands.is_closed()
+            && !self.account_is_tearing_down(account_id_hex)
+        {
+            Some(worker.media_audit.clone())
+        } else {
+            None
+        }
     }
 
     /// The account's worker lane: its commands, with the gauge host reads

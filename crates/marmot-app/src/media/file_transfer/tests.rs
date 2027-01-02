@@ -416,3 +416,81 @@ fn generated_758_mb_streaming_crypto_roundtrip() {
     assert_eq!(decrypted.len, 758_000_000);
     assert_eq!(decrypted.digest, source.digest);
 }
+
+#[test]
+fn file_verification_distinguishes_local_io_from_verified_integrity_mismatch() {
+    struct FailingReader;
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("injected local disk read fault"))
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = fixture(directory.path(), b"local-io-vs-integrity-fixture-4093");
+    let control = MediaFileTransferControl::default();
+    let mut encrypted = encrypted_fixture(&source, directory.path(), &control);
+
+    // 1. Local read failure during verification classifies as `LocalIo`.
+    let read_err = decrypt_file_to_writer(
+        &mut FailingReader,
+        encrypted.len,
+        encrypted.digest,
+        &FIXTURE_KEY,
+        &FIXTURE_NONCE,
+        b"metadata",
+        source.digest,
+        &control,
+        &mut std::io::sink(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        classify_file_verification_error(&read_err),
+        marmot_forensics::AttachmentFailureCategory::LocalIo
+    );
+
+    // 2. Local seek / checkpoint rewind failure classifies as `LocalIo`.
+    assert_eq!(
+        classify_file_verification_error(&AppError::BlobStore(
+            "file checkpoint unavailable".into()
+        )),
+        marmot_forensics::AttachmentFailureCategory::LocalIo
+    );
+    std::fs::remove_file(encrypted.path()).unwrap();
+    let reopen_err = encrypted.reader().unwrap_err();
+    assert_eq!(
+        classify_file_verification_error(&reopen_err),
+        marmot_forensics::AttachmentFailureCategory::LocalIo
+    );
+
+    // 3. Verified AEAD / digest mismatch classifies as `IntegrityMismatch`.
+    let mut corrupt = encrypted_fixture(&source, directory.path(), &control);
+    let mut last = 0u8;
+    corrupt.file.seek(SeekFrom::End(-1)).unwrap();
+    corrupt
+        .file
+        .read_exact(std::slice::from_mut(&mut last))
+        .unwrap();
+    last ^= 0xff;
+    corrupt.file.seek(SeekFrom::End(-1)).unwrap();
+    corrupt.file.write_all(&[last]).unwrap();
+    corrupt.file.flush().unwrap();
+    corrupt.digest = Sha256::digest(bytes(&corrupt)).into();
+    let mismatch_err = decrypt_file_to_writer(
+        &mut corrupt.reader().unwrap(),
+        corrupt.len,
+        corrupt.digest,
+        &FIXTURE_KEY,
+        &FIXTURE_NONCE,
+        b"metadata",
+        source.digest,
+        &control,
+        &mut std::io::sink(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        classify_file_verification_error(&mismatch_err),
+        marmot_forensics::AttachmentFailureCategory::IntegrityMismatch
+    );
+    let _ = &mut encrypted;
+}

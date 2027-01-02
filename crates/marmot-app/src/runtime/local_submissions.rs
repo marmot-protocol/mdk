@@ -335,7 +335,13 @@ impl MarmotAppRuntime {
         client_token: String,
     ) -> Result<(MediaUploadResult, Option<crate::LocalSendAcceptance>), AppError> {
         validate_client_token(&client_token)?;
-        control.check()?;
+        if let Err(err) = control.check() {
+            if let Ok(owner) = self.accounts.resolve(account) {
+                self.record_pre_start_cancelled_upload_audit(&owner, group)
+                    .await;
+            }
+            return Err(err);
+        }
         let submission =
             capture_media_submission(request.send, &request.caption, &mut request.message_tags)?;
         request.send = false;
@@ -347,6 +353,51 @@ impl MarmotAppRuntime {
             client_token,
         )
         .await
+    }
+
+    async fn record_pre_start_cancelled_upload_audit(
+        &self,
+        owner: &AccountSummary,
+        group: &GroupId,
+    ) {
+        let app = self.accounts.app.clone();
+        let label = owner.label.clone();
+        let requested_group = group.clone();
+        let Ok(Some(resolved)) = crate::blocking_app_task(move || {
+            if !app
+                .audit_log_settings()
+                .is_ok_and(|settings| settings.enabled)
+            {
+                return Ok::<_, AppError>(None);
+            }
+            app.resolve_existing_lineage_head_group_id(&label, &requested_group)
+        })
+        .await
+        else {
+            return;
+        };
+        let sink = match self.accounts.media_audit_sink(&owner.account_id_hex).await {
+            Some(sink) => Some(sink),
+            None => {
+                let _ = self.accounts.worker_commands(&owner.label).await;
+                self.accounts.media_audit_sink(&owner.account_id_hex).await
+            }
+        };
+        let Some(sink) = sink else {
+            return;
+        };
+        if let Some(audit) = crate::media::audit::AttachmentAuditRecorder::new(
+            sink,
+            hex::encode(resolved.as_slice()),
+        ) {
+            audit.record_upload_error_with_duration(
+                None,
+                Some(marmot_forensics::AttachmentUploadStage::Http),
+                &media_cancelled(),
+                None,
+                0,
+            );
+        }
     }
 
     async fn upload_with_client_token(
@@ -389,12 +440,22 @@ impl MarmotAppRuntime {
             let _guard = tokio::select! {
                 biased;
                 _ = wait_for_runtime_shutdown(&mut stopping) => return Err(AppError::RuntimeStopping),
-                _ = wait_for_media_cancellation(control.as_deref()) => return Err(media_cancelled()),
+                _ = wait_for_media_cancellation(control.as_deref()) => {
+                    runtime
+                        .record_pre_start_cancelled_upload_audit(&owner, &group)
+                        .await;
+                    return Err(media_cancelled());
+                }
                 guard = gate.lock() => guard,
             };
             runtime.accounts.shared.lifecycle().ensure_running()?;
-            if let Some(control) = &control {
-                control.check()?;
+            if let Some(control) = &control
+                && let Err(err) = control.check()
+            {
+                runtime
+                    .record_pre_start_cancelled_upload_audit(&owner, &group)
+                    .await;
+                return Err(err);
             }
             let owner = runtime.accounts.resolve_original(&owner)?;
             runtime
