@@ -43,6 +43,7 @@ fn policy() -> CanonicalizationPolicy {
 fn state(current_tip_epoch: u64, retained_anchor_epoch: u64) -> CanonicalizationState {
     CanonicalizationState {
         current_tip_epoch,
+        pass_base_epoch: current_tip_epoch,
         retained_anchor_epoch,
         last_convergence_relevant_input_ms: 0,
         seen_message_ids: BTreeSet::new(),
@@ -393,7 +394,7 @@ fn app_message_beyond_mls_past_epoch_limit_is_invalidated() {
         vec![app_message("expired-app", "alice", 2, &["live"], None)],
         vec![branch("live", 1, 8, 0x00)],
     );
-    input.state.current_tip_epoch = 8;
+    input.state = state(8, input.state.retained_anchor_epoch);
 
     let result = canonicalize(input);
 

@@ -619,6 +619,7 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
         &group_id,
         CanonicalizationState {
             current_tip_epoch: 2,
+            pass_base_epoch: 2,
             retained_anchor_epoch: 0,
             last_convergence_relevant_input_ms: 3_000_000 - policy.settlement_quiescence_ms,
             seen_message_ids: BTreeSet::new(),

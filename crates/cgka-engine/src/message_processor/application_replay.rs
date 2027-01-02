@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use super::{AdvanceConvergenceStatus, DeferredPeelExecution};
 use crate::engine::Engine;
 use crate::openmls_projection::{
-    OpenMlsContentKind, OpenMlsProjectionError, OpenMlsReplayObservation, ReplayProfilePolicy,
+    OpenMlsContentKind, OpenMlsProjectionError, OpenMlsReplayObservation,
     RetainedAnchorApplicationSource, attach_late_application_source_for_epoch,
     process_current_openmls_application, project_mls_message, retained_anchor_application_source,
 };
@@ -216,12 +216,12 @@ impl<S: StorageProvider> Engine<S> {
         if messages.is_empty() {
             return Ok(AdvanceConvergenceStatus::Settled);
         }
-        let tip = self.live_group_record(group_id)?.epoch.0;
+        let group = self.live_group_record(group_id)?;
+        let tip = group.epoch.0;
+        let high_water_tip =
+            crate::openmls_projection::high_water_tip(self.storage.as_ref(), &group)?.0;
         let policy = self.convergence_policy.clone();
-        let profile = ReplayProfilePolicy {
-            reject_legacy_group_additions: self.new_protocol_profile
-                == cgka_traits::group::ProtocolProfile::Current,
-        };
+        let profile = self.replay_profile_policy();
         let mut late_sources: BTreeMap<u64, Option<RetainedAnchorApplicationSource>> =
             BTreeMap::new();
         for (index, message) in messages.into_iter().enumerate() {
@@ -233,14 +233,17 @@ impl<S: StorageProvider> Engine<S> {
                 .map_err(replay_error)?
                 .source_epoch
                 .expect("selected application has an epoch");
-            let horizon_reason =
-                if source_epoch < tip.saturating_sub(policy.convergence.max_rewind_commits) {
-                    Some(AppMessageInvalidationReason::BeyondAnchor)
-                } else if tip.saturating_sub(source_epoch) > policy.app_message_past_epoch_limit {
-                    Some(AppMessageInvalidationReason::BeyondAppRetention)
-                } else {
-                    None
-                };
+            let horizon_reason = if source_epoch
+                < high_water_tip.saturating_sub(policy.convergence.max_rewind_commits)
+            {
+                Some(AppMessageInvalidationReason::BeyondAnchor)
+            } else if high_water_tip.saturating_sub(source_epoch)
+                > policy.app_message_past_epoch_limit
+            {
+                Some(AppMessageInvalidationReason::BeyondAppRetention)
+            } else {
+                None
+            };
             // Ratchet consumption, authenticated-late metadata lookup,
             // disposition, and durable app output share one commit. Only rows
             // whose authenticated observation still lacks source-epoch metadata

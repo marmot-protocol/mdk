@@ -357,10 +357,9 @@ impl<S: StorageProvider> Engine<S> {
         {
             return Ok(None);
         }
-        let tip = self.convergence_tip_epoch(group_id)?;
         let policy = self.convergence_policy.clone();
         let now = self.convergence_now();
-        let (pass, opened) = self.load_or_open_convergence_pass(group_id, tip, &policy, now)?;
+        let (pass, opened) = self.load_or_open_convergence_pass(group_id, &policy, now)?;
         if opened {
             crate::test_crash_hooks::pause_if_requested("convergence-pass-collecting-durable");
         }
@@ -460,7 +459,7 @@ impl<S: StorageProvider> Engine<S> {
             group_id,
             marmot_forensics::AuditEventKind::ConvergenceRunState {
                 phase: ConvergencePhase::Waiting,
-                current_tip_epoch: Some(pass.base_epoch.0),
+                current_tip_epoch: self.epoch_manager.epoch(group_id).map(|epoch| epoch.0),
                 retained_anchor_horizon: None,
                 reason: Some("pass_retry_requested".to_string()),
                 error_kind: None,
@@ -773,7 +772,7 @@ impl<S: StorageProvider> Engine<S> {
         }
         let tip = self.convergence_tip_epoch(group_id)?;
         let policy = self.convergence_policy.clone();
-        let (pass, opened) = self.load_or_open_convergence_pass(group_id, tip, &policy, now)?;
+        let (pass, opened) = self.load_or_open_convergence_pass(group_id, &policy, now)?;
         let Some(mut pass) = pass else {
             return Ok((ConvergenceAdmissionOutcome::DormantNoPass { tip }, opened));
         };
@@ -937,11 +936,74 @@ impl<S: StorageProvider> Engine<S> {
         }
     }
 
-    /// Discard a pass whose base epoch disagrees with the current tip, so the
-    /// caller reopens one at the tip.
+    /// The epoch a pass opened now measures its horizon from: the group's
+    /// `high_water_tip_epoch`, which the pass keeps as its `base_epoch`. The tip
+    /// can lie below it after a witness-boosted branch won.
+    fn pass_base_epoch(&self, group_id: &GroupId) -> Result<EpochId, OpenMlsProjectionError> {
+        match self.storage.high_water_tip_epoch(group_id)? {
+            Some(epoch) => Ok(epoch),
+            None => self.convergence_tip_epoch(group_id),
+        }
+    }
+
+    /// Record `high_water_tip_epoch` for a group that was stored before the
+    /// field existed (convergence.md, "Updating"). `tip` is the epoch of the
+    /// loaded MLS state: a record whose own Commit is in flight can name the
+    /// next one. Opens no pass.
+    pub(crate) fn initialize_high_water_tip(
+        &self,
+        group_id: &GroupId,
+        tip: EpochId,
+    ) -> Result<(), OpenMlsProjectionError> {
+        if self.storage.high_water_tip_epoch(group_id)?.is_some() {
+            return Ok(());
+        }
+        let high_water_tip = crate::openmls_projection::initial_high_water_tip(
+            self.storage.as_ref(),
+            group_id,
+            tip,
+            &self.convergence_policy,
+            self.replay_profile_policy(),
+        )?;
+        // One unit: retiring can take the first commit of the branch that
+        // proves `high_water_tip`, so the next load could not find it again.
+        self.storage.with_transaction(|storage| {
+            storage.put_high_water_tip_epoch(group_id, high_water_tip)?;
+            if high_water_tip == tip {
+                return Ok(());
+            }
+            // The older build admitted commits by the horizon of the fallen
+            // tip. No pass seeds one below this floor, so it would stay
+            // unresolved.
+            let floor = self.effective_convergence_floor(
+                group_id,
+                high_water_tip,
+                &self.convergence_policy,
+            )?;
+            self.retire_below_floor(
+                group_id,
+                floor,
+                &[
+                    MessageState::ConvergenceDeferred,
+                    MessageState::Created,
+                    MessageState::Retryable,
+                ],
+            )
+        })
+    }
+
+    pub(crate) fn replay_profile_policy(&self) -> ReplayProfilePolicy {
+        ReplayProfilePolicy {
+            reject_legacy_group_additions: self.new_protocol_profile
+                == cgka_traits::group::ProtocolProfile::Current,
+        }
+    }
+
+    /// Discard a pass whose base epoch disagrees with [`Self::pass_base_epoch`],
+    /// so the caller reopens one there.
     ///
     /// This is a repair path, not a steady-state transition. The tip does not
-    /// move forward underneath an open pass: an active pass gates outbound work
+    /// move underneath an open pass: an active pass gates outbound work
     /// (every trigger that opens one admits at least one `CommitEdge` member, and
     /// a `CommitEdge` member gates unconditionally), and an inbound commit inside
     /// the rewind horizon re-enters convergence instead of applying directly.
@@ -950,7 +1012,7 @@ impl<S: StorageProvider> Engine<S> {
     /// because `base_epoch` was stamped from the durable group record while the
     /// halt compared the epoch manager, and those two stores can split across a
     /// restart. A base inherited from an older binary can therefore sit behind or
-    /// ahead of the tip, so both directions are discarded.
+    /// ahead of this one, so both directions are discarded.
     ///
     /// The stale batch is benign either way: a pass carries no canonical state of
     /// its own, and its members are retained stored messages that reseed into the
@@ -958,8 +1020,8 @@ impl<S: StorageProvider> Engine<S> {
     fn discard_stale_convergence_pass(
         &self,
         pass: &DurableConvergencePass,
-        tip: EpochId,
     ) -> Result<(), OpenMlsProjectionError> {
+        let tip = self.convergence_tip_epoch(&pass.group_id)?;
         self.storage
             .delete_convergence_pass(&pass.group_id)
             .map_err(storage_projection_error)?;
@@ -977,10 +1039,10 @@ impl<S: StorageProvider> Engine<S> {
     fn load_or_open_convergence_pass(
         &self,
         group_id: &GroupId,
-        base_epoch: EpochId,
         policy: &CanonicalizationPolicy,
         now: ConvergenceTime,
     ) -> Result<(Option<DurableConvergencePass>, bool), OpenMlsProjectionError> {
+        let base_epoch = self.pass_base_epoch(group_id)?;
         let previous = self
             .storage
             .convergence_pass(group_id)
@@ -1020,8 +1082,8 @@ impl<S: StorageProvider> Engine<S> {
             && stale.is_active()
             && stale.base_epoch != base_epoch
         {
-            // Reopen below, at the tip this call asks for.
-            self.discard_stale_convergence_pass(stale, base_epoch)?;
+            // Reopen below, at the current base.
+            self.discard_stale_convergence_pass(stale)?;
         } else if let Some(mut pass) = previous.clone()
             && pass.is_active()
         {
@@ -1221,7 +1283,7 @@ impl<S: StorageProvider> Engine<S> {
             &pass.group_id,
             marmot_forensics::AuditEventKind::ConvergenceRunState {
                 phase: ConvergencePhase::Waiting,
-                current_tip_epoch: Some(pass.base_epoch.0),
+                current_tip_epoch: Some(self.convergence_tip_epoch(&pass.group_id)?.0),
                 retained_anchor_horizon: Some(retained_anchor_horizon),
                 reason: Some("pass_reopened_new_input".to_string()),
                 error_kind: None,
@@ -1255,20 +1317,19 @@ impl<S: StorageProvider> Engine<S> {
         }
     }
 
-    fn seed_convergence_pass_members(
+    /// Retire what [`retire_stale_convergence_deferred_commits`] finds below
+    /// `floor`, and audit it.
+    fn retire_below_floor(
         &self,
         group_id: &GroupId,
-        base_epoch: EpochId,
-        policy: &CanonicalizationPolicy,
-    ) -> Result<(Vec<ConvergencePassMember>, bool), OpenMlsProjectionError> {
-        let floor = self.effective_convergence_floor(group_id, base_epoch, policy)?;
-        let ceiling = base_epoch
-            .0
-            .saturating_add(policy.convergence.max_rewind_commits);
+        floor: u64,
+        commit_states: &[MessageState],
+    ) -> Result<(), OpenMlsProjectionError> {
         for (message_id, from_state, source_epoch) in retire_stale_convergence_deferred_commits(
             self.storage.as_ref(),
             group_id,
             floor,
+            commit_states,
             self.wall_clock.now().0,
         )? {
             self.audit_group(
@@ -1282,6 +1343,20 @@ impl<S: StorageProvider> Engine<S> {
                 ),
             );
         }
+        Ok(())
+    }
+
+    fn seed_convergence_pass_members(
+        &self,
+        group_id: &GroupId,
+        base_epoch: EpochId,
+        policy: &CanonicalizationPolicy,
+    ) -> Result<(Vec<ConvergencePassMember>, bool), OpenMlsProjectionError> {
+        let floor = self.effective_convergence_floor(group_id, base_epoch, policy)?;
+        let ceiling = base_epoch
+            .0
+            .saturating_add(policy.convergence.max_rewind_commits);
+        self.retire_below_floor(group_id, floor, &[MessageState::ConvergenceDeferred])?;
         // The caller discards the members unless a trigger opens a pass, and a
         // trigger needs either a row in a pass-opening state or a disband
         // candidate. Answer the common "nothing to open" case with two indexed
@@ -1833,8 +1908,7 @@ impl<S: StorageProvider> Engine<S> {
 
         let previous_tip = self.convergence_tip_epoch(group_id)?;
         let policy = self.convergence_policy.clone();
-        let (pass, opened) =
-            self.load_or_open_convergence_pass(group_id, previous_tip, &policy, now)?;
+        let (pass, opened) = self.load_or_open_convergence_pass(group_id, &policy, now)?;
         if opened {
             crate::test_crash_hooks::pause_if_requested("convergence-pass-collecting-durable");
         }
@@ -1842,8 +1916,11 @@ impl<S: StorageProvider> Engine<S> {
             // Preserve the observable no-op convergence run used by diagnostics
             // and manual repair tooling. With no eligible input there is no
             // mutable candidate set to freeze.
-            let retained_anchor_epoch =
-                self.effective_convergence_floor(group_id, previous_tip, &policy)?;
+            let retained_anchor_epoch = self.effective_convergence_floor(
+                group_id,
+                self.pass_base_epoch(group_id)?,
+                &policy,
+            )?;
             let run_id = convergence_run_id(group_id, previous_tip.0);
             self.audit_group_with_context(
                 group_id,
@@ -1920,7 +1997,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(waiting_result(previous_tip.0));
         }
         let retained_anchor_epoch =
-            self.effective_convergence_floor(group_id, previous_tip, &policy)?;
+            self.effective_convergence_floor(group_id, pass.base_epoch, &policy)?;
         let run_id = convergence_run_id(group_id, previous_tip.0);
         let resolution = self.resolve_frozen_convergence_pass(
             group_id,
@@ -2136,6 +2213,7 @@ impl<S: StorageProvider> Engine<S> {
         let max_retained_anchor_rewind = policy.convergence.max_rewind_commits;
         let state = CanonicalizationState {
             current_tip_epoch: previous_tip.0,
+            pass_base_epoch: pass.base_epoch.0,
             retained_anchor_epoch,
             // The pass has already crossed its immutable cutoff. Keep the
             // canonicalization model's legacy status calculation settled;
@@ -2160,10 +2238,7 @@ impl<S: StorageProvider> Engine<S> {
             );
         };
         audit_phase(self, ConvergencePhase::Started, None, None);
-        let replay_profile_policy = ReplayProfilePolicy {
-            reject_legacy_group_additions: self.new_protocol_profile
-                == cgka_traits::group::ProtocolProfile::Current,
-        };
+        let replay_profile_policy = self.replay_profile_policy();
         let admitted_message_ids: Vec<MessageId> = pass
             .members
             .iter()

@@ -43,7 +43,7 @@ use cgka_traits::ingest::{IngestOutcome, PeeledContent};
 #[cfg(test)]
 use cgka_traits::peeler::GroupMessageMetadata;
 use cgka_traits::peeler::{InboxSealer, TransportPeeler};
-use cgka_traits::storage::{ConvergencePassStorage, MessageStorage, StorageProvider};
+use cgka_traits::storage::{ConvergencePassStorage, GroupStorage, MessageStorage, StorageProvider};
 #[cfg(test)]
 use cgka_traits::transport::EncryptedPayload;
 use cgka_traits::transport::{TransportEnvelope, TransportMessage};
@@ -101,7 +101,7 @@ pub struct HarnessClient {
     /// Shared in-memory capture of the engine's forensic audit events, used to
     /// observe decisions no `GroupEvent` exposes (e.g. `convergence_decision`).
     audit_capture: AuditCapture,
-    convergence_checkpoints: HashMap<String, (GroupId, DurableConvergencePass)>,
+    convergence_checkpoints: HashMap<String, (GroupId, DurableConvergencePass, EpochId)>,
     #[cfg(test)]
     scripted_convergence_drain: Option<ScriptedConvergenceDrain>,
     #[cfg(test)]
@@ -2279,26 +2279,31 @@ impl HarnessClient {
             .expect("persist frozen convergence pass");
     }
 
-    /// Snapshot group state and separately retain the pass row, which group
-    /// epoch snapshots intentionally exclude.
+    /// Snapshot group state and separately retain the pass row and the
+    /// high-water tip, which group epoch snapshots intentionally exclude.
     pub fn checkpoint_convergence(&mut self, group_id: &GroupId, name: &str) {
         let pass = self
             .storage()
             .convergence_pass(group_id)
             .expect("load convergence pass for checkpoint")
             .expect("checkpoint requires a convergence pass");
+        let high_water_tip = self
+            .storage()
+            .high_water_tip_epoch(group_id)
+            .expect("load high-water tip for checkpoint")
+            .expect("checkpoint requires a high-water tip");
         self.storage()
             .create_group_snapshot(group_id, name)
             .expect("create convergence group snapshot");
         self.convergence_checkpoints
-            .insert(name.to_owned(), (group_id.clone(), pass));
+            .insert(name.to_owned(), (group_id.clone(), pass, high_water_tip));
     }
 
-    /// Restore a harness convergence checkpoint, including the pass row omitted
+    /// Restore a harness convergence checkpoint, including the rows omitted
     /// from the group epoch snapshot, then rebuild the engine over the restored
     /// durable state.
     pub fn restore_convergence_checkpoint(&mut self, name: &str) {
-        let (group_id, pass) = self
+        let (group_id, pass, high_water_tip) = self
             .convergence_checkpoints
             .get(name)
             .cloned()
@@ -2306,7 +2311,8 @@ impl HarnessClient {
         self.storage()
             .with_transaction(|storage| {
                 storage.rollback_group_to_snapshot(&group_id, name)?;
-                storage.put_convergence_pass(&pass)
+                storage.put_convergence_pass(&pass)?;
+                storage.put_high_water_tip_epoch(&group_id, high_water_tip)
             })
             .expect("atomically restore convergence checkpoint");
         self.restart();

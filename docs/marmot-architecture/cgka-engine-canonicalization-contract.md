@@ -195,14 +195,15 @@ persist, or accept alternate values under v1. A future policy change requires a 
 capability. The canonical definition lives in the adopted Marmot
 [`protocol-core/convergence.md`](https://github.com/marmot-protocol/marmot/blob/master/protocol-core/convergence.md).
 
-The same value bounds retained anchor snapshots. At current tip `T`, the oldest retained anchor is:
+The same value bounds retained anchor snapshots. At the group's monotone `high_water_tip_epoch` `H`
+([distributed-convergence.md](./distributed-convergence.md#retained-anchors)), the oldest retained anchor is:
 
 ```text
-oldest_retained_anchor = T - max_rewind_commits
+oldest_retained_anchor = H - max_rewind_commits
 ```
 
 Engines MUST retain snapshots for the current tip and every epoch at or after that anchor. Engines MUST prune older
-retained anchors as soon as a successful canonicalization pass reaches `Settled` and advances the current tip.
+retained anchors as soon as a successful canonicalization pass reaches `Settled` and raises that epoch.
 
 `app_payload_past_epoch_limit` MUST also configure the MLS past-epoch decryption window. App messages outside that
 limit are discarded or reported as expired. The engine MUST NOT invent a separate app-message rewind horizon.
@@ -265,7 +266,7 @@ Rules:
 - A proposal is canonical only if a canonical commit consumes it.
 - A proposal consumed only by a non-selected eligible branch is deferred while that branch can still participate in a
   later pass.
-- A deferred proposal becomes stale only when its branch is permanently ineligible under the live-tip rollback horizon,
+- A deferred proposal becomes stale only when its branch is permanently ineligible under the live rollback horizon,
   retained-anchor, or terminal-validity rules.
 - A proposal older than the retained anchor MUST be dropped.
 - Duplicate proposals MUST be reported as `AlreadySeen`.
@@ -447,7 +448,8 @@ Required storage:
 - finalized anchor and anchor epoch,
 - durable convergence-pass generation, base epoch, collection deadlines, cutoff cause, frozen membership, member roles,
   and payload digests,
-- retained Marmot and OpenMLS epoch snapshots from the current tip back through `max_rewind_commits`,
+- the monotone `high_water_tip_epoch`, which restoring an epoch snapshot must not change,
+- retained Marmot and OpenMLS epoch snapshots from `high_water_tip_epoch` back through `max_rewind_commits`,
 - canonical commit sequence from the anchor to the selected tip,
 - deferred commits and proposals that may still become accepted or stale in a later pass,
 - app messages within the MLS past-epoch decryption limit,

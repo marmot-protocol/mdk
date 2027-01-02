@@ -211,6 +211,10 @@ pub struct ConformanceReInitOriginSnapshot {
 pub struct ConformanceGroupSnapshot {
     pub group_id_hex: String,
     pub epoch: u64,
+    /// Protocol state, not a local limit: members that settled the same
+    /// branches hold the same value, also after the tip fell.
+    #[serde(default)]
+    pub high_water_tip_epoch: u64,
     #[serde(default)]
     pub ciphersuite: u16,
     pub group_context_sha256: String,
@@ -470,6 +474,11 @@ pub(crate) fn capture_group_snapshot<S: StorageProvider>(
     Ok(ConformanceGroupSnapshot {
         group_id_hex: hex::encode(group_id.as_slice()),
         epoch: group_context.epoch().as_u64(),
+        high_water_tip_epoch: crate::openmls_projection::high_water_tip(
+            engine.storage.as_ref(),
+            &group,
+        )?
+        .0,
         ciphersuite: u16::from(mls_group.ciphersuite()),
         selected_branch_id: group_context_sha256.clone(),
         group_context_sha256,

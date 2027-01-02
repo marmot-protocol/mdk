@@ -11,6 +11,7 @@ use super::{DeferredPeelPayloadPreparationError, content_dedup_id};
 use crate::engine::{Engine, ScheduledSelfRemoveAutoCommit};
 use crate::group_lifecycle::{self};
 use crate::identity::member_id_of_processed_message;
+use crate::message_disposition::MessageDisposition;
 use crate::openmls_projection::{
     CandidateBranchPeel, CandidateBranchPeelContext, OpenMlsContentKind, project_mls_message,
     retained_anchor_epoch_from_snapshot_name,
@@ -833,7 +834,7 @@ impl<S: StorageProvider> Engine<S> {
                     crate::audit_helpers::message_state_changed_event(
                         hex::encode(msg.id.as_slice()),
                         MessageState::PeelDeferred,
-                        crate::message_disposition::MessageDisposition::Quarantined.tag(),
+                        MessageDisposition::Quarantined.tag(),
                     ),
                 );
                 return reported(IngestOutcome::LocalState {
@@ -871,7 +872,7 @@ impl<S: StorageProvider> Engine<S> {
                     crate::audit_helpers::message_state_changed_event(
                         hex::encode(msg.id.as_slice()),
                         MessageState::PeelDeferred,
-                        crate::message_disposition::MessageDisposition::Quarantined.tag(),
+                        MessageDisposition::Quarantined.tag(),
                     ),
                 );
             } else {
@@ -1184,7 +1185,7 @@ impl<S: StorageProvider> Engine<S> {
                             crate::audit_helpers::message_state_changed_event(
                                 msg_id_hex.clone(),
                                 MessageState::PeelDeferred,
-                                crate::message_disposition::MessageDisposition::RetryPending.tag(),
+                                MessageDisposition::RetryPending.tag(),
                             ),
                         );
                         self.return_unmodified_mls_group(&group_id, mls_group);
@@ -1254,7 +1255,7 @@ impl<S: StorageProvider> Engine<S> {
                         crate::audit_helpers::message_state_changed_event(
                             msg_id_hex.clone(),
                             MessageState::PeelDeferred,
-                            crate::message_disposition::MessageDisposition::RetryPending.tag(),
+                            MessageDisposition::RetryPending.tag(),
                         ),
                     );
                     self.return_unmodified_mls_group(&group_id, mls_group);
@@ -1404,17 +1405,40 @@ impl<S: StorageProvider> Engine<S> {
         let msg_epoch = EpochId(proto.epoch().as_u64());
         let msg_content_type = proto.content_type();
         let below_this_copys_history = self.epoch_below_this_copys_history(&group_id, msg_epoch);
+        // Every horizon below is measured from here, not from the tip, which
+        // can fall back under an epoch that pruning already released.
+        let high_water_tip = self
+            .storage
+            .high_water_tip_epoch(&group_id)?
+            .unwrap_or(current_epoch);
 
-        // Pre-membership classification (mdk#339): an application
-        // message whose MLS epoch precedes this device's join epoch can
-        // never be decrypted here by design — OpenMLS holds no secrets
-        // for epochs before the welcome. Classify it terminal before any
-        // OpenMLS processing instead of feeding it the retry lifecycle.
-        if msg_content_type == ContentType::Application
-            && msg_epoch < current_epoch
-            && below_this_copys_history == Some(BelowCopyHistory::PreMembership)
-        {
-            let tag = crate::message_disposition::MessageDisposition::PreMembershipEvent.tag();
+        // An application message whose epoch alone settles its fate is
+        // classified terminal before any OpenMLS processing instead of
+        // entering the retry lifecycle:
+        // - one from before this device's join epoch can never be decrypted
+        //   here by design — OpenMLS holds no secrets for epochs before the
+        //   welcome (mdk#339);
+        // - one outside the app-payload window has expired, also when the tip
+        //   fell back and OpenMLS can still open it. No branch inside the
+        //   rollback horizon can count it as a witness either.
+        let terminal_application = match below_this_copys_history {
+            _ if msg_content_type != ContentType::Application => None,
+            Some(BelowCopyHistory::PreMembership) if msg_epoch < current_epoch => Some((
+                StaleReason::PreMembership,
+                MessageDisposition::PreMembershipEvent,
+            )),
+            None if high_water_tip.0.saturating_sub(msg_epoch.0)
+                > self.convergence_policy.app_message_past_epoch_limit =>
+            {
+                Some((
+                    StaleReason::BeyondAppRetention,
+                    MessageDisposition::AppPayloadRetentionExpired,
+                ))
+            }
+            _ => None,
+        };
+        if let Some((reason, disposition)) = terminal_application {
+            let tag = disposition.tag();
             self.persist_openmls_wire_message_with_processed_transport_id(
                 &openmls_msg,
                 &group_id,
@@ -1432,9 +1456,7 @@ impl<S: StorageProvider> Engine<S> {
             );
             self.mark_raw_transport_message_failed_if_awaiting_retry(raw_msg_id, tag)?;
             self.return_unmodified_mls_group(&group_id, mls_group);
-            return reported(IngestOutcome::Stale {
-                reason: StaleReason::PreMembership,
-            });
+            return reported(IngestOutcome::Stale { reason });
         }
 
         // A message this device could read only under a CANDIDATE BRANCH's
@@ -1501,7 +1523,7 @@ impl<S: StorageProvider> Engine<S> {
             } else if msg_epoch >= current_epoch {
                 true
             } else {
-                let within_rewind_horizon = current_epoch.0.saturating_sub(msg_epoch.0)
+                let within_rewind_horizon = high_water_tip.0.saturating_sub(msg_epoch.0)
                     <= self.convergence_policy.convergence.max_rewind_commits;
                 if !within_rewind_horizon {
                     false
@@ -1551,7 +1573,7 @@ impl<S: StorageProvider> Engine<S> {
             == ContentType::Proposal
             && below_this_copys_history.is_none()
             && msg_epoch < current_epoch
-            && current_epoch.0.saturating_sub(msg_epoch.0)
+            && high_water_tip.0.saturating_sub(msg_epoch.0)
                 <= self.convergence_policy.convergence.max_rewind_commits
         {
             let anchored_epochs: std::collections::BTreeSet<u64> = self
@@ -1653,7 +1675,6 @@ impl<S: StorageProvider> Engine<S> {
                 // was not a member, and below the install epoch this copy holds
                 // no state and never will. Above both, the device was a member
                 // at the source epoch and its secrets have simply aged out.
-                use crate::message_disposition::MessageDisposition;
                 let (reason, tag) = match below_this_copys_history {
                     Some(BelowCopyHistory::PreMembership) => (
                         StaleReason::PreMembership,

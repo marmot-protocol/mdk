@@ -131,12 +131,14 @@ pub struct BranchScore {
     pub tip_digest: [u8; 32],
 }
 
+/// Whether `branch` forks inside the rollback horizon of a pass whose frozen
+/// `pass_base_epoch` is the group's `high_water_tip_epoch` at its start.
 pub fn is_branch_eligible(
-    current_tip_epoch: u64,
+    pass_base_epoch: u64,
     branch: &BranchCandidate,
     policy: &ConvergencePolicy,
 ) -> bool {
-    current_tip_epoch.saturating_sub(branch.fork_epoch) <= policy.max_rewind_commits
+    pass_base_epoch.saturating_sub(branch.fork_epoch) <= policy.max_rewind_commits
 }
 
 /// The best of the branches that part at one split, where `fork_epoch` is the
@@ -145,14 +147,14 @@ pub fn is_branch_eligible(
 /// Of candidates that tie on every rule, the last one wins. Two different tip
 /// commits never do: their digests differ.
 pub fn select_canonical_branch<'a>(
-    current_tip_epoch: u64,
+    pass_base_epoch: u64,
     candidates: &'a [BranchCandidate],
     policy: &ConvergencePolicy,
 ) -> Option<&'a BranchCandidate> {
     best_scored(
         candidates
             .iter()
-            .filter(|candidate| is_branch_eligible(current_tip_epoch, candidate, policy))
+            .filter(|candidate| is_branch_eligible(pass_base_epoch, candidate, policy))
             .map(|candidate| (candidate, candidate.score(policy))),
     )
     .map(|(candidate, _)| candidate)
@@ -229,7 +231,7 @@ pub struct BranchSelectionTrace {
 /// the runner-up (marking the decisive rule), and the losing branches. The
 /// selection itself is identical to [`select_canonical_branch`], ties included.
 pub fn select_canonical_branch_traced(
-    current_tip_epoch: u64,
+    pass_base_epoch: u64,
     candidates: &[BranchCandidate],
     policy: &ConvergencePolicy,
 ) -> BranchSelectionTrace {
@@ -249,7 +251,7 @@ pub fn select_canonical_branch_traced(
     let evaluations: Vec<CandidateEvaluation> = ordered
         .iter()
         .map(|&(candidate, score)| {
-            let eligible = is_branch_eligible(current_tip_epoch, candidate, policy);
+            let eligible = is_branch_eligible(pass_base_epoch, candidate, policy);
             let mut rejection_reasons = Vec::new();
             if !eligible {
                 rejection_reasons.push("beyond_rewind_horizon".to_string());
@@ -281,7 +283,7 @@ pub fn select_canonical_branch_traced(
         candidates
             .iter()
             .zip(&scores)
-            .filter(|(candidate, _)| is_branch_eligible(current_tip_epoch, candidate, policy)),
+            .filter(|(candidate, _)| is_branch_eligible(pass_base_epoch, candidate, policy)),
     );
     let selected_branch_id = selected.map(|(branch, _)| branch.id.clone());
 
@@ -294,7 +296,7 @@ pub fn select_canonical_branch_traced(
             ordered
                 .iter()
                 .copied()
-                .filter(|(candidate, _)| is_branch_eligible(current_tip_epoch, candidate, policy))
+                .filter(|(candidate, _)| is_branch_eligible(pass_base_epoch, candidate, policy))
                 .filter(|(candidate, _)| candidate.id != winner.id),
         );
         if let Some((other, other_score)) = runner_up {
@@ -326,7 +328,7 @@ pub fn select_canonical_branch_traced(
 /// winner independent of it: a branch that wins also wins every pass that no
 /// longer sees the older splits.
 pub(crate) fn select_latest_split_first(
-    current_tip_epoch: u64,
+    pass_base_epoch: u64,
     candidates: &[(&BranchCandidate, &[String])],
     policy: &ConvergencePolicy,
 ) -> BranchSelectionTrace {
@@ -334,12 +336,12 @@ pub(crate) fn select_latest_split_first(
         .iter()
         .map(|(branch, _)| (*branch).clone())
         .collect();
-    let mut trace = select_canonical_branch_traced(current_tip_epoch, &branches, policy);
+    let mut trace = select_canonical_branch_traced(pass_base_epoch, &branches, policy);
 
     let mut standing: Vec<(&BranchCandidate, &[String])> = candidates
         .iter()
         .copied()
-        .filter(|(branch, _)| is_branch_eligible(current_tip_epoch, branch, policy))
+        .filter(|(branch, _)| is_branch_eligible(pass_base_epoch, branch, policy))
         .collect();
     // In path order, the branches that part at one split are neighbours.
     standing.sort_by_key(|(_, commits)| *commits);
@@ -353,7 +355,7 @@ pub(crate) fn select_latest_split_first(
             .iter()
             .map(|(branch, _)| branch.at_split(branch.fork_epoch.saturating_add(shared as u64)))
             .collect();
-        let settled = select_canonical_branch_traced(current_tip_epoch, &compared, policy);
+        let settled = select_canonical_branch_traced(pass_base_epoch, &compared, policy);
         // A trace lists its candidates by branch id.
         for at_split in settled.candidates {
             if let Ok(index) = trace
@@ -628,9 +630,9 @@ mod tests {
             // Input order is not branch-id order, so the two orders differ.
             let mut candidates = candidates;
             candidates.reverse();
-            let current_tip_epoch = rng.below(8);
+            let pass_base_epoch = rng.below(8);
             let eligible = |candidate: &&BranchCandidate| {
-                is_branch_eligible(current_tip_epoch, candidate, policy)
+                is_branch_eligible(pass_base_epoch, candidate, policy)
             };
 
             for candidate in &candidates {
@@ -638,12 +640,12 @@ mod tests {
             }
             let expected = reference_best(candidates.iter().filter(eligible), policy);
             assert_eq!(
-                select_canonical_branch(current_tip_epoch, &candidates, policy).map(|b| &b.id),
+                select_canonical_branch(pass_base_epoch, &candidates, policy).map(|b| &b.id),
                 expected.map(|b| &b.id),
                 "case {case}"
             );
 
-            let trace = select_canonical_branch_traced(current_tip_epoch, &candidates, policy);
+            let trace = select_canonical_branch_traced(pass_base_epoch, &candidates, policy);
             assert_eq!(trace.selected_branch_id.as_ref(), expected.map(|b| &b.id));
             for evaluation in &trace.candidates {
                 let candidate = candidates

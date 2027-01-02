@@ -225,6 +225,31 @@ impl GroupStorage for SqliteAccountStorage {
         super::reinit_lineage::list(self)
     }
 
+    fn high_water_tip_epoch(&self, group_id: &GroupId) -> StorageResult<Option<EpochId>> {
+        self.lock()?
+            .query_row_cached(
+                "SELECT tip_epoch FROM cgka_group_high_water_tips WHERE group_id = ?1",
+                params![group_id.as_slice()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .storage()?
+            .map(|epoch| crate::base::codec::i64_to_u64(epoch).map(EpochId))
+            .transpose()
+    }
+
+    fn put_high_water_tip_epoch(&self, group_id: &GroupId, epoch: EpochId) -> StorageResult<()> {
+        self.lock()?
+            .execute_cached(
+                "INSERT INTO cgka_group_high_water_tips (group_id, tip_epoch)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(group_id) DO UPDATE SET tip_epoch = excluded.tip_epoch",
+                params![group_id.as_slice(), epoch_to_i64(epoch)?],
+            )
+            .storage()?;
+        Ok(())
+    }
+
     fn other_account_activity_epoch(&self, group_id: &GroupId) -> StorageResult<Option<EpochId>> {
         self.lock()?
             .query_row_cached(
@@ -978,6 +1003,46 @@ mod tests {
             reopened.other_account_activity_epoch(&g2).unwrap(),
             Some(EpochId(2))
         );
+        reopened.close().unwrap();
+    }
+
+    /// The tip epoch lies outside group snapshots: a restore that lowers the
+    /// group's record leaves it alone, and so does a reopen.
+    #[test]
+    fn high_water_tip_epoch_outlives_snapshot_restore_and_reopen_but_not_its_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("high-water-tip.sqlite");
+        let key = crate::SqlCipherKey::raw([0x73; 32]);
+        let group_id = gid(31);
+
+        let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        store
+            .put_group(&sample_group(group_id.clone(), 7, 0))
+            .unwrap();
+        assert_eq!(store.high_water_tip_epoch(&group_id).unwrap(), None);
+        store
+            .put_high_water_tip_epoch(&group_id, EpochId(7))
+            .unwrap();
+        store.create_group_snapshot(&group_id, "at-seven").unwrap();
+        store
+            .put_group(&sample_group(group_id.clone(), 8, 0))
+            .unwrap();
+        store
+            .put_high_water_tip_epoch(&group_id, EpochId(8))
+            .unwrap();
+        store
+            .rollback_group_to_snapshot(&group_id, "at-seven")
+            .unwrap();
+        assert_eq!(store.get_group(&group_id).unwrap().epoch, EpochId(7));
+        store.close().unwrap();
+
+        let reopened = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        assert_eq!(
+            reopened.high_water_tip_epoch(&group_id).unwrap(),
+            Some(EpochId(8))
+        );
+        reopened.delete_group(&group_id).unwrap();
+        assert_eq!(reopened.high_water_tip_epoch(&group_id).unwrap(), None);
         reopened.close().unwrap();
     }
 

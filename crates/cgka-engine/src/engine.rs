@@ -4156,7 +4156,11 @@ impl<S: StorageProvider> Engine<S> {
         // from `EpochId(0)` in global insertion order, together with an indexed
         // `PeelDeferred` existence probe; backends using the `MessageStorage`
         // trait default pay a single `list_messages` scan.
-        let (anchor, ceiling) = self.convergence_gate_horizon(&group);
+        self.initialize_high_water_tip(group_id, EpochId(mls_group.epoch().as_u64()))
+            .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
+        let (anchor, ceiling) = self
+            .convergence_gate_horizon(&group)
+            .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
         let HydrationMessages {
             records: stored_message_records,
             has_deferred_peels,

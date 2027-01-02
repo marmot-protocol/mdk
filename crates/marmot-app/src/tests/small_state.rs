@@ -408,6 +408,27 @@ async fn broadcasts_follow_their_schedule_and_withdrawals_owe_again() {
     assert_eq!(schedule().last_broadcast.unwrap().at, now + HOUR);
     assert!(!schedule().answer_owed);
 
+    // Messages expire by the group's high-water tip, so a broadcast is due
+    // once that passes the app-message window, even where the tip fell back.
+    let window = marmot_session::CanonicalizationPolicy::default().app_message_past_epoch_limit;
+    let raise_high_water_tip = |epoch| {
+        phone_app
+            .account_storage("alice")
+            .unwrap()
+            .put_high_water_tip_epoch(&group, cgka_traits::EpochId(epoch))
+            .unwrap();
+    };
+    raise_high_water_tip(tip + window);
+    phone
+        .begin_small_state_broadcast_when_due(now + HOUR + 1)
+        .unwrap();
+    assert_eq!(schedule().last_broadcast.unwrap().at, now + HOUR);
+    raise_high_water_tip(tip + window + 1);
+    phone
+        .begin_small_state_broadcast_when_due(now + HOUR + 1)
+        .unwrap();
+    assert_eq!(schedule().last_broadcast.unwrap().at, now + HOUR + 1);
+
     // A withdrawn request owes a new one.
     storage().small_state_broadcast_request_sent().unwrap();
     phone

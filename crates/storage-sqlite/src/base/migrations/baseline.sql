@@ -2081,6 +2081,10 @@ CREATE TABLE "sibling_recovery_episodes" (
              seen_requires_admin INTEGER NOT NULL DEFAULT 0,
              updated_at INTEGER NOT NULL
          );
+CREATE TABLE cgka_group_high_water_tips (
+            group_id BLOB PRIMARY KEY NOT NULL REFERENCES cgka_groups(id) ON DELETE CASCADE,
+            tip_epoch INTEGER NOT NULL CHECK(tip_epoch >= 0)
+        ) WITHOUT ROWID;
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);
 CREATE UNIQUE INDEX idx_app_events_source_message

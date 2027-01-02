@@ -67,8 +67,26 @@ Edges are discovered by replay. A v0.1 commit does not need an explicit parent p
 ## Retained Anchors
 
 The retained anchor is the oldest epoch from which the engine may rebuild a candidate branch. Implementations MUST
-retain epoch snapshots for the current tip and every epoch inside `max_rewind_commits`. They MUST prune older retained
-anchors as soon as stable canonicalization advances the current tip past the rewind window.
+retain epoch snapshots for the current tip and every epoch inside `max_rewind_commits` of the group's
+`high_water_tip_epoch`. They MUST prune older retained anchors as soon as that epoch moves past them.
+
+`high_water_tip_epoch` is the highest tip a settled pass found eligible, on the winning or a losing branch, or that this
+device's own confirmed commit reached. It never falls, also not across a restart. The canonical tip can: a branch with a
+witness quorum beats one that is a commit longer. Measured from that lower tip, an epoch that was already pruned would be
+back inside the horizon, and one late commit from it would halt the group as `MissingRetainedAnchor`. So eligibility,
+admission, the send gate, pruning and application expiry are all measured from `high_water_tip_epoch`
+(`cgka_group_high_water_tips`, outside group snapshots). Only the tip says what the group's state is: reported epochs and
+the future-epoch check use it. A group stored before the field existed gets it when it is first loaded, from its tip and
+from the losing branches that an earlier pass resolved, never from unresolved input
+(`openmls_projection::initial_high_water_tip`). A commit that the older build had admitted from below the raised horizon
+is retired then.
+
+Known gap: MDK does not meet this part of the specification's conformance case 10. For each losing branch's states inside
+the horizon, the specification also keeps what it takes to authenticate a late child and the branch's `fork_epoch`, so
+that a child of a branch whose fork left the horizon is stale at once. MDK keeps no state of losing branches, so it admits
+such a commit like any other in-horizon commit: it can open a pass, and outbound work waits until that pass settles. The
+pass never applies it. It either fails against the canonical state of its epoch and ends there, or stays
+`ConvergenceDeferred`, which gates nothing, until that epoch leaves the horizon.
 
 Late commits are handled by their source epoch:
 
@@ -158,13 +176,13 @@ millisecond wall deadlines. An elapsed deadline becomes immediately due, and a b
 fails closed to an immediate cutoff. Frozen and resolving passes resume their exact persisted membership without
 re-enumerating storage.
 
-A pass is scheduling state for one base epoch. A pass whose base epoch disagrees with the current tip is discarded, and
-the next generation opens at the tip (`convergence_pass_discarded`). This is a repair path, not a steady-state
-transition: the tip does not move forward underneath an open pass, because an active pass gates outbound work and an
+A pass is scheduling state for one base epoch, the group's `high_water_tip_epoch` when it opened. A pass whose base
+epoch disagrees with it is discarded, and the next generation opens there (`convergence_pass_discarded`). This is a
+repair path, not a steady-state transition: neither epoch moves underneath an open pass, because an active pass gates outbound work and an
 inbound commit inside the rewind horizon re-enters convergence instead of applying directly. What it repairs is
 inherited scheduling state — a base epoch stamped from the durable group record while the tip was read from the epoch
 manager, two authorities for one epoch that can split across a restart — so an inherited base can sit either behind or
-ahead of the tip, and both directions are discarded regardless of pass phase. The pass holds no canonical state of its
+ahead of the current one, and both directions are discarded regardless of pass phase. The pass holds no canonical state of its
 own, so its members reseed from retained storage.
 `stale_pass_base_epoch_reopens_at_the_current_tip_instead_of_halting`,
 `frozen_stale_pass_base_epoch_reopens_at_the_current_tip_instead_of_halting`, and
@@ -184,8 +202,10 @@ Only eligible branches are scored.
 
 ```text
 eligible =
-  current_tip_epoch - branch.fork_epoch <= max_rewind_commits
+  pass_base_epoch - branch.fork_epoch <= max_rewind_commits
 ```
+
+`pass_base_epoch` is the group's `high_water_tip_epoch` when the pass opened (see [Retained Anchors](#retained-anchors)).
 
 `fork_epoch` is the epoch a pass replays its candidates from. It decides eligibility, never a score, because it differs
 between members: one that was offline, or still retains an older rival that lost, replays from further back than a member
@@ -332,6 +352,7 @@ Engine integration and OpenMLS conformance tests also cover:
 - child commit pending until its parent arrives,
 - late same-epoch commits replayed from a retained anchor,
 - missing retained anchor reported without mutation,
+- a late commit from a pruned epoch after the tip fell (`high_water_tip.rs`),
 - retained anchor pruning by `max_rewind_commits`,
 - stale commits older than the retained anchor invalidated,
 - retained-anchor replay and stale invalidation after engine rebuild,

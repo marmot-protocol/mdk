@@ -128,6 +128,7 @@ fn canonical_input(
     CanonicalizationInput {
         state: CanonicalizationState {
             current_tip_epoch: 3,
+            pass_base_epoch: 3,
             retained_anchor_epoch: 1,
             last_convergence_relevant_input_ms: 0,
             seen_message_ids: BTreeSet::new(),
@@ -159,6 +160,7 @@ fn commit_at_tip(message: &str, branch: &str) -> ReferenceCommit {
 fn reference_at_tip(commits: Vec<ReferenceCommit>) -> ReferenceInput {
     ReferenceInput {
         current_tip_epoch: 3,
+        pass_base_epoch: 3,
         retained_anchor_epoch: 1,
         candidates: vec![reference_candidate(&candidate("parent", 1, 3, 0))],
         commits,
@@ -244,6 +246,7 @@ fn unselected_pass_application_disposition_matches_production_canonicalizer() {
     ));
     let mut reference_input = ReferenceInput {
         current_tip_epoch: 0,
+        pass_base_epoch: 0,
         retained_anchor_epoch: 0,
         candidates: Vec::new(),
         commits: Vec::new(),
@@ -255,6 +258,7 @@ fn unselected_pass_application_disposition_matches_production_canonicalizer() {
     assert!(evaluate(&reference_input).dispositions.is_empty());
 
     reference_input.current_tip_epoch = 3;
+    reference_input.pass_base_epoch = 3;
     reference_input.retained_anchor_epoch = 1;
     reference_input.app_messages.push(ReferenceAppMessage {
         message_id: "at-tip-app".into(),
@@ -504,9 +508,11 @@ fn settled_from(tree: &[TreeCommit], start: Option<usize>) -> (Settled, Settled)
         .collect();
     let mut production = canonical_input(candidates, messages);
     production.state.current_tip_epoch = start_epoch;
+    production.state.pass_base_epoch = start_epoch;
 
     let reference = ReferenceInput {
         current_tip_epoch: start_epoch,
+        pass_base_epoch: start_epoch,
         retained_anchor_epoch: TREE_ROOT_EPOCH,
         candidates: Vec::new(),
         commits: paths
@@ -611,6 +617,65 @@ proptest! {
     }
 }
 
+/// After a tip fall the pass base lies above the tip. Eligibility and
+/// application expiry follow the base.
+#[test]
+fn a_fallen_tip_brings_neither_a_branch_nor_an_application_back() {
+    for (pass_base_epoch, selected, expired) in [(7, Some("old"), false), (8, None, true)] {
+        let mut input = canonical_input(
+            vec![MaterializedCandidate {
+                branch: candidate("old", 2, 9, 1),
+                commit_message_ids: vec!["old-commit".into()],
+                consumed_proposal_ids: Vec::new(),
+            }],
+            vec![PeeledMessage {
+                message_id: "app".into(),
+                group_id: "group".into(),
+                sender: b"alice".to_vec(),
+                source_epoch: 2,
+                kind: PeeledMessageKind::AppMessage {
+                    epoch: 2,
+                    decrypts_on_branches: vec!["old".into()],
+                    decrypted_payload_ref: None,
+                    already_delivered: false,
+                },
+            }],
+        );
+        input.state.current_tip_epoch = 7;
+        input.state.pass_base_epoch = pass_base_epoch;
+        let production = canonicalize(input);
+        let reference = evaluate(&ReferenceInput {
+            current_tip_epoch: 7,
+            pass_base_epoch,
+            retained_anchor_epoch: 1,
+            candidates: vec![reference_candidate(&candidate("old", 2, 9, 1))],
+            commits: Vec::new(),
+            proposals: Vec::new(),
+            app_messages: vec![ReferenceAppMessage {
+                message_id: "app".into(),
+                sender: b"alice".to_vec(),
+                epoch: 2,
+                decrypts_on_branches: vec!["old".into()],
+                authenticated: true,
+                authorized: true,
+            }],
+            policy: ReferencePolicy::default(),
+            witness_mode: WitnessMode::Enabled,
+        });
+        assert_eq!(production.selected_branch_id.as_deref(), selected);
+        assert_eq!(reference.selected_branch_id.as_deref(), selected);
+        assert_eq!(
+            production.invalidated_app_messages.len(),
+            usize::from(expired)
+        );
+        assert_eq!(
+            reference.dispositions.get("app")
+                == Some(&ReferenceDisposition::InvalidatedBeyondAppRetention),
+            expired
+        );
+    }
+}
+
 #[test]
 fn witness_mode_is_a_first_class_input_not_a_policy_rewrite() {
     let apps = [("a", "alice"), ("b", "bob")]
@@ -626,6 +691,7 @@ fn witness_mode_is_a_first_class_input_not_a_policy_rewrite() {
         .collect();
     let base = ReferenceInput {
         current_tip_epoch: 3,
+        pass_base_epoch: 3,
         retained_anchor_epoch: 1,
         candidates: vec![
             reference_candidate(&candidate("online", 1, 2, 0xff)),

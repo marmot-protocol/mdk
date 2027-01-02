@@ -3471,9 +3471,9 @@ impl<S: StorageProvider> Engine<S> {
                         && !state.is_reinitialized()
                 });
             let reinit_source_epoch = psk_old_epoch.0.saturating_sub(1);
-            let in_horizon = psk_old_epoch.0 > old_group.epoch.0
-                || old_group.epoch.0.saturating_sub(reinit_source_epoch)
-                    <= self.convergence_policy.convergence.max_rewind_commits;
+            let high_water_tip = crate::openmls_projection::high_water_tip(storage, &old_group)?;
+            let in_horizon = high_water_tip.0.saturating_sub(reinit_source_epoch)
+                <= self.convergence_policy.convergence.max_rewind_commits;
             return Err(if transient_state || in_horizon {
                 EngineError::ReInitDeferred
             } else {
@@ -4732,6 +4732,10 @@ impl<S: StorageProvider> Engine<S> {
                 storage.complete_group_local_reset(&group_id)?;
             }
             storage.put_group_with_roster(&group_record, &committed_members(&mls_group))?;
+            // This copy starts its own history here, also where it replaces one
+            // that had moved further.
+            storage
+                .put_high_water_tip_epoch(&group_id, EpochId(mls_group.epoch().as_u64()))?;
             storage.put_other_account_activity_epoch(
                 &group_id,
                 (welcome_sender_id != own_account).then_some(EpochId(mls_group.epoch().as_u64())),

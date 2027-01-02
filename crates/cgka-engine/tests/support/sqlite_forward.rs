@@ -292,6 +292,12 @@ macro_rules! forward_group_records {
             fn list_group_reinit_lineage(
                 &self,
             ) -> StorageResult<Vec<cgka_traits::group::GroupReInitLineageEdge>>;
+            fn high_water_tip_epoch(&self, group_id: &GroupId) -> StorageResult<Option<EpochId>>;
+            fn put_high_water_tip_epoch(
+                &self,
+                group_id: &GroupId,
+                epoch: EpochId,
+            ) -> StorageResult<()>;
             fn put_transport_group_route(
                 &self,
                 transport_group_id: &[u8],

@@ -229,8 +229,8 @@ If a group has unresolved convergence input, `send(intent)` MUST store the inten
 
 A confirmed group evolution can still lose a same-epoch race inside the rewind horizon. The engine MUST retain the
 intent behind every own `Invite`, `RemoveMembers`, `UpdateGroupData`, and `UpdateAppComponents` commit, with the
-authoring baseline of the fields it changed, until the group has advanced more than `max_rewind_commits` epochs past
-the commit's source epoch. When branch selection withdraws such a commit, the engine MUST decide the intent's fate
+authoring baseline of the fields it changed, until the group's `high_water_tip_epoch` is more than `max_rewind_commits`
+epochs past the commit's source epoch. When branch selection withdraws such a commit, the engine MUST decide the intent's fate
 from that record rather than replay the losing bytes: a profile or component edit is re-queued as an ordinary outbound
 intent only when the canonical state still holds the baseline for every field the edit changed, and is otherwise
 reported as a conflict; a removal is re-queued for targets that are still members; an invite is reported as requiring
@@ -364,8 +364,11 @@ Only branches inside `max_rewind_commits` are eligible:
 
 ```text
 eligible =
-  current_tip_epoch - branch.fork_epoch <= max_rewind_commits
+  pass_base_epoch - branch.fork_epoch <= max_rewind_commits
 ```
+
+`pass_base_epoch` is the group's monotone `high_water_tip_epoch` when the pass opened
+([distributed-convergence.md](./distributed-convergence.md#retained-anchors)).
 
 Ineligible branches MUST NOT be selected.
 
@@ -539,9 +542,9 @@ The engine MUST persist enough state to reproduce canonicalization after restart
 
 Required storage:
 
-- group metadata and current epoch,
+- group metadata, current epoch and `high_water_tip_epoch`,
 - OpenMLS state,
-- retained Marmot and OpenMLS snapshots from current tip back through `max_rewind_commits`,
+- retained Marmot and OpenMLS snapshots from `high_water_tip_epoch` back through `max_rewind_commits`,
 - durable message records for retained commits, proposals, app messages, and welcomes, with typed stored payloads
   distinguishing raw transport bytes from peeled OpenMLS wire bytes,
 - message states and dispositions,

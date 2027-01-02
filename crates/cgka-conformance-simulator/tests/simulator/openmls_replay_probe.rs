@@ -155,6 +155,7 @@ fn stored_pending_proposal_count(client: &HarnessClient, group_id: &GroupId) -> 
 fn state(current_tip_epoch: u64, retained_anchor_epoch: u64) -> CanonicalizationState {
     CanonicalizationState {
         current_tip_epoch,
+        pass_base_epoch: current_tip_epoch,
         retained_anchor_epoch,
         last_convergence_relevant_input_ms: 0,
         seen_message_ids: BTreeSet::new(),

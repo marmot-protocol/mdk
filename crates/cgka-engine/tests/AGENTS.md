@@ -132,6 +132,11 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     offline, retained an older losing rival or joined later settle alike, and trunk applications decide nothing. The
     sealed-transport case is the simulator's `simulator/fork_epoch_scoring.rs`.
 
+- **File:** `engine/distributed_convergence/high_water_tip.rs`
+  - **Owns:** Every retention limit follows the highest epoch the group has settled, not the current tip (marmot#593,
+    marmot#601): after a witnessed branch wins with a lower tip, each pass order and a restart end alike, a branch or
+    application that was already too old stays so, and an updated group starts from resolved branches only.
+
 - **File:** `engine/distributed_convergence/phantom_own_commit_branch.rs`
   - **Owns:** An own-commit checkpoint never restores after a sibling of the parent it was built on (mdk#2657): a
     parked own commit and the canonical rival at its epoch yield one branch per tip commit, and a pass whose tie

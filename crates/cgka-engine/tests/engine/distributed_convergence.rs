@@ -59,6 +59,8 @@ mod delivered_witnesses;
 mod encrypted_media_source_secret;
 #[path = "distributed_convergence/fork_epoch_scoring.rs"]
 mod fork_epoch_scoring;
+#[path = "distributed_convergence/high_water_tip.rs"]
+mod high_water_tip;
 #[path = "distributed_convergence/historical_application_sender.rs"]
 mod historical_application_sender;
 #[path = "distributed_convergence/phantom_own_commit_branch.rs"]
