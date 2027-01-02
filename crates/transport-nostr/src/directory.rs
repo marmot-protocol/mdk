@@ -384,10 +384,15 @@ pub struct DirectoryFetchRequest {
     /// [`Self::verifying_inbox`]).
     pub(crate) verify_inbox: bool,
     pub(crate) wait: DirectoryReadWait,
+    /// Optional caller stage cut-off for strict completion reads so the
+    /// collector returns already-finished relays' verified records instead of
+    /// letting an outer timeout discard the whole request.
+    pub(crate) cut_off: Option<Instant>,
 }
 
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum DirectoryReadWait {
+pub enum DirectoryReadWait {
     Complete,
     AfterRecords,
     Brief,
@@ -442,6 +447,7 @@ impl CoalescedMap for CompletionFetchMap {
 struct DirectoryRelayPlaneState {
     next_id: u64,
     shutting_down: bool,
+    shutdown_cancel: CancellationToken,
     inflight: HashMap<DirectoryFetchKey, InflightFetch<DirectoryFetchResult>>,
     inflight_completion: HashMap<DirectoryFetchKey, InflightFetch<DirectoryCompletionResult>>,
     active_tasks: HashMap<u64, JoinHandle<()>>,
@@ -1070,6 +1076,7 @@ impl DirectoryFetchRequest {
             inspection_budget: None,
             verify_inbox: false,
             wait: DirectoryReadWait::Complete,
+            cut_off: None,
         })
     }
 
@@ -1166,7 +1173,7 @@ impl DirectoryRelayPlane {
             state.shutting_down = true;
             let reaper = state.plain_reaper.take();
             let plain_shutdowns = std::mem::take(&mut state.plain_shutdown_tasks);
-            let mut cancels = Vec::new();
+            let mut cancels = vec![state.shutdown_cancel.clone()];
             let mut plain_waiters = Vec::new();
             for (_, entry) in state.inflight.drain() {
                 cancels.push(entry.cancel);
@@ -1390,6 +1397,41 @@ impl DirectoryRelayPlane {
                     .cloned()
             })
             .unwrap_or_default();
+        if request.cut_off.is_some() {
+            // Run cut-off-bounded reads inline so the collector returns any
+            // partial outcome synchronously at the stage cut-off without
+            // racing a spawned supervisor task or coalescing different
+            // callers' deadlines.
+            let cancel = {
+                let state = self.lock_state();
+                if state.shutting_down {
+                    return Err(DIRECTORY_PLANE_SHUTTING_DOWN.to_owned());
+                }
+                state.shutdown_cancel.child_token()
+            };
+            let fetcher = Arc::clone(&self.fetcher);
+            let result = STRICT_LOOKUP
+                .scope(key, async move {
+                    fetcher
+                        .fetch_directory_events_with_completion_cancellable(request, cancel)
+                        .await
+                })
+                .await;
+            let mut state = self.lock_state();
+            let result = if state.shutting_down
+                && matches!(&result, Err(err) if err == DIRECTORY_FETCH_CANCELLED)
+            {
+                Err(DIRECTORY_PLANE_SHUTTING_DOWN.to_owned())
+            } else {
+                result
+            };
+            if matches!(&result, Ok(outcome) if outcome.complete) {
+                state.completed_fetches += 1;
+            } else {
+                state.failed_fetches += 1;
+            }
+            return result;
+        }
         self.coalesce_fetch::<CompletionFetchMap, _, _, _>(
             request,
             |fetcher, request, cancel| async move {
@@ -2172,6 +2214,10 @@ impl DirectoryRelayFetcher for NostrSdkDirectoryRelayFetcher {
         // records without ending its reply does not lose the verified prefix.
         let brief_deadline = (request.wait == DirectoryReadWait::Brief)
             .then(|| Instant::now() + DIRECTORY_SETTLE_GRACE);
+        let endpoint_deadline = match (brief_deadline, request.cut_off) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let mut tasks = JoinSet::new();
         for relay_url in relay_urls.iter().cloned() {
             let queries = request.queries.clone();
@@ -2183,7 +2229,7 @@ impl DirectoryRelayFetcher for NostrSdkDirectoryRelayFetcher {
                     queries,
                     task_cancel,
                     key,
-                    brief_deadline,
+                    endpoint_deadline,
                 )
                 .await;
                 (relay_url, outcome)
@@ -2195,7 +2241,8 @@ impl DirectoryRelayFetcher for NostrSdkDirectoryRelayFetcher {
             ..DirectoryFetchOutcome::default()
         };
         let mut finished_urls = HashSet::with_capacity(relay_urls.len());
-        let mut settle_by = None;
+        let mut settle_by = request.cut_off;
+        let mut grace_armed = false;
         loop {
             let joined = match settle_by {
                 Some(settle_by) => match timeout_at(settle_by, tasks.join_next()).await {
@@ -2224,11 +2271,13 @@ impl DirectoryRelayFetcher for NostrSdkDirectoryRelayFetcher {
                 Ok((relay_url, endpoint)) => {
                     finished_urls.insert(relay_url);
                     if request.wait == DirectoryReadWait::AfterRecords
-                        && settle_by.is_none()
+                        && !grace_armed
                         && endpoint.complete
                         && !endpoint.records.is_empty()
                     {
-                        settle_by = Some(Instant::now() + DIRECTORY_SETTLE_GRACE);
+                        grace_armed = true;
+                        let grace = Instant::now() + DIRECTORY_SETTLE_GRACE;
+                        settle_by = Some(settle_by.map_or(grace, |current| current.min(grace)));
                     }
                     outcome.complete &= endpoint.complete;
                     outcome.records.extend(endpoint.records);
@@ -3602,6 +3651,170 @@ mod tests {
                 assert!(outcome.records.is_empty());
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settling_listed_directory_read_shares_the_grace_past_the_ordinary_route_limit() {
+        let keys = Keys::generate();
+        let note = signed_event(&keys, Kind::from(1_u16), "healthy");
+        let (healthy, healthy_server) =
+            spawn_query_relay(vec![note.clone()], QueryRelayEnd::Eose).await;
+        let mut endpoints = vec![healthy];
+        let mut servers = vec![healthy_server];
+        for _ in 1..crate::safety::MAX_RELAY_ENDPOINTS_PER_ROUTE {
+            let (endpoint, server) = spawn_query_relay(Vec::new(), QueryRelayEnd::Eose).await;
+            endpoints.push(endpoint);
+            servers.push(server);
+        }
+        let (stalled, server) = spawn_query_relay(Vec::new(), QueryRelayEnd::Stalled).await;
+        endpoints.push(stalled.clone());
+        servers.push(server);
+
+        let plane =
+            crate::MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(120), true);
+        let queries = vec![DirectoryEventQuery::new(
+            1,
+            vec![keys.public_key().to_hex()],
+            4,
+        )];
+        // Ordinary strict reads still keep the 16-endpoint route limit.
+        let ordinary_err = plane
+            .fetch_directory_events_settling(endpoints.clone(), queries.clone())
+            .await
+            .expect_err("ordinary directory reads must keep the 16-endpoint limit");
+        assert!(
+            ordinary_err.contains("exceeds limit 16"),
+            "unexpected error: {ordinary_err}"
+        );
+
+        let started = Instant::now();
+        let outcome = plane
+            .fetch_listed_directory_events(
+                endpoints,
+                queries,
+                DirectoryReadWait::AfterRecords,
+                None,
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        plane.shutdown().await;
+        for server in servers {
+            server.abort();
+            let _ = server.await;
+        }
+
+        assert!(
+            elapsed < DIRECTORY_RELAY_FETCH_WAIT,
+            "listed read waited out stalled relay past shared grace: {elapsed:?}"
+        );
+        assert!(!outcome.complete);
+        assert_eq!(
+            outcome.complete_endpoints.len(),
+            crate::safety::MAX_RELAY_ENDPOINTS_PER_ROUTE
+        );
+        let [stalled_endpoint] = outcome.stalled_endpoints.as_slice() else {
+            panic!(
+                "expected exactly one stalled relay: {:?}",
+                outcome.stalled_endpoints
+            );
+        };
+        assert!(crate::same_relay(
+            stalled_endpoint.as_str(),
+            stalled.as_str()
+        ));
+        assert_eq!(outcome.records.len(), 1);
+        assert_eq!(outcome.records[0].event.id, note.id.to_hex());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn listed_directory_read_returns_completed_records_at_cut_off() {
+        let keys = Keys::generate();
+        let note = signed_event(&keys, Kind::from(1_u16), "before-cut-off");
+        let (healthy, healthy_server) =
+            spawn_query_relay(vec![note.clone()], QueryRelayEnd::Eose).await;
+        let (stalled, stalled_server) = spawn_query_relay(Vec::new(), QueryRelayEnd::Stalled).await;
+
+        let plane =
+            crate::MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(120), true);
+        let cut_off = Instant::now() + Duration::from_millis(350);
+        let outcome = timeout_at(
+            cut_off,
+            plane.fetch_listed_directory_events(
+                vec![healthy, stalled.clone()],
+                vec![DirectoryEventQuery::new(
+                    1,
+                    vec![keys.public_key().to_hex()],
+                    4,
+                )],
+                DirectoryReadWait::AfterRecords,
+                Some(cut_off),
+            ),
+        )
+        .await
+        .expect(
+            "collector must return its partial outcome at cut_off before outer timeout drops it",
+        )
+        .unwrap();
+        plane.shutdown().await;
+        healthy_server.abort();
+        stalled_server.abort();
+        let _ = healthy_server.await;
+        let _ = stalled_server.await;
+
+        assert!(!outcome.complete);
+        assert_eq!(outcome.records.len(), 1);
+        assert_eq!(outcome.records[0].event.id, note.id.to_hex());
+        assert_eq!(outcome.stalled_endpoints.len(), 1);
+        assert!(crate::same_relay(
+            outcome.stalled_endpoints[0].as_str(),
+            stalled.as_str()
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn listed_directory_read_with_cut_off_cancels_on_shutdown() {
+        let keys = Keys::generate();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let stalled_server = tokio::spawn({
+            let accepted = Arc::clone(&accepted);
+            async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                accepted.notify_one();
+                std::future::pending::<()>().await;
+                drop(stream);
+            }
+        });
+        let plane =
+            crate::MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(120), true);
+        let read = tokio::spawn({
+            let plane = plane.clone();
+            let pubkey = keys.public_key().to_hex();
+            let stalled = stalled.clone();
+            async move {
+                plane
+                    .fetch_listed_directory_events(
+                        vec![stalled],
+                        vec![DirectoryEventQuery::new(1, vec![pubkey], 4)],
+                        DirectoryReadWait::AfterRecords,
+                        Some(Instant::now() + Duration::from_secs(30)),
+                    )
+                    .await
+            }
+        });
+        accepted.notified().await;
+        plane.shutdown().await;
+        let err = read
+            .await
+            .unwrap()
+            .expect_err("shutdown must cancel inline cut-off listed reads");
+        stalled_server.abort();
+        let _ = stalled_server.await;
+        assert_eq!(err, DIRECTORY_PLANE_SHUTTING_DOWN);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

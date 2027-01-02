@@ -87,15 +87,16 @@ pub(crate) fn nostr_builder() -> nostr_sdk::prelude::ClientBuilder {
 pub use delivery_spill::{AccountDeliverySpillStore, DeliverySpillDisposition};
 pub use directory::{
     DIRECTORY_INSPECTION_WAIT, DirectoryEventQuery, DirectoryFetchOutcome, DirectoryFetchRequest,
-    DirectoryInspectionError, DirectoryRelayEventRecord, DirectoryRelayFetcher,
+    DirectoryInspectionError, DirectoryReadWait, DirectoryRelayEventRecord, DirectoryRelayFetcher,
     DirectoryRelayPlane, DirectoryRelayStats, DirectorySubscriptionFilter,
     DirectorySubscriptionSyncSummary, DirectorySyncBatch, DirectorySyncPlan,
     NostrSdkDirectoryRelayFetcher, PublicEventFetch, VerifiedDirectoryRelayEventRecord,
 };
-use directory::{
-    DirectoryReadWait, VERIFIED_SIGNATURE_CACHE_CAPACITY, VerifiedEventSignatureCache,
+use directory::{VERIFIED_SIGNATURE_CACHE_CAPACITY, VerifiedEventSignatureCache};
+pub use safety::{
+    MAX_LISTED_DIRECTORY_READ_ENDPOINTS, RelaySafetyPolicy, canonical_relay,
+    recovery_required_endpoints, same_relay,
 };
-pub use safety::{RelaySafetyPolicy, canonical_relay, recovery_required_endpoints, same_relay};
 pub use telemetry::rollup_from_snapshots;
 
 // Re-exported so the in-tree `tests` module (which uses `super::*`) keeps
@@ -2424,6 +2425,33 @@ impl MarmotRelayPlane {
         queries: Vec<DirectoryEventQuery>,
     ) -> Result<DirectoryFetchOutcome, String> {
         self.fetch_strict_directory_events(endpoints, queries, DirectoryReadWait::Brief)
+            .await
+    }
+
+    /// Strict directory read for a published relay list, admitting up to two
+    /// ordinary routes (`2 * max_endpoints_per_route`) in one request so every
+    /// endpoint shares a single settling grace and optional stage `cut_off`.
+    /// Ordinary directory, publish, subscription, and inbox admission retain
+    /// `MAX_RELAY_ENDPOINTS_PER_ROUTE`.
+    #[doc(hidden)]
+    pub async fn fetch_listed_directory_events(
+        &self,
+        endpoints: Vec<TransportEndpoint>,
+        queries: Vec<DirectoryEventQuery>,
+        wait: DirectoryReadWait,
+        cut_off: Option<tokio::time::Instant>,
+    ) -> Result<DirectoryFetchOutcome, String> {
+        let endpoints = self.inner.relay_safety.sanitize_endpoints_with_limit(
+            endpoints,
+            "listed directory fetch",
+            self.inner.relay_safety.listed_route_limit(),
+        )?;
+        let mut request = DirectoryFetchRequest::new(endpoints, queries)?;
+        request.wait = wait;
+        request.cut_off = cut_off;
+        self.inner
+            .directory
+            .fetch_events_with_completion(request)
             .await
     }
 

@@ -10,7 +10,10 @@ use nostr_directory::MemberResolutionStatus::{
     Incomplete, InvalidKeyPackage, MissingInboxRoute, MissingKeyPackage, Selected,
 };
 use nostr_directory::error::DirectoryError;
-use nostr_directory::{MemberResolutionOutcome, MemberResolutionPolicy, MemberResolutionStatus};
+use nostr_directory::{
+    MemberKeyPackageReadCoverage, MemberResolutionOutcome, MemberResolutionPolicy,
+    MemberResolutionStatus,
+};
 use nostr_sdk::prelude::FinalizeEvent;
 
 fn group_request(name: &str) -> cgka_traits::engine::CreateGroupRequest {
@@ -1032,4 +1035,753 @@ async fn unanswered_indexers_leave_the_answered_relays_verdict() {
         "{error:?}"
     );
     assert!(asked_indexer_for_relay_lists(&fetcher));
+}
+
+/// A member whose write-relay list names `outboxes` relays. The runtime relay
+/// serves only that list; the last relay in read order is the only one that
+/// serves the member's inbox list and KeyPackage.
+async fn member_with_useful_relay_last_of(
+    outboxes: usize,
+) -> (
+    tempfile::TempDir,
+    crate::MarmotApp,
+    String,
+    std::sync::Arc<crate::tests::MemberResolutionDirectoryFetcher>,
+) {
+    use transport_nostr_adapter::KIND_NIP65_RELAY_LIST;
+
+    let (directory, app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(1, false).await;
+    let relays = (0..outboxes)
+        .map(|index| format!("wss://outbox-{index:02}.example"))
+        .collect::<Vec<_>>();
+    let (mut relay_list, served) = fetcher
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .cloned()
+        .partition::<Vec<_>, _>(|event| event.kind == KIND_NIP65_RELAY_LIST);
+    relay_list[0].tags = relays
+        .iter()
+        .map(|relay| vec!["r".into(), relay.clone(), "write".into()])
+        .collect();
+    fetcher.events_by_endpoint.lock().unwrap().extend([
+        ("wss://directory.example".to_owned(), relay_list),
+        (relays.last().unwrap().clone(), served),
+    ]);
+    (directory, app, accounts[0].account_id_hex.clone(), fetcher)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A write-relay list longer than one route is read in several, so a member
+/// whose only useful relay is past the first route can be invited (mdk#3907).
+async fn member_outboxes_past_one_route_are_read() {
+    let (_directory, app, account_id, fetcher) = member_with_useful_relay_last_of(24).await;
+
+    let resolved = app
+        .directory()
+        .resolve_member_key_packages_for_purpose_for_test(
+            vec![account_id],
+            MemberResolutionPurpose::Commit,
+            None,
+        )
+        .await
+        .expect("the last listed relay serves the member's records");
+    assert_eq!(resolved.key_packages.len(), 1);
+    assert_eq!(
+        resolved.stats.key_package_reads,
+        MemberKeyPackageReadCoverage {
+            complete_reads: 1,
+            incomplete_reads: 0,
+            relays_asked: 24,
+            relays_answered: 24,
+        }
+    );
+    for request in fetcher.requests.lock().unwrap().iter() {
+        assert!(request.endpoints.len() <= 32, "{request:?}");
+    }
+    assert!(
+        fetcher
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.endpoints.len() == 24),
+        "expected a single listed-relay read covering all 24 outboxes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// One lookup reads a bounded number of listed relays, and the ones it leaves
+/// unread keep the member's verdict open.
+async fn member_outboxes_past_the_read_limit_leave_the_lookup_incomplete() {
+    let (_directory, app, account_id, fetcher) = member_with_useful_relay_last_of(40).await;
+
+    let error =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect_err("the only useful relay is past the read limit");
+    assert!(
+        matches!(
+            &error,
+            DirectoryError::DirectoryLookupIncomplete(recipient) if recipient == &account_id
+        ),
+        "{error:?}"
+    );
+    let asked = fetcher
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|request| request.endpoints.clone())
+        .filter(|endpoint| endpoint.0.starts_with("wss://outbox-"))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(asked.len(), 32);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Past the read limit the relays a member lists first are the ones read, for
+/// its relay lists as for its KeyPackage, whatever their names sort to.
+async fn member_outboxes_past_the_read_limit_are_read_in_listed_order() {
+    let (_directory, app, account_id, fetcher) = member_with_useful_relay_last_of(40).await;
+    fetcher
+        .events_by_endpoint
+        .lock()
+        .unwrap()
+        .get_mut("wss://directory.example")
+        .unwrap()[0]
+        .tags
+        .reverse();
+
+    let resolved = app
+        .directory()
+        .resolve_member_key_packages_for_purpose_for_test(
+            vec![account_id],
+            MemberResolutionPurpose::Commit,
+            None,
+        )
+        .await
+        .expect("the first listed relay serves the member's records");
+    assert_eq!(resolved.key_packages.len(), 1);
+    assert_eq!(
+        resolved.stats.key_package_reads,
+        MemberKeyPackageReadCoverage {
+            complete_reads: 0,
+            incomplete_reads: 1,
+            relays_asked: 32,
+            relays_answered: 32,
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The per-member fallback read also counts only the bounded endpoints it
+/// actually asked when a shared write-relay list exceeds the read limit.
+async fn member_fallback_past_the_read_limit_counts_only_asked_relays() {
+    use transport_nostr_adapter::KIND_NIP65_RELAY_LIST;
+
+    let (_directory, app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(2, false).await;
+    let relays = (0..40)
+        .rev()
+        .map(|index| format!("wss://outbox-{index:02}.example"))
+        .collect::<Vec<_>>();
+    let (mut relay_lists, served) = fetcher
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .cloned()
+        .partition::<Vec<_>, _>(|event| event.kind == KIND_NIP65_RELAY_LIST);
+    for relay_list in &mut relay_lists {
+        relay_list.tags = relays
+            .iter()
+            .map(|relay| vec!["r".into(), relay.clone(), "write".into()])
+            .collect();
+    }
+    fetcher.events_by_endpoint.lock().unwrap().extend([
+        ("wss://directory.example".to_owned(), relay_lists),
+        (relays[0].clone(), served),
+    ]);
+
+    let resolved = app
+        .directory()
+        .resolve_member_key_packages_for_purpose_for_test(
+            member_ids(&accounts),
+            MemberResolutionPurpose::Commit,
+            None,
+        )
+        .await
+        .expect("the first listed relay serves both members' records");
+    assert_eq!(resolved.key_packages.len(), 2);
+    assert_eq!(
+        resolved.stats.key_package_reads,
+        MemberKeyPackageReadCoverage {
+            complete_reads: 0,
+            incomplete_reads: 2,
+            relays_asked: 64,
+            relays_answered: 64,
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A member whose runtime relays serve its inbox list but no write-relay list
+/// has that list read from the discovery indexers, and its KeyPackage from the
+/// relays the list names.
+async fn member_write_relays_are_resolved_on_discovery_indexers() {
+    use transport_nostr_adapter::{KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST};
+
+    let (_directory, mut app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(1, false).await;
+    app.inner_mut().config.deployment.discovery_indexer_relays =
+        vec!["wss://indexer.example".into()];
+    let account_id = accounts[0].account_id_hex.clone();
+    let events = fetcher.events.lock().unwrap().clone();
+    let of_kind = |kind: Option<u64>| {
+        events
+            .iter()
+            .filter(|event| match kind {
+                Some(kind) => event.kind == kind,
+                None => {
+                    ![KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST].contains(&event.kind)
+                }
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    fetcher.events_by_endpoint.lock().unwrap().extend([
+        (
+            "wss://directory.example".to_owned(),
+            of_kind(Some(KIND_MARMOT_INBOX_RELAY_LIST)),
+        ),
+        (
+            "wss://indexer.example".to_owned(),
+            of_kind(Some(KIND_NIP65_RELAY_LIST)),
+        ),
+        ("wss://shared.example".to_owned(), of_kind(None)),
+    ]);
+
+    let resolved =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect("the indexer names the relay that serves the KeyPackage");
+    assert_eq!(resolved.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A member with a usable inbox and KeyPackage on the directory relays keeps
+/// its selection even when one discovery indexer serves a newer empty inbox
+/// list and another indexer stalls (mdk#4921).
+async fn stalled_indexer_with_empty_inbox_preserves_usable_directory_inbox() {
+    use transport_nostr_adapter::{KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST};
+
+    let (_directory, mut app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(1, false).await;
+    app.inner_mut().config.deployment.discovery_indexer_relays = vec![
+        "wss://indexer-a.example".into(),
+        "wss://indexer-b.example".into(),
+    ];
+    let account_id = accounts[0].account_id_hex.clone();
+    let events = fetcher.events.lock().unwrap().clone();
+    let directory_events = events
+        .iter()
+        .filter(|event| event.kind != KIND_NIP65_RELAY_LIST)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut newer_empty_inbox = directory_events
+        .iter()
+        .find(|event| event.kind == KIND_MARMOT_INBOX_RELAY_LIST)
+        .cloned()
+        .expect("fixture seeds a member inbox list");
+    newer_empty_inbox.id = format!("{:064x}", 0x10050_u64);
+    newer_empty_inbox.created_at += 60;
+    newer_empty_inbox.tags.clear();
+    newer_empty_inbox.content.clear();
+    fetcher.events_by_endpoint.lock().unwrap().extend([
+        ("wss://directory.example".to_owned(), directory_events),
+        (
+            "wss://indexer-a.example".to_owned(),
+            vec![newer_empty_inbox],
+        ),
+    ]);
+    fetcher.leave_unanswered("wss://indexer-b.example");
+
+    let resolved =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect("a stalled indexer serving an empty inbox must not erase a usable inbox");
+    assert_eq!(resolved.len(), 1);
+    let requests = fetcher.requests.lock().unwrap();
+    let indexer_requests = requests
+        .iter()
+        .filter(|request| {
+            request
+                .endpoints
+                .iter()
+                .any(|endpoint| endpoint.0 == "wss://indexer-a.example")
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !indexer_requests.is_empty(),
+        "indexers must still be queried for missing NIP-65 write relays"
+    );
+    for request in indexer_requests {
+        assert!(
+            request
+                .queries
+                .iter()
+                .all(|query| query.kind == KIND_NIP65_RELAY_LIST),
+            "members with a usable inbox must ask indexers only for kind 10002: {request:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// When directory relays only have an older empty inbox list, a completed
+/// indexer read supplies the newer usable inbox list and write relays so the
+/// invite succeeds.
+async fn completed_indexer_read_supplies_newer_inbox_when_directory_lacks_one() {
+    use transport_nostr_adapter::{KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST};
+
+    let (_directory, mut app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(1, false).await;
+    app.inner_mut().config.deployment.discovery_indexer_relays =
+        vec!["wss://indexer.example".into()];
+    let account_id = accounts[0].account_id_hex.clone();
+    let events = fetcher.events.lock().unwrap().clone();
+    let (lists, packages): (Vec<_>, Vec<_>) = events.into_iter().partition(|event| {
+        [KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST].contains(&event.kind)
+    });
+    let mut older_empty_inbox = lists
+        .iter()
+        .find(|event| event.kind == KIND_MARMOT_INBOX_RELAY_LIST)
+        .cloned()
+        .expect("fixture seeds a member inbox list");
+    older_empty_inbox.id = format!("{:064x}", 0x10049_u64);
+    older_empty_inbox.created_at = older_empty_inbox.created_at.saturating_sub(60);
+    older_empty_inbox.tags.clear();
+    older_empty_inbox.content.clear();
+    fetcher.events_by_endpoint.lock().unwrap().extend([
+        (
+            "wss://directory.example".to_owned(),
+            vec![older_empty_inbox],
+        ),
+        ("wss://indexer.example".to_owned(), lists),
+        ("wss://shared.example".to_owned(), packages),
+    ]);
+
+    let resolved =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect("completed indexer metadata must resolve the member");
+    assert_eq!(resolved.len(), 1);
+    assert!(asked_indexer_for_relay_lists(&fetcher));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// When directory relays already serve a member's usable inbox and KeyPackage
+/// without a NIP-65 list, an indexer supplying an offline outbox alongside a
+/// live outbox serving only that NIP-65 list must not break repeated lookups,
+/// `CommitFresh`, or single-account KeyPackage reads (mdk#4921).
+async fn offline_indexer_outbox_still_selects_directory_key_package() {
+    use transport_nostr_adapter::KIND_NIP65_RELAY_LIST;
+
+    let (_directory, mut app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(1, false).await;
+    app.inner_mut().config.deployment.discovery_indexer_relays =
+        vec!["wss://indexer.example".into()];
+    let account_id = accounts[0].account_id_hex.clone();
+    let events = fetcher.events.lock().unwrap().clone();
+    let directory_events = events
+        .iter()
+        .filter(|event| event.kind != KIND_NIP65_RELAY_LIST)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut indexer_nip65 = events
+        .iter()
+        .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
+        .cloned()
+        .expect("fixture seeds a NIP-65 list");
+    indexer_nip65.id = format!("{:064x}", 0x10002_u64);
+    indexer_nip65.tags = vec![
+        vec![
+            "r".into(),
+            "wss://offline-outbox.example".into(),
+            "write".into(),
+        ],
+        vec![
+            "r".into(),
+            "wss://live-outbox.example".into(),
+            "write".into(),
+        ],
+    ];
+    fetcher.events_by_endpoint.lock().unwrap().extend([
+        ("wss://directory.example".to_owned(), directory_events),
+        (
+            "wss://indexer.example".to_owned(),
+            vec![indexer_nip65.clone()],
+        ),
+        ("wss://live-outbox.example".to_owned(), vec![indexer_nip65]),
+    ]);
+    fetcher.leave_unanswered("wss://offline-outbox.example");
+
+    for purpose in [
+        MemberResolutionPurpose::Commit,
+        MemberResolutionPurpose::Commit,
+        MemberResolutionPurpose::CommitFresh,
+    ] {
+        let resolved = app
+            .directory()
+            .resolve_member_key_packages_for_purpose_for_test(
+                vec![account_id.clone()],
+                purpose,
+                None,
+            )
+            .await
+            .expect("directory KeyPackage must stay selectable across repeated lookups");
+        assert_eq!(resolved.key_packages.len(), 1);
+    }
+
+    let cached = app
+        .directory()
+        .directory_entry_for_account_id(&account_id)
+        .unwrap()
+        .expect("commit lookup persists directory entry");
+    assert!(
+        cached.relay_lists.nip65.relays.is_empty(),
+        "indexer-only outboxes must not be persisted when the member already has a usable inbox: {:?}",
+        cached.relay_lists.nip65.relays
+    );
+
+    let single = app
+        .directory()
+        .fetch_latest_key_package_for_account_id(&account_id, Vec::new())
+        .await
+        .expect("single-account lookup must still read the directory relay's KeyPackage");
+    assert_eq!(single.account_id_hex, account_id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// When an indexer supplies 32 outboxes for a member whose inbox and
+/// KeyPackage live on the directory relay, the directory relay stays ahead of
+/// the 32-relay cut and the KeyPackage is selected (mdk#4921, mdk#3907).
+async fn indexer_32_outboxes_still_select_directory_key_package() {
+    use transport_nostr_adapter::KIND_NIP65_RELAY_LIST;
+
+    let (_directory, mut app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(1, false).await;
+    app.inner_mut().config.deployment.discovery_indexer_relays =
+        vec!["wss://indexer.example".into()];
+    let account_id = accounts[0].account_id_hex.clone();
+    let events = fetcher.events.lock().unwrap().clone();
+    let directory_events = events
+        .iter()
+        .filter(|event| event.kind != KIND_NIP65_RELAY_LIST)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut indexer_32 = events
+        .iter()
+        .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
+        .cloned()
+        .expect("fixture seeds a NIP-65 list");
+    indexer_32.id = format!("{:064x}", 0x10032_u64);
+    indexer_32.tags = (0..32)
+        .map(|index| {
+            vec![
+                "r".into(),
+                format!("wss://indexer-outbox-{index}.example"),
+                "write".into(),
+            ]
+        })
+        .collect();
+    fetcher.events_by_endpoint.lock().unwrap().extend([
+        ("wss://directory.example".to_owned(), directory_events),
+        ("wss://indexer.example".to_owned(), vec![indexer_32]),
+    ]);
+
+    let resolved = app
+        .directory()
+        .resolve_member_key_packages_for_purpose_for_test(
+            vec![account_id],
+            MemberResolutionPurpose::Commit,
+            None,
+        )
+        .await
+        .expect("directory KeyPackage must stay ahead of 32 indexer-supplied outboxes");
+    assert_eq!(resolved.key_packages.len(), 1);
+    assert_eq!(resolved.stats.key_package_reads.relays_asked, 32);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Configured directory relays retain the ordinary 16-endpoint route limit on
+/// both member resolution and single-account KeyPackage lookups, while
+/// published NIP-65 write lists past 16 relays succeed up to 32 (mdk#3907).
+async fn configured_directory_relays_keep_the_16_endpoint_limit() {
+    use transport_nostr_adapter::{KIND_MARMOT_KEY_PACKAGE, KIND_NIP65_RELAY_LIST};
+
+    let (_directory, mut app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(1, false).await;
+    let account_id = accounts[0].account_id_hex.clone();
+    let seventeen_configured = (0..17)
+        .map(|index| format!("wss://configured-{index}.example"))
+        .collect::<Vec<_>>();
+    app.inner_mut().relay_urls = seventeen_configured.clone();
+    // Member resolution must reject 17 configured directory relays.
+    let member_err =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect_err("17 configured directory relays must exceed the ordinary 16-relay limit");
+    assert!(
+        member_err.to_string().contains("exceeds limit 16"),
+        "unexpected error: {member_err:?}"
+    );
+    // Single-account KeyPackage lookup with 1 bootstrap relay serving no
+    // NIP-65 list falls back to the 17 configured relays for the KeyPackage
+    // read itself and must reject them with the ordinary 16-relay limit.
+    let events = fetcher.events.lock().unwrap().clone();
+    let no_nip65 = events
+        .iter()
+        .filter(|event| event.kind != KIND_NIP65_RELAY_LIST)
+        .cloned()
+        .collect::<Vec<_>>();
+    *fetcher.events.lock().unwrap() = no_nip65;
+    let single_err = app
+        .directory()
+        .fetch_latest_key_package_for_account_id(
+            &account_id,
+            vec![cgka_traits::TransportEndpoint(
+                "wss://directory.example".into(),
+            )],
+        )
+        .await
+        .expect_err("single-account KeyPackage fallback must reject 17 configured relays");
+    assert!(
+        matches!(
+            single_err,
+            DirectoryError::RelayDirectory(ref message)
+                if message.starts_with("fetch key packages:")
+                    && message.contains("exceeds limit 16")
+        ),
+        "unexpected error: {single_err:?}"
+    );
+
+    // With 1 configured directory relay, a published 17-relay NIP-65 list
+    // succeeds on single-account KeyPackage lookup too.
+    app.inner_mut().relay_urls = vec!["wss://directory.example".into()];
+    let mut published_17 = events
+        .iter()
+        .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
+        .cloned()
+        .expect("fixture seeds a NIP-65 list");
+    published_17.tags = (0..17)
+        .map(|index| {
+            vec![
+                "r".into(),
+                format!("wss://outbox-{index}.example"),
+                "write".into(),
+            ]
+        })
+        .collect();
+    let package = events
+        .iter()
+        .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
+        .cloned()
+        .expect("fixture seeds a KeyPackage");
+    fetcher.events_by_endpoint.lock().unwrap().extend([
+        ("wss://directory.example".to_owned(), vec![published_17]),
+        ("wss://outbox-16.example".to_owned(), vec![package]),
+    ]);
+    let fetched = app
+        .directory()
+        .fetch_latest_key_package_for_account_id(&account_id, Vec::new())
+        .await
+        .expect("17 published write relays must succeed on single-account KeyPackage lookup");
+    assert_eq!(fetched.account_id_hex, account_id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Inviting a member whose write-relay list has 26 relays — with the KeyPackage
+/// on relay 1 and a stalled relay at position 26 past the 16-relay boundary —
+/// shares one 1s settling grace across all 26 relays and lands in one commit
+/// (mdk#3907).
+async fn member_invite_with_over_16_outboxes_settles_with_stalled_relay_in_one_commit() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use nostr_sdk::local_relay::MockRelay;
+    use nostr_sdk::prelude::{Client, EventBuilder, Kind, Tag};
+    use tokio::net::TcpListener;
+    use transport_nostr_adapter::{KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST};
+
+    let (home, fixture, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(2, false).await;
+    let alice = accounts[0].clone();
+    let bob = accounts[1].clone();
+
+    let directory_relay = MockRelay::run().await.unwrap();
+    let directory_url = directory_relay.url().await.to_string();
+    let outbox_first = MockRelay::run().await.unwrap();
+    let outbox_first_url = outbox_first.url().await.to_string();
+    let mut extra_relays = Vec::new();
+    let mut outbox_urls = vec![outbox_first_url.clone()];
+    for _ in 0..24 {
+        let relay = MockRelay::run().await.unwrap();
+        outbox_urls.push(relay.url().await.to_string());
+        extra_relays.push(relay);
+    }
+    let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_url = format!("ws://{}", stalled_listener.local_addr().unwrap());
+    outbox_urls.push(stalled_url.clone());
+    assert_eq!(outbox_urls.len(), 26);
+
+    let bob_keys = fixture
+        .account_home()
+        .load_signing_keys(&bob.label)
+        .unwrap();
+    let bob_records = fetcher
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|record| record.pubkey == bob.account_id_hex)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut directory_events = Vec::new();
+    let mut outbox_events = Vec::new();
+    for record in bob_records {
+        let tags = match record.kind {
+            KIND_NIP65_RELAY_LIST => outbox_urls
+                .iter()
+                .map(|url| Tag::parse(["r", url.as_str(), "write"]).unwrap())
+                .collect(),
+            KIND_MARMOT_INBOX_RELAY_LIST => {
+                vec![Tag::parse(["relay", directory_url.as_str()]).unwrap()]
+            }
+            _ => record
+                .tags
+                .iter()
+                .map(|tag| Tag::parse(tag.clone()).unwrap())
+                .collect(),
+        };
+        let signed = EventBuilder::new(Kind::from(record.kind as u16), &record.content)
+            .tags(tags)
+            .finalize(&bob_keys)
+            .unwrap();
+        if [KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST].contains(&record.kind) {
+            directory_events.push(signed);
+        } else {
+            outbox_events.push(signed);
+        }
+    }
+    fixture.close_storage().unwrap();
+    drop(fixture);
+
+    let publisher = Client::default();
+    publisher.add_relay(directory_url.as_str()).await.unwrap();
+    publisher
+        .add_relay(outbox_first_url.as_str())
+        .await
+        .unwrap();
+    publisher
+        .connect_relay(directory_url.as_str())
+        .await
+        .unwrap();
+    publisher
+        .connect_relay(outbox_first_url.as_str())
+        .await
+        .unwrap();
+    for event in &directory_events {
+        let sent_directory = publisher
+            .send_event(event)
+            .to([directory_url.as_str()])
+            .await
+            .unwrap();
+        assert_eq!(sent_directory.success.len(), 1);
+        let sent_outbox = publisher
+            .send_event(event)
+            .to([outbox_first_url.as_str()])
+            .await
+            .unwrap();
+        assert_eq!(sent_outbox.success.len(), 1);
+    }
+    for event in &outbox_events {
+        let sent = publisher
+            .send_event(event)
+            .to([outbox_first_url.as_str()])
+            .await
+            .unwrap();
+        assert_eq!(sent.success.len(), 1);
+    }
+    publisher.shutdown().await;
+
+    let attempted = Arc::new(AtomicBool::new(false));
+    let stalled_server = tokio::spawn({
+        let attempted = attempted.clone();
+        async move {
+            let mut sockets = tokio::task::JoinSet::new();
+            loop {
+                let Ok((stream, _)) = stalled_listener.accept().await else {
+                    break;
+                };
+                let attempted = attempted.clone();
+                sockets.spawn(async move {
+                    attempted.store(true, Ordering::Relaxed);
+                    std::future::pending::<()>().await;
+                    drop(stream);
+                });
+            }
+        }
+    });
+
+    let app = crate::MarmotApp::with_relays_and_config(
+        home.path(),
+        vec![directory_url.clone()],
+        crate::MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
+    );
+    let mut alice_client = app.client(&alice.label).await.unwrap();
+    let group = alice_client
+        .create_group("oversized-outboxes", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("founding group");
+
+    let started = Instant::now();
+    let invited = alice_client
+        .invite_members(&group, &[bob.account_id_hex.as_str()])
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    let mls_state = alice_client.group_mls_state(&group).unwrap();
+
+    stalled_server.abort();
+    let _ = stalled_server.await;
+    app.close_storage().unwrap();
+    drop(extra_relays);
+    drop(outbox_first);
+    drop(directory_relay);
+
+    assert!(
+        attempted.load(Ordering::Relaxed),
+        "the 26-relay read never dialed the stalled 26th relay"
+    );
+    assert_eq!(
+        invited.member_outcomes,
+        vec![MemberResolutionOutcome {
+            account_id_hex: bob.account_id_hex,
+            status: Selected,
+            selected_device_count: 1,
+        }]
+    );
+    assert!(invited.operation.is_some());
+    assert_eq!(mls_state.epoch, 1);
+    assert_eq!(mls_state.member_count, 2);
+    assert!(
+        elapsed < Duration::from_millis(4500),
+        "26-relay invite waited out the stalled 26th relay instead of sharing the 1s grace: {elapsed:?}"
+    );
 }
