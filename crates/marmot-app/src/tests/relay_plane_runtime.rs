@@ -725,25 +725,19 @@ async fn late_activation_liveness() {
     // Advance past `SDK_PUBLISH_RELAY_IDLE_WAIT` (600s) so the idle write-only
     // relay is reaped and liveness falls back to Offline.
     tokio::time::advance(Duration::from_secs(601)).await;
+    // A group event leaves on the account's group session.
+    let group_session = sdk.sessions().last().unwrap();
+    let writer_open = async || {
+        let relay = group_session.client().relay(writer_url.as_str()).await;
+        relay.unwrap().is_some()
+    };
     for _ in 0..1000 {
-        if sdk
-            .client()
-            .relay(writer_url.as_str())
-            .await
-            .unwrap()
-            .is_none()
-        {
+        if !writer_open().await {
             break;
         }
         tokio::task::yield_now().await;
     }
-    assert!(
-        sdk.client()
-            .relay(writer_url.as_str())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(!writer_open().await);
     let after = runtime.account_relay_liveness("alice").await.unwrap();
     let after = after.iter().find(|row| row.url == writer_url).unwrap();
     assert_eq!(after.status, crate::RelayLivenessStatus::Offline);

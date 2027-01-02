@@ -18,7 +18,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
-use cgka_traits::{MemberId, TransportAdapterError, TransportEndpoint, TransportEndpointFailure};
+use cgka_traits::{
+    MemberId, TransportAdapterError, TransportDeliveryPlane, TransportEndpoint,
+    TransportEndpointFailure,
+};
 use transport_nostr_adapter::{
     NostrEventPublishRequest, NostrPublishBatch, NostrPublishOutcome, NostrRelayClient,
     NostrSubscribeReport, NostrSubscription, RelayConnection,
@@ -426,8 +429,9 @@ impl NostrRelayClient for UnlinkedPublishGate {
         &self,
         account: &MemberId,
         endpoint: &TransportEndpoint,
+        plane: TransportDeliveryPlane,
     ) -> Option<RelayConnection> {
-        self.inner.relay_connection(account, endpoint)
+        self.inner.relay_connection(account, endpoint, plane)
     }
 
     async fn reply_sent_nothing(

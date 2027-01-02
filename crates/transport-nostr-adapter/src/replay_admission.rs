@@ -295,7 +295,8 @@ impl ReplayEndpointView<'_> {
         self.state_endpoint()
             .and_then(|endpoint| endpoint.connection)
             .is_some_and(|connection| {
-                self.state.relay_connection(self.account, self.relay) == Some(connection)
+                let plane = self.coverage.plane(self.id);
+                self.state.relay_connection(self.account, self.relay, plane) == Some(connection)
             })
     }
 

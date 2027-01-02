@@ -487,7 +487,7 @@ pub(super) async fn run<H: RunnerHost>(
     // once it opened. Failing its units at once would cool it down and spend a
     // broken unit's probe on a relay about to answer (mdk#4966).
     tokio::select! {
-        () = relay.while_connecting() => {}
+        () = relay.while_connecting(plan.route) => {}
         () = cancel.cancelled() => {}
         () = tokio::time::sleep_until(deadline) => {}
     }
