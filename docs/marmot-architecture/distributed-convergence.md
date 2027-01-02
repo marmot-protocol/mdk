@@ -85,8 +85,15 @@ Known gap: MDK does not meet this part of the specification's conformance case 1
 the horizon, the specification also keeps what it takes to authenticate a late child and the branch's `fork_epoch`, so
 that a child of a branch whose fork left the horizon is stale at once. MDK keeps no state of losing branches, so it admits
 such a commit like any other in-horizon commit: it can open a pass, and outbound work waits until that pass settles. The
-pass never applies it. It either fails against the canonical state of its epoch and ends there, or stays
-`ConvergenceDeferred`, which gates nothing, until that epoch leaves the horizon.
+pass never applies it. It stays `ConvergenceDeferred`, which gates nothing, until that epoch leaves the horizon.
+
+A Commit can arrive before its parent when both are on a side branch. The state that MDK holds for the Commit's source
+epoch is then another branch's, and it refuses the Commit's membership tag. That is no verdict on the Commit: it stays
+`ConvergenceDeferred` until a pass holds its parent or the epoch leaves the horizon. OpenMLS checks the tag before
+anything else that depends on the group state, so every later failure comes from the real parent and is final
+(`app_components::is_foreign_parent_error`). A replay remembers in memory which states are not a waiting Commit's
+parent (`ForeignParents`) and does not try those pairs again. Only while proposals are pending does it still make one try
+per state, because that try also judges them.
 
 Late commits are handled by their source epoch:
 

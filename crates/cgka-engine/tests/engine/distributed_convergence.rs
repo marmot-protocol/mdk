@@ -63,6 +63,8 @@ mod fork_epoch_scoring;
 mod high_water_tip;
 #[path = "distributed_convergence/historical_application_sender.rs"]
 mod historical_application_sender;
+#[path = "distributed_convergence/orphan_side_branch.rs"]
+mod orphan_side_branch;
 #[path = "distributed_convergence/phantom_own_commit_branch.rs"]
 mod phantom_own_commit_branch;
 #[path = "distributed_convergence/queued_send_order.rs"]
@@ -7017,64 +7019,6 @@ fn far_future_convergence_input_beyond_ceiling_does_not_gate_sends() {
     // The forged row is NOT dropped — it stays retained so it would gate again
     // (correctly) once the tip advances into `[anchor, ceiling]`.
     assert_message_state(&carol_storage, &far_future_msg, MessageState::Created);
-}
-
-/// mdk#962: a commit that parses structurally but fails OpenMLS validation
-/// against every reachable parent is terminal convergence input. Before the
-/// fix the replay bridge returned no candidate and no disposition, leaving the
-/// stored row `Created` and permanently gating every subsequent send.
-#[test]
-fn never_validating_commit_is_terminal_and_does_not_gate_sends() {
-    let mut alice = client(b"alice");
-    let (mut bob, bob_storage) = client_and_storage(b"bob");
-    let mut carol = client(b"carol");
-
-    let group_id = joined_group(
-        "never-validating-commit",
-        vec![alice.self_id()],
-        &mut alice,
-        &mut [&mut bob],
-    );
-
-    let (mut invalid_commit, _) =
-        stage_invite(&mut alice, &group_id, carol.fresh_key_package().unwrap());
-    let last = invalid_commit
-        .payload
-        .last_mut()
-        .expect("commit wire payload is non-empty");
-    *last ^= 0x01;
-    assert_eq!(
-        project_mls_message(&invalid_commit.payload)
-            .expect("signature-corrupted commit remains structurally projectable")
-            .source_epoch,
-        Some(1)
-    );
-
-    bob.buffer_openmls_convergence_message_at(&group_id, invalid_commit.clone(), 1_000)
-        .expect("invalid commit buffered");
-    let result = bob
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .expect("invalid commit classified");
-
-    assert!(result.dropped_messages.iter().any(|dropped| {
-        dropped.message_id == content_hex(&invalid_commit)
-            && dropped.kind == MessageKind::Commit
-            && dropped.reason == DroppedMessageReason::InvalidAgainstCandidateState
-    }));
-    assert_message_state(
-        &bob_storage,
-        &invalid_commit,
-        MessageState::EpochInvalidated,
-    );
-    assert!(!bob.has_pending_convergence_inputs(&group_id).unwrap());
-
-    let sent = bob
-        .send(app_message(
-            group_id.clone(),
-            app_payload_for(&bob, b"send after invalid commit"),
-        ))
-        .unwrap();
-    assert!(matches!(sent, SendResult::ApplicationMessage { .. }));
 }
 
 /// mdk#736 (related hardening): a `Created`/`Retryable` convergence row that

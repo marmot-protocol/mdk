@@ -74,6 +74,51 @@ impl<'a> ReplaySlice<'a> {
     }
 }
 
+/// For each waiting Commit, by message id, the epoch authenticators of the
+/// states that are not its parent. Such a fact never changes, so a later search
+/// does not try the Commit there again; a state it has not met yet still gets its
+/// try. Kept in memory only: after a restart each pair is tried once more.
+#[derive(Default)]
+pub(crate) struct ForeignParents(BTreeMap<String, BTreeSet<String>>);
+
+impl ForeignParents {
+    /// Forget Commits that no longer wait. `waiting` is sorted.
+    fn retain_waiting(&mut self, waiting: &[String]) {
+        self.0.retain(|id, _| waiting.binary_search(id).is_ok());
+    }
+}
+
+/// Identity of the state at `path`'s tip. The root has no candidate, so an empty
+/// replay reads it from the starting state.
+fn tip_authenticator<S: StorageProvider>(
+    ctx: ReplayContext<'_, S>,
+    path: &CandidatePathProbe,
+) -> Result<String, OpenMlsProjectionError> {
+    if let Some(authenticator) = path
+        .materialized
+        .as_ref()
+        .and_then(|candidate| candidate.epoch_authenticators.get(&path.tip_epoch))
+    {
+        return Ok(authenticator.clone());
+    }
+    let start = ctx.storage.probe(|storage| {
+        process_openmls_messages_inner(
+            storage,
+            ctx.group_id,
+            &[],
+            ctx.own_commits,
+            ctx.profile_policy,
+            None,
+            None,
+        )
+    })?;
+    start
+        .epoch_authenticators
+        .into_values()
+        .next()
+        .ok_or(OpenMlsProjectionError::MissingGroup)
+}
+
 pub(super) struct CandidateSearch {
     /// Sorted by source epoch first, so each epoch's commits are one range.
     commits: Vec<StoredCommitMessage>,
@@ -88,9 +133,6 @@ pub(super) struct CandidateSearch {
     completed: Vec<CandidatePathProbe>,
     unresolved_commit_ids: BTreeSet<String>,
     invalid_commit_drops: Vec<DroppedMessage>,
-    replay_rejected_commit_ids: BTreeMap<String, u64>,
-    waiting_for_proposal: BTreeSet<String>,
-    min_waiting_proposal_epoch: Option<u64>,
     materialized_commit_ids: BTreeSet<String>,
     seen_paths: BTreeSet<Vec<[u8; 32]>>,
 }
@@ -128,9 +170,6 @@ impl CandidateSearch {
             completed: Vec::new(),
             unresolved_commit_ids,
             invalid_commit_drops: Vec::new(),
-            replay_rejected_commit_ids: BTreeMap::new(),
-            waiting_for_proposal: BTreeSet::new(),
-            min_waiting_proposal_epoch: None,
             materialized_commit_ids: BTreeSet::new(),
             seen_paths: BTreeSet::from([Vec::new()]),
         })
@@ -141,6 +180,7 @@ impl CandidateSearch {
         ctx: ReplayContext<'_, S>,
         budget: &mut ReplayBudget,
         slice: &mut ReplaySlice<'_>,
+        foreign_parents: &mut ForeignParents,
     ) -> Result<bool, OpenMlsProjectionError> {
         loop {
             let Some((path, mut index, mut extended)) = self
@@ -180,6 +220,10 @@ impl CandidateSearch {
             let epoch_end = self
                 .commits
                 .partition_point(|commit| commit.source_epoch <= path.tip_epoch);
+            let mut tip = None;
+            // A try also judges the proposals pending at the tip, so they still
+            // get one even where every Commit is known to be foreign.
+            let mut proposals_judged = self.pending_proposals.is_empty();
             while index < epoch_end {
                 let commit = &self.commits[index];
                 if path.digests.contains(&commit.digest) {
@@ -192,11 +236,23 @@ impl CandidateSearch {
                     index += 1;
                     continue;
                 }
+                let commit_id = commit.message.id.to_string();
+                if proposals_judged && let Some(foreign) = foreign_parents.0.get(&commit_id) {
+                    let tip = match &mut tip {
+                        Some(tip) => tip,
+                        None => tip.insert(tip_authenticator(ctx, &path)?),
+                    };
+                    if foreign.contains(tip) {
+                        index += 1;
+                        continue;
+                    }
+                }
                 if !slice.start_probe() {
                     self.active = Some((path, index, extended));
                     return Ok(false);
                 }
                 index += 1;
+                proposals_judged = true;
                 self.seen_paths.insert(digests.clone());
                 let mut messages = path.messages.clone();
                 messages.push(commit.message.clone());
@@ -214,26 +270,23 @@ impl CandidateSearch {
                     budget,
                     &mut self.invalid_commit_drops,
                 )? {
-                    CandidatePathProbeResult::Materialized(Some(candidate)) => {
-                        self.materialized_commit_ids
-                            .insert(commit.message.id.to_string());
+                    CandidatePathProbeResult::Materialized(candidate) => {
+                        self.materialized_commit_ids.insert(commit_id);
                         candidate
                     }
-                    CandidatePathProbeResult::MissingProposal => {
-                        self.waiting_for_proposal
-                            .insert(commit.message.id.to_string());
-                        self.min_waiting_proposal_epoch = Some(
-                            self.min_waiting_proposal_epoch
-                                .map_or(commit.source_epoch, |min| min.min(commit.source_epoch)),
-                        );
+                    CandidatePathProbeResult::ForeignParent => {
+                        let tip = match &mut tip {
+                            Some(tip) => tip,
+                            None => tip.insert(tip_authenticator(ctx, &path)?),
+                        };
+                        foreign_parents
+                            .0
+                            .entry(commit_id)
+                            .or_default()
+                            .insert(tip.clone());
                         continue;
                     }
-                    CandidatePathProbeResult::Materialized(None) => {
-                        self.replay_rejected_commit_ids
-                            .entry(commit.message.id.to_string())
-                            .or_insert(commit.source_epoch);
-                        continue;
-                    }
+                    CandidatePathProbeResult::MissingProposal => continue,
                     CandidatePathProbeResult::InvalidCommit {
                         message_id,
                         rejection_category,
@@ -262,29 +315,7 @@ impl CandidateSearch {
         }
     }
 
-    pub(super) fn finish(mut self) -> StoredOpenMlsCandidatePathResult {
-        for (message_id, source_epoch) in &self.replay_rejected_commit_ids {
-            if self.materialized_commit_ids.contains(message_id) {
-                continue;
-            }
-            // Another parent may have rejected the same commit. A missing
-            // dependency at this epoch — or an earlier epoch whose child state
-            // could not be probed yet — still leaves a path open for later
-            // validation.
-            if self.waiting_for_proposal.contains(message_id)
-                || self
-                    .min_waiting_proposal_epoch
-                    .is_some_and(|waiting_epoch| waiting_epoch < *source_epoch)
-            {
-                continue;
-            }
-            self.invalid_commit_drops.push(DroppedMessage {
-                message_id: message_id.clone(),
-                kind: MessageKind::Commit,
-                reason: DroppedMessageReason::InvalidAgainstCandidateState,
-                rejection_category: None,
-            });
-        }
+    pub(super) fn finish(self) -> StoredOpenMlsCandidatePathResult {
         let terminal_commit_ids = self
             .invalid_commit_drops
             .iter()
@@ -484,6 +515,7 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
     pass_generation: u64,
     slot: &mut Option<CanonicalReplay>,
     slice: &mut ReplaySlice<'_>,
+    foreign_parents: &mut ForeignParents,
 ) -> Result<Option<CanonicalizationResult>, OpenMlsProjectionError> {
     let mut source = ReplaySource::load(
         storage,
@@ -565,7 +597,7 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
                 profile_policy: work.profile_policy,
             };
             if let Some(search) = &mut work.search {
-                if !search.advance(ctx, &mut work.budget, slice)? {
+                if !search.advance(ctx, &mut work.budget, slice, foreign_parents)? {
                     return Ok(false);
                 }
                 let mut paths = work.search.take().expect("completed search").finish();
@@ -639,6 +671,7 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
         Err(error) => Err(error),
         Ok(Some(true)) => {
             let paths = work.paths.expect("completed candidate search");
+            foreign_parents.retain_waiting(&paths.unmaterialized_commit_ids);
             let batch = SharedSeenBatch {
                 batch: OpenMlsCanonicalizationBatch {
                     state,
@@ -708,6 +741,7 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
     max_contexts: usize,
     slot: &mut Option<PeelReplay>,
     slice: &mut ReplaySlice<'_>,
+    foreign_parents: &mut ForeignParents,
 ) -> Result<Option<CandidateBranchPeel>, CandidateBranchPeelFailure> {
     let fail = |error| CandidateBranchPeelFailure::new(error, 0);
     let mut source = ReplaySource::load(storage, group, anchor, None).map_err(fail)?;
@@ -781,7 +815,7 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
                 profile_policy: work.profile_policy,
             };
             if let Some(search) = &mut work.search {
-                if !search.advance(ctx, &mut work.budget, slice)? {
+                if !search.advance(ctx, &mut work.budget, slice, foreign_parents)? {
                     return Ok(false);
                 }
                 let paths = work.search.take().expect("completed search").finish();

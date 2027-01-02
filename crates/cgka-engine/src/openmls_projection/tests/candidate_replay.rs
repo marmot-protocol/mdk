@@ -350,7 +350,7 @@ fn candidate_probe_preserves_a_real_proposal_rejection() {
     assert!(
         matches!(
             probe,
-            super::CandidatePathProbeResult::Materialized(Some(ref candidate))
+            super::CandidatePathProbeResult::Materialized(ref candidate)
                 if candidate.commit_message_ids == vec![hex::encode(commits[0].id.as_slice())]
         ),
         "an unrelated valid commit must still materialize past an unauthorized proposal: {probe:?}"
@@ -388,7 +388,7 @@ fn a_proposal_sealed_on_a_rival_branch_does_not_fail_this_path() {
     let (rival_probe, rival_rejected) =
         probe_path_with_rejections(&storage, &group_id, std::slice::from_ref(&rival), pending);
     match rival_probe {
-        super::CandidatePathProbeResult::Materialized(Some(candidate)) => {
+        super::CandidatePathProbeResult::Materialized(candidate) => {
             assert_eq!(candidate.tip_epoch, fork_epoch + 1);
             assert_eq!(
                 candidate.commit_message_ids,
@@ -422,7 +422,7 @@ fn a_proposal_sealed_on_a_rival_branch_does_not_fail_this_path() {
     assert!(
         matches!(
             sealing_probe,
-            super::CandidatePathProbeResult::Materialized(Some(_))
+            super::CandidatePathProbeResult::Materialized(_)
         ),
         "sealing branch commit must still materialize: {sealing_probe:?}"
     );
@@ -512,7 +512,7 @@ fn strict_cutover_legacy_add_proposal_rejected_in_direct_replay() {
     .unwrap();
     assert!(rejected.iter().any(|drop| drop.message_id == msg_hex));
     assert!(
-        matches!(probe, super::CandidatePathProbeResult::Materialized(None)),
+        matches!(probe, super::CandidatePathProbeResult::InvalidCommit { .. }),
         "{probe:?}"
     );
 }
@@ -688,7 +688,7 @@ fn search_paths(
         group_id,
         &inputs.own_commits,
         ReplayProfilePolicy::default(),
-        |ctx| search.advance(ctx, budget, slice),
+        |ctx| search.advance(ctx, budget, slice, &mut super::ForeignParents::default()),
     );
     assert!(done.unwrap());
     search.finish()
@@ -737,6 +737,7 @@ fn peel(
         group_id,
         epoch.saturating_sub(max_rewind_commits),
         max_rewind_commits,
+        &mut super::ForeignParents::default(),
     )
     .expect("a branch survey over healthy storage")
 }
@@ -747,6 +748,7 @@ fn survey(
     group_id: &GroupId,
     anchor: u64,
     max_rewind_commits: u64,
+    foreign_parents: &mut super::ForeignParents,
 ) -> Result<CandidateBranchPeel, super::CandidateBranchPeelFailure> {
     super::candidate_peel_slice(
         storage,
@@ -757,6 +759,7 @@ fn survey(
         MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS,
         &mut None,
         &mut super::ReplaySlice::unlimited(),
+        foreign_parents,
     )
     .map(|survey| survey.expect("an unlimited slice finishes"))
 }
@@ -780,6 +783,7 @@ fn sliced_peel(
             MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS,
             &mut slot,
             &mut super::ReplaySlice::new(&StoppedClock, Duration::ZERO, 1),
+            &mut super::ForeignParents::default(),
         )
         .expect("a halted survey is a complete result, not a storage error");
         assert_eq!(replay_state(storage, group_id), before);
@@ -946,7 +950,14 @@ fn resumable_search_matches_original_bfs_without_repeating_probes() {
                 &group_id,
                 &inputs.own_commits,
                 ReplayProfilePolicy::default(),
-                |ctx| search.advance(ctx, &mut budget, slice),
+                |ctx| {
+                    search.advance(
+                        ctx,
+                        &mut budget,
+                        slice,
+                        &mut super::ForeignParents::default(),
+                    )
+                },
             )
             .unwrap();
             assert!(budget.consumed - consumed <= limit as u64);
@@ -990,6 +1001,101 @@ fn select_at(
         100_000,
     )
     .unwrap()
+}
+
+/// [`select_at`], going on from what earlier searches learned.
+fn select_knowing(
+    storage: &SqliteAccountStorage,
+    group_id: &GroupId,
+    epoch: u64,
+    foreign_parents: &mut super::ForeignParents,
+) -> super::CanonicalizationResult {
+    super::canonicalize_stored_slice(
+        storage,
+        group_id,
+        reconstruction_state(epoch),
+        super::CanonicalizationPolicy::default(),
+        100_000,
+        Default::default(),
+        0,
+        &mut None,
+        &mut super::ReplaySlice::unlimited(),
+        foreign_parents,
+    )
+    .unwrap()
+    .expect("an unlimited slice finishes")
+}
+
+/// An orphan is tried once against each state that could be its parent, not in
+/// every pass, and still finds its parent when that arrives.
+#[test]
+fn an_orphan_is_not_tried_again_until_a_new_state_could_be_its_parent() {
+    let (mut alice, alice_storage) = build_client(b"orphan-alice");
+    let (mut bob, bob_storage) = build_client(b"orphan-bob");
+    let group_id = group_with(&mut alice, &mut [&mut bob]);
+    let sender = alice.self_id();
+    let canonical = rival_commit(&alice_storage, &sender, &group_id);
+    let parent = rival_commit_inner(&alice_storage, &sender, &group_id, true);
+    let orphan = rival_commit(&alice_storage, &sender, &group_id);
+    adopt_branch(&bob_storage, &group_id, &canonical);
+    admit_messages(&bob_storage, &group_id, std::slice::from_ref(&orphan));
+
+    let known = &mut super::ForeignParents::default();
+    let mut select = || {
+        let before = super::resumable::REPLAY_PROBES.get();
+        let result = select_knowing(&bob_storage, &group_id, 2, known);
+        (result, super::resumable::REPLAY_PROBES.get() - before)
+    };
+    for expected_probes in [1, 0, 0] {
+        let (result, probes) = select();
+        assert_eq!(probes, expected_probes);
+        assert_eq!(
+            result
+                .deferred_messages
+                .iter()
+                .map(|deferred| (deferred.message_id.clone(), deferred.reason))
+                .collect::<Vec<_>>(),
+            vec![(
+                hex::encode(orphan.id.as_slice()),
+                crate::canonicalization::DeferredMessageReason::MissingCandidateParent
+            )],
+            "a skipped try is no verdict"
+        );
+    }
+
+    admit_messages(&bob_storage, &group_id, std::slice::from_ref(&parent));
+    let (result, _) = select();
+    assert_eq!(
+        result.accepted_commits,
+        [&parent, &orphan].map(|commit| hex::encode(commit.id.as_slice()))
+    );
+}
+
+/// What earlier searches learned about orphans saves tries, not verdicts: a
+/// proposal that arrives later is judged as in a search from nothing.
+#[test]
+fn a_known_orphan_does_not_hide_a_later_proposal_from_its_verdict() {
+    let (_root, storage, group_id, messages) = encrypted_replay_graph_fixture(2, 3, 2);
+    let [canonical, _, _, orphan, _, second_orphan] =
+        <[TransportMessage; 6]>::try_from(messages).unwrap();
+    adopt_branch(&storage, &group_id, &canonical);
+    admit_messages(&storage, &group_id, &[orphan, second_orphan]);
+    let known = &mut super::ForeignParents::default();
+    select_knowing(&storage, &group_id, 2, known);
+
+    let proposal = observer_self_update_proposal(&storage, &group_id);
+    admit_messages(&storage, &group_id, std::slice::from_ref(&proposal));
+    let before = super::resumable::REPLAY_PROBES.get();
+    let result = select_knowing(&storage, &group_id, 2, known);
+    let probes = super::resumable::REPLAY_PROBES.get() - before;
+
+    assert_eq!(result.dropped_messages.len(), 1);
+    assert_eq!(
+        result.dropped_messages[0].message_id,
+        hex::encode(proposal.id.as_slice())
+    );
+    assert_eq!(probes, 1, "one try judges the proposal for both orphans");
+    assert_eq!(result.deferred_messages.len(), 2);
 }
 
 fn apply_selected(
@@ -1045,6 +1151,7 @@ fn resumable_selection_and_peeling_restore_historical_state_and_match_complete_r
                 1,
                 &mut slot,
                 &mut super::ReplaySlice::new(&StoppedClock, Duration::MAX, limit),
+                &mut super::ForeignParents::default(),
             )
             .unwrap();
             assert!(storage.list_queued_outbound_intents(&group_id).unwrap() == queued);
@@ -1089,6 +1196,7 @@ fn resumable_selection_and_peeling_restore_historical_state_and_match_complete_r
             8,
             &mut slot,
             &mut super::ReplaySlice::new(&StoppedClock, Duration::MAX, 1),
+            &mut super::ForeignParents::default(),
         )
         .unwrap();
         slices += 1;
@@ -1273,9 +1381,18 @@ fn sending_finishes_the_survey_that_the_background_began() {
             deferred_peel: None,
         })
         .unwrap();
+    // The selection knows from the survey which states are no commit's parent.
     let from_nothing = probes_in(|| {
-        peel(&observer.storage, &observer.group_id, V1_MAX_REWIND_COMMITS);
-        select_at(&observer.storage, &observer.group_id, 1);
+        let known = &mut super::ForeignParents::default();
+        survey(
+            &observer.storage,
+            &observer.group_id,
+            0,
+            V1_MAX_REWIND_COMMITS,
+            known,
+        )
+        .unwrap();
+        select_knowing(&observer.storage, &observer.group_id, 1, known);
     });
     assert_sending_finishes_what_the_background_began(&mut observer, from_nothing);
     assert!(observer.engine.peel_replays.is_empty());
@@ -1305,6 +1422,7 @@ fn a_proposal_rejected_during_a_selection_leaves_its_commit_to_the_next_pass() {
             generation,
             slot,
             &mut slice,
+            &mut super::ForeignParents::default(),
         )
         .unwrap()
     };
@@ -1369,6 +1487,7 @@ fn resumable_frozen_membership_ignores_later_arrivals_and_new_pass_discards_prog
             generation,
             slot,
             &mut slice,
+            &mut super::ForeignParents::default(),
         )
         .unwrap()
     };
@@ -1425,6 +1544,7 @@ fn resumable_invalidation_restart_panic_and_cumulative_budget_preserve_state() {
             1,
             slot,
             &mut super::ReplaySlice::new(&StoppedClock, Duration::ZERO, 32),
+            &mut super::ForeignParents::default(),
         )
     };
     assert!(advance(&mut slot, Default::default()).unwrap().is_none());
@@ -1521,6 +1641,7 @@ fn resumable_progress_is_discarded_when_a_retained_snapshot_is_replaced() {
                 1,
                 &mut slot,
                 &mut super::ReplaySlice::new(&StoppedClock, Duration::ZERO, 1),
+                &mut super::ForeignParents::default(),
             )
             .unwrap();
             slot.as_ref().unwrap().completed_probes()
@@ -1598,7 +1719,14 @@ fn candidate_reconstruction_measurement() {
                     &group_id,
                     &inputs.own_commits,
                     ReplayProfilePolicy::default(),
-                    |ctx| search.advance(ctx, &mut sliced_budget, slice),
+                    |ctx| {
+                        search.advance(
+                            ctx,
+                            &mut sliced_budget,
+                            slice,
+                            &mut super::ForeignParents::default(),
+                        )
+                    },
                 )
                 .unwrap();
                 slice_times.push(start.elapsed().as_micros());
@@ -2546,6 +2674,7 @@ fn a_lost_own_commit_checkpoint_halts_enumeration_and_keeps_the_fork() {
                     1,
                     &mut slot,
                     &mut super::ReplaySlice::new(&StoppedClock, Duration::ZERO, 1),
+                    &mut super::ForeignParents::default(),
                 )
                 .expect("missing checkpoint has a complete canonicalization verdict");
                 assert_eq!(replay_state(&alice_storage, &group_id), before);
@@ -2803,6 +2932,7 @@ fn an_evicted_candidate_is_silent_and_preserves_readable_rivals() {
             MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS,
             &mut slot,
             &mut super::ReplaySlice::new(&StoppedClock, Duration::MAX, 1),
+            &mut super::ForeignParents::default(),
         )
         .expect("an evicted candidate cannot fail a sliced survey");
         slices += 1;
@@ -2834,6 +2964,7 @@ fn uncontested_peel_skips_replay_state_fingerprint() {
         8,
         &mut None,
         &mut super::ReplaySlice::unlimited(),
+        &mut super::ForeignParents::default(),
     )
     .unwrap()
     .unwrap();
@@ -2964,7 +3095,15 @@ fn candidate_survey_snapshot_failures_keep_state_and_consumed_work() {
     let fingerprint = storage.group_replay_state_fingerprint(&group_id).unwrap();
     let ledger = storage.list_messages(&group_id, EpochId(0)).unwrap();
     let queued = storage.list_queued_outbound_intents(&group_id).unwrap();
-    let survey = || survey(&storage, &group_id, 0, V1_MAX_REWIND_COMMITS);
+    let survey = || {
+        survey(
+            &storage,
+            &group_id,
+            0,
+            V1_MAX_REWIND_COMMITS,
+            &mut super::ForeignParents::default(),
+        )
+    };
     let healthy = survey().unwrap();
     assert!(healthy.contested && healthy.contexts.len() >= 2);
     assert!(healthy.replay_probe_count > 0);
@@ -3006,6 +3145,7 @@ fn candidate_survey_snapshot_failures_keep_state_and_consumed_work() {
             MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS,
             slot,
             &mut super::ReplaySlice::new(&StoppedClock, Duration::ZERO, 1),
+            &mut super::ForeignParents::default(),
         )
     };
     for spent in [0, 2] {
@@ -3202,7 +3342,7 @@ fn candidate_probe_drops_forbidden_safe_aad_proposal_without_blocking_honest_com
         },
     )
     .unwrap();
-    let super::CandidatePathProbeResult::Materialized(Some(candidate)) = probe else {
+    let super::CandidatePathProbeResult::Materialized(candidate) = probe else {
         panic!(
             "honest commit must still materialize alongside forbidden Safe AAD proposal: {probe:?}"
         );

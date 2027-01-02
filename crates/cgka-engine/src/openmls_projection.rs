@@ -55,7 +55,8 @@ mod graph_tests;
 pub(crate) mod group_activity;
 mod resumable;
 pub(crate) use resumable::{
-    CanonicalReplay, PeelReplay, ReplaySlice, candidate_peel_slice, canonicalize_stored_slice,
+    CanonicalReplay, ForeignParents, PeelReplay, ReplaySlice, candidate_peel_slice,
+    canonicalize_stored_slice,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,6 +188,7 @@ struct StoredOpenMlsCandidatePathResult {
     invalid_commit_drops: Vec<DroppedMessage>,
     /// Stored commit inputs that could not reach any candidate parent in this
     /// frozen batch and did not fail validation terminally.
+    /// Sorted.
     unmaterialized_commit_ids: Vec<String>,
 }
 
@@ -251,6 +253,8 @@ impl ReplayBudget {
 struct ReplayFeedback<'a> {
     rejected_proposals: &'a mut Vec<DroppedMessage>,
     missing_proposal: bool,
+    /// The state a Commit was tried against is not its parent.
+    foreign_parent: bool,
 }
 
 impl<'a> ReplayFeedback<'a> {
@@ -258,14 +262,19 @@ impl<'a> ReplayFeedback<'a> {
         Self {
             rejected_proposals,
             missing_proposal: false,
+            foreign_parent: false,
         }
     }
 }
 
 #[derive(Clone, Debug)]
 enum CandidatePathProbeResult {
+    /// The path's tip is not the Commit's parent, which says nothing about
+    /// whether the Commit is valid.
+    ForeignParent,
     MissingProposal,
-    Materialized(Option<OpenMlsMaterializedCandidate>),
+    Materialized(OpenMlsMaterializedCandidate),
+    /// The Commit's own parent refused it, which is final.
     InvalidCommit {
         message_id: String,
         rejection_category: Option<cgka_traits::ingest::ProposalRejectionCategory>,
@@ -1392,6 +1401,7 @@ pub fn canonicalize_stored_openmls_messages<S: StorageProvider>(
         0,
         &mut None,
         &mut ReplaySlice::unlimited(),
+        &mut ForeignParents::default(),
     )?;
     Ok(result.expect("an unlimited slice finishes"))
 }
@@ -2109,24 +2119,19 @@ fn append_missing_parent_deferred_commits(
     result: &mut CanonicalizationResult,
     message_ids: Vec<String>,
 ) {
-    for message_id in message_ids {
-        if result
-            .deferred_messages
-            .iter()
-            .any(|existing| existing.message_id == message_id)
-            || result
-                .dropped_messages
-                .iter()
-                .any(|existing| existing.message_id == message_id)
-        {
-            continue;
-        }
-        result.deferred_messages.push(DeferredMessage {
-            message_id,
-            kind: MessageKind::Commit,
-            reason: DeferredMessageReason::MissingCandidateParent,
-        });
-    }
+    let deferred = result.deferred_messages.iter().map(|m| &m.message_id);
+    let dropped = result.dropped_messages.iter().map(|m| &m.message_id);
+    let decided: BTreeSet<String> = deferred.chain(dropped).cloned().collect();
+    result.deferred_messages.extend(
+        message_ids
+            .into_iter()
+            .filter(|message_id| !decided.contains(message_id))
+            .map(|message_id| DeferredMessage {
+                message_id,
+                kind: MessageKind::Commit,
+                reason: DeferredMessageReason::MissingCandidateParent,
+            }),
+    );
     result.deferred_messages.sort();
 }
 
@@ -2496,13 +2501,6 @@ fn build_stored_openmls_candidate_paths_reference<S: StorageProvider>(
     }];
     let mut completed = Vec::new();
     let mut invalid_commit_drops = Vec::new();
-    // A structurally valid commit can still fail OpenMLS validation against
-    // every candidate parent state. Track those failed probes separately from
-    // commits that materialize on at least one branch: only the former are
-    // terminal once the BFS has exhausted every reachable parent (#962).
-    let mut replay_rejected_commit_ids = BTreeMap::new();
-    let mut waiting_for_proposal = BTreeSet::new();
-    let mut min_waiting_proposal_epoch: Option<u64> = None;
     let mut materialized_commit_ids = BTreeSet::new();
     let mut seen_paths = BTreeSet::from([Vec::<[u8; 32]>::new()]);
 
@@ -2532,24 +2530,12 @@ fn build_stored_openmls_candidate_paths_reference<S: StorageProvider>(
                     budget,
                     &mut invalid_commit_drops,
                 )? {
-                    CandidatePathProbeResult::Materialized(Some(candidate)) => {
+                    CandidatePathProbeResult::Materialized(candidate) => {
                         materialized_commit_ids.insert(commit.message.id.to_string());
                         candidate
                     }
-                    CandidatePathProbeResult::MissingProposal => {
-                        waiting_for_proposal.insert(commit.message.id.to_string());
-                        min_waiting_proposal_epoch = Some(
-                            min_waiting_proposal_epoch
-                                .map_or(commit.source_epoch, |min| min.min(commit.source_epoch)),
-                        );
-                        continue;
-                    }
-                    CandidatePathProbeResult::Materialized(None) => {
-                        replay_rejected_commit_ids
-                            .entry(commit.message.id.to_string())
-                            .or_insert(commit.source_epoch);
-                        continue;
-                    }
+                    CandidatePathProbeResult::ForeignParent
+                    | CandidatePathProbeResult::MissingProposal => continue,
                     CandidatePathProbeResult::InvalidCommit {
                         message_id,
                         rejection_category,
@@ -2600,22 +2586,6 @@ fn build_stored_openmls_candidate_paths_reference<S: StorageProvider>(
         }
     }
 
-    for (message_id, source_epoch) in &replay_rejected_commit_ids {
-        if materialized_commit_ids.contains(message_id) {
-            continue;
-        }
-        if waiting_for_proposal.contains(message_id)
-            || min_waiting_proposal_epoch.is_some_and(|waiting_epoch| waiting_epoch < *source_epoch)
-        {
-            continue;
-        }
-        invalid_commit_drops.push(DroppedMessage {
-            message_id: message_id.clone(),
-            kind: MessageKind::Commit,
-            reason: DroppedMessageReason::InvalidAgainstCandidateState,
-            rejection_category: None,
-        });
-    }
     let terminal_commit_ids = invalid_commit_drops
         .iter()
         .filter(|dropped| dropped.kind == MessageKind::Commit)
@@ -2750,12 +2720,20 @@ fn probe_candidate_path<S: StorageProvider>(
     budget: &mut ReplayBudget,
     rejected_proposals: &mut Vec<DroppedMessage>,
 ) -> Result<CandidatePathProbeResult, OpenMlsProjectionError> {
+    let commit_id = messages
+        .last()
+        .map(|commit| commit.id.to_string())
+        .expect("a probed path ends in the commit it tries");
     let path = OpenMlsCandidatePath {
         branch_id: branch_id_for_path_digests(digests),
         messages,
     };
     let replay_paths = [pending.fold_into(&path)?];
     let mut feedback = ReplayFeedback::new(rejected_proposals);
+    let invalid = CandidatePathProbeResult::InvalidCommit {
+        message_id: commit_id,
+        rejection_category: None,
+    };
     match materialize_openmls_candidate_paths_budgeted(
         ctx,
         &replay_paths,
@@ -2763,7 +2741,9 @@ fn probe_candidate_path<S: StorageProvider>(
         Some(&mut feedback),
         LateApplicationEnrichment::Skip,
     ) {
-        Ok(mut candidates) => Ok(CandidatePathProbeResult::Materialized(candidates.pop())),
+        Ok(mut candidates) => Ok(candidates
+            .pop()
+            .map_or(invalid, CandidatePathProbeResult::Materialized)),
         // Authentication identified the candidate parent, so a committer who is
         // not an admin there is terminal `authorization_failed`
         // (`protocol-core/convergence.md`), like a proposal that fails its own
@@ -2787,7 +2767,10 @@ fn probe_candidate_path<S: StorageProvider>(
         Err(OpenMlsProjectionError::Replay(_)) if feedback.missing_proposal => {
             Ok(CandidatePathProbeResult::MissingProposal)
         }
-        Err(OpenMlsProjectionError::Replay(_)) => Ok(CandidatePathProbeResult::Materialized(None)),
+        Err(OpenMlsProjectionError::Replay(_)) if feedback.foreign_parent => {
+            Ok(CandidatePathProbeResult::ForeignParent)
+        }
+        Err(OpenMlsProjectionError::Replay(_)) => Ok(invalid),
         Err(err) => Err(err),
     }
 }
@@ -3460,6 +3443,7 @@ pub(crate) fn initial_high_water_tip<S: StorageProvider>(
         0,
         &mut None,
         &mut ReplaySlice::unlimited(),
+        &mut ForeignParents::default(),
     );
     match result {
         Ok(result) => Ok(result
@@ -4209,7 +4193,13 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         ProcessedMessageContent::StagedCommitMessage(_)
                             | ProcessedMessageContent::OwnPendingCommit
                     ) => {}
-                Err(error) => return Err(replay_error("authenticate own commit parent", error)),
+                Err(error) => {
+                    if let Some(feedback) = feedback {
+                        feedback.foreign_parent =
+                            crate::app_components::is_foreign_parent_error(&error);
+                    }
+                    return Err(replay_error("authenticate own commit parent", error));
+                }
                 Ok(_) => {
                     return Err(OpenMlsProjectionError::Replay(
                         "own checkpoint lacks authenticated commit content".into(),
@@ -4381,12 +4371,12 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         rejection_category: Some(category),
                     });
                 }
-                if matches!(
-                    err,
-                    ProcessMessageError::InvalidCommit(StageCommitError::MissingProposal)
-                ) && let Some(feedback) = feedback
-                {
-                    feedback.missing_proposal = !references_terminal_proposal(
+                if let Some(feedback) = feedback {
+                    feedback.foreign_parent = crate::app_components::is_foreign_parent_error(&err);
+                    feedback.missing_proposal = matches!(
+                        err,
+                        ProcessMessageError::InvalidCommit(StageCommitError::MissingProposal)
+                    ) && !references_terminal_proposal(
                         storage,
                         &provider,
                         &mut mls_group,
@@ -4439,11 +4429,14 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                 // `RejectedProposal` on direct replay and selected apply.
                 // The selected apply replays only proposals a selected commit
                 // consumed, so there any failure still fails the apply.
+                // A path that removed this device refuses the proposal before it
+                // authenticates anything, which says no more about the commit.
                 if accepted.is_none()
-                    && crate::app_components::is_parent_dependent_process_message_error(
-                        &err,
-                        ContentType::Proposal,
-                    )
+                    && (crate::app_components::is_foreign_parent_error(&err)
+                        || crate::app_components::is_parent_dependent_process_message_error(
+                            &err,
+                            ContentType::Proposal,
+                        ))
                 {
                     observations.push(ignored(message_id));
                     continue;

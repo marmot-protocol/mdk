@@ -247,18 +247,10 @@ fn a_late_branch_from_a_pruned_epoch_is_stale_after_the_tip_falls() {
         group.settle(&z[1..]);
         group.assert_tips(7, 8);
         assert!(!group.is_unrecoverable());
-        // The specification defers these. MDK ends a commit at once when it
-        // fails against the state it holds for that epoch. Neither replays
-        // them, and neither leaves them gating the group.
+        // Their parent is gone, so no state authenticates them: they wait for
+        // the horizon without gating the group.
         for commit in &z[1..] {
-            assert!(
-                matches!(
-                    group.state_of(commit),
-                    MessageState::ConvergenceDeferred | MessageState::EpochInvalidated
-                ),
-                "{:?}",
-                group.state_of(commit)
-            );
+            assert_eq!(group.state_of(commit), MessageState::ConvergenceDeferred);
         }
 
         // `Y` still forks inside the horizon, so a late child of it is replayed

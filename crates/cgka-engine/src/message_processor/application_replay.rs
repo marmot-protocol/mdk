@@ -61,8 +61,11 @@ impl<S: StorageProvider> Engine<S> {
         }
         let tip = group.epoch.0;
         let mut fresh = Vec::new();
-        let mut parked = Vec::new();
-        let mut rival_branch_parked = false;
+        // Lowest epochs first, so rows this drain withholds never crowd out the
+        // rows it can act on.
+        let mut parked = BTreeMap::new();
+        let mut first_parked_commit = None;
+        let mut scanned = 0_usize;
         self.storage.visit_messages_in_states(
             group_id,
             &[
@@ -79,15 +82,21 @@ impl<S: StorageProvider> Engine<S> {
                     .with(|count| count.set(count.get() + 1));
                 let parked_row = record.state == MessageState::ConvergenceDeferred;
                 match Self::retained_convergence_row(&record, tip) {
-                    Some(RetainedConvergenceRow::Application(message)) if parked_row => {
-                        if parked.len() < limit {
-                            parked.push(message);
+                    Some(RetainedConvergenceRow::Application { epoch, message }) if parked_row => {
+                        parked.insert((epoch, scanned), message);
+                        scanned += 1;
+                        if parked.len() > limit {
+                            parked.pop_last();
                         }
                     }
-                    Some(RetainedConvergenceRow::Application(message)) => fresh.push(message),
-                    Some(RetainedConvergenceRow::Commit) => {
-                        rival_branch_parked |= parked_row;
+                    Some(RetainedConvergenceRow::Application { message, .. }) => {
+                        fresh.push(message);
                     }
+                    Some(RetainedConvergenceRow::Commit { epoch }) if parked_row => {
+                        first_parked_commit =
+                            Some(first_parked_commit.map_or(epoch, |first: u64| first.min(epoch)));
+                    }
+                    Some(RetainedConvergenceRow::Commit { .. }) => {}
                     None => {}
                 }
                 fresh.len() < limit
@@ -98,13 +107,16 @@ impl<S: StorageProvider> Engine<S> {
         // applications alongside it. Draining one against the branch that
         // currently wins would give it the terminal verdict the pass
         // deliberately withheld — and reporting it as pending work would rearm
-        // the scheduler forever on a row nothing may dispose of. So the parked
-        // set waits while any branch edge is still reconsiderable.
+        // the scheduler forever on a row nothing may dispose of. So a parked
+        // application waits while a branch edge below its epoch is still
+        // reconsiderable. An application's branch always has such an edge, the
+        // one that left the canonical branch. A parked commit at or above the
+        // application's epoch cannot lead to it: it is often an orphan waiting
+        // for its parent, and any member can forge one, so it must not withhold
+        // canonical messages for as long as the tip stands still.
         //
         // Two facts make "a commit is parked" the right question, rather than
-        // the broader "a commit is pending", which a single forged
-        // beyond-ceiling row could use to hold every parked application out of
-        // this drain for as long as the tip stands still:
+        // the broader "a commit is pending":
         //
         // * A commit that still owes a verdict keeps this drain unreachable. A
         //   `Created`/`Retryable` commit inside `[anchor, ceiling]` gates
@@ -143,10 +155,15 @@ impl<S: StorageProvider> Engine<S> {
         // `PASS_OPENING_STATES` nor `OUTBOUND_GATING_STATES`) — so a fork frozen
         // with no further input keeps its parked rows until some other input
         // opens the next pass.
-        if !rival_branch_parked {
-            fresh.append(&mut parked);
-            fresh.truncate(limit);
-        }
+        fresh.extend(
+            parked
+                .into_iter()
+                .take_while(|((epoch, _), _)| {
+                    first_parked_commit.is_none_or(|first| *epoch <= first)
+                })
+                .map(|(_, message)| message),
+        );
+        fresh.truncate(limit);
         Ok(fresh)
     }
 
@@ -156,8 +173,8 @@ impl<S: StorageProvider> Engine<S> {
         tip: u64,
     ) -> Option<TransportMessage> {
         match Self::retained_convergence_row(record, tip)? {
-            RetainedConvergenceRow::Application(message) => Some(message),
-            RetainedConvergenceRow::Commit => None,
+            RetainedConvergenceRow::Application { message, .. } => Some(message),
+            RetainedConvergenceRow::Commit { .. } => None,
         }
     }
 
@@ -179,7 +196,9 @@ impl<S: StorageProvider> Engine<S> {
         let message = payload.as_openmls_wire()?;
         let projection = project_mls_message(&message.payload).ok()?;
         match projection.kind {
-            OpenMlsContentKind::Commit => Some(RetainedConvergenceRow::Commit),
+            OpenMlsContentKind::Commit => Some(RetainedConvergenceRow::Commit {
+                epoch: projection.source_epoch?,
+            }),
             OpenMlsContentKind::Application => {
                 // Locally authored inputs already have a send-side projection.
                 // Their durable stamps remain branch witnesses; encryption-only
@@ -189,8 +208,11 @@ impl<S: StorageProvider> Engine<S> {
                 }
                 projection
                     .source_epoch
-                    .is_some_and(|epoch| epoch <= tip)
-                    .then(|| RetainedConvergenceRow::Application(message.clone()))
+                    .filter(|epoch| *epoch <= tip)
+                    .map(|epoch| RetainedConvergenceRow::Application {
+                        epoch,
+                        message: message.clone(),
+                    })
             }
             OpenMlsContentKind::Proposal
             | OpenMlsContentKind::Welcome
@@ -371,9 +393,12 @@ impl<S: StorageProvider> Engine<S> {
 /// A retained convergence row the application drain can act on.
 enum RetainedConvergenceRow {
     /// An inbound application whose source epoch the canonical tip has reached.
-    Application(TransportMessage),
+    Application {
+        epoch: u64,
+        message: TransportMessage,
+    },
     /// A branch edge. Parked, it is a rival branch a later pass can adopt.
-    Commit,
+    Commit { epoch: u64 },
 }
 
 fn replay_error(error: OpenMlsProjectionError) -> EngineError {
