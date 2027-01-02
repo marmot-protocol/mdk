@@ -56,7 +56,9 @@ use cgka_traits::app_components::AppComponentId;
 use cgka_traits::engine::KeyPackage;
 use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::storage::{CommittedMembers, CommittedRosterStorage, RosterRevision};
+use cgka_traits::storage::{
+    CommittedMembers, CommittedRosterStorage, LeaveRequest, LeaveRequestStorage, RosterRevision,
+};
 use cgka_traits::types::{GroupId, MemberId};
 use cgka_traits::{
     GroupMaintenanceStatus, KeyPackageLifecycleState, PeriodicMaintenancePolicy, StorageError,
@@ -301,6 +303,9 @@ pub(crate) struct GroupAnswers {
     /// `GroupRecoveryStatus`, from the publish's recovery read (mdk#3273
     /// PR 8).
     pub(crate) recovery_status: ReadAnswer<GroupRecoveryStatus>,
+    /// The group's durable leave request, `None` when none is outstanding.
+    /// The roster stamps it on the mirror record, as `MarmotApp::group` does.
+    pub(crate) leave_request: ReadAnswer<Option<LeaveRequest>>,
     /// The group's wait for its `ReInit` successor, from its engine record:
     /// `None` unless it was reinitialized and no successor is recorded. The
     /// roster stamps it on the mirror record, as `MarmotApp::group` does.
@@ -325,6 +330,7 @@ impl GroupAnswers {
             maintenance_status,
             app_components,
             recovery_status,
+            leave_request,
             reinit_successor_wait,
         } = self;
         *record == other.record
@@ -339,6 +345,7 @@ impl GroupAnswers {
             && same_answer(maintenance_status, &other.maintenance_status)
             && same_answer(app_components, &other.app_components)
             && same_answer(recovery_status, &other.recovery_status)
+            && same_answer(leave_request, &other.leave_request)
             && same_answer(reinit_successor_wait, &other.reinit_successor_wait)
     }
 }
@@ -453,6 +460,8 @@ impl ReadState {
         if let Some(standing) = group.standing.as_ref().map_err(Arc::clone)? {
             group_record.self_membership = standing.self_membership;
         }
+        let leave_request = group.leave_request.as_ref().map_err(Arc::clone)?;
+        group_record.stamp_leave_request(leave_request.as_ref());
         let wait = group.reinit_successor_wait.as_ref().map_err(Arc::clone)?;
         group_record.stamp_reinit_successor_wait(wait.as_ref(), now_secs);
         let mls_state = group.mls_state.clone()?;
@@ -2406,6 +2415,10 @@ fn group_entry(
             .map_err(|error| Arc::new(AppError::from(error))),
         app_components,
         recovery_status,
+        leave_request: client
+            .engine_storage
+            .leave_request(group_id)
+            .map_err(|error| Arc::new(AppError::from(error))),
         reinit_successor_wait,
         record,
     };
@@ -2419,6 +2432,7 @@ fn group_entry(
         && settled(&answers.maintenance_status)
         && settled(&answers.app_components)
         && settled(&answers.recovery_status)
+        && settled(&answers.leave_request)
         && settled(&answers.reinit_successor_wait)
         && recovery_inputs
             .as_ref()

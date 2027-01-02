@@ -4349,6 +4349,11 @@ impl AppClient {
         {
             group_record.self_membership = membership;
         }
+        let leave_request = cgka_traits::storage::LeaveRequestStorage::leave_request(
+            &self.engine_storage,
+            group_id,
+        )?;
+        group_record.stamp_leave_request(leave_request.as_ref());
         let wait = self.reinit_successor_wait(group_id, &self.runtime.group_record(group_id)?)?;
         group_record.stamp_reinit_successor_wait(wait.as_ref(), self.wall_now_seconds());
         let mls_state = self.group_mls_state_unchecked(group_id)?;
