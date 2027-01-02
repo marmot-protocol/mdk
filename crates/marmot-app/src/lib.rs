@@ -8542,6 +8542,23 @@ impl MarmotApp {
             .transpose()
     }
 
+    /// Restore locally sent rows in `group_id_hex` whose provisional
+    /// `LosingBranch` withdrawal was overturned when a later convergence pass
+    /// re-adopted their branch and marked their engine rows `Processed`.
+    pub(crate) fn revalidate_timeline_sent_messages(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+    ) -> Result<Option<AppProjectionUpdate>, AppError> {
+        let update = self
+            .account_storage(label)?
+            .app_storage()
+            .clear_losing_branch_withdrawal_for_processed_sent_messages(group_id_hex)?;
+        update
+            .map(|update| self.app_projection_update(label, update))
+            .transpose()
+    }
+
     /// Withdraw every accepted-but-unpublished send in a group whose outbound
     /// queue the engine has permanently discarded.
     ///

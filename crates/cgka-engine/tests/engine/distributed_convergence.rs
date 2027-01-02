@@ -5152,6 +5152,486 @@ fn late_reorg_invalidates_an_already_delivered_losing_branch_message() {
     }));
 }
 
+/// An author's own application messages are projected onto their timeline at
+/// send time (stored as `Sent` with an `OwnApplicationConvergenceStamp`). When
+/// their branch later loses convergence while still eligible within the
+/// rollback horizon, the engine must announce
+/// `AppMessageInvalidated { reason: LosingBranch }` once so the author's
+/// timeline withdraws them — while keeping the rows parked as
+/// `ConvergenceDeferred` (preserving their witness weight and revival parity
+/// with peers) and keeping pre-fork own messages valid.
+#[test]
+fn losing_branch_invalidates_authors_own_sent_app_message() {
+    let (mut alice, alice_storage) = client_and_storage(b"alice");
+    let (mut bob, bob_storage) = client_and_storage(b"bob");
+    let mut carol = client(b"carol");
+    let mut david = client(b"david");
+    let mut eve = client(b"eve");
+
+    let group_id = fork_group(&mut alice, &mut bob, &mut carol, "own-losing-branch-app");
+    let winning_index = commit_tiebreak_winner_index(&alice.self_id(), &bob.self_id());
+
+    let (loser, loser_storage, winner) = if winning_index == 0 {
+        (&mut bob, &bob_storage, &mut alice)
+    } else {
+        (&mut alice, &alice_storage, &mut bob)
+    };
+
+    // An own message sent on the shared pre-fork epoch must survive rollback.
+    let pre_fork_own = send_app(loser, &group_id, b"own pre-fork message");
+    assert_eq!(
+        loser_storage.get_message(&pre_fork_own.id).unwrap().state,
+        MessageState::Sent
+    );
+
+    // Fork at epoch 1: loser commits 1 epoch on Branch A; winner commits 2
+    // epochs on Branch B so Branch B deterministically wins on the very first
+    // convergence pass (while loser's own app rows are still `Sent`, not
+    // `Processed`).
+    let (_losing_commit, losing_pending) =
+        stage_invite(loser, &group_id, david.fresh_key_package().unwrap());
+    let (winning_commit_1, winning_pending_1) =
+        stage_invite(winner, &group_id, eve.fresh_key_package().unwrap());
+    loser.confirm_published(losing_pending).unwrap();
+    winner.confirm_published(winning_pending_1).unwrap();
+    let winning_commit_2 = confirmed_rename(winner, &group_id, "winner deeper branch");
+
+    // Author two messages on the losing branch (epoch 2): one echoed back from
+    // the relay (`OwnEcho`) and one never echoed before fork resolution.
+    let losing_echoed = send_app(loser, &group_id, b"own losing echoed");
+    let losing_unechoed = send_app(loser, &group_id, b"own losing unechoed");
+    assert_eq!(
+        loser.ingest(losing_echoed.clone()).unwrap(),
+        IngestOutcome::Ignored {
+            category: cgka_traits::ingest::InputRejectionCategory::OwnEcho,
+        }
+    );
+    assert_eq!(
+        loser_storage.get_message(&losing_echoed.id).unwrap().state,
+        MessageState::Sent
+    );
+    assert_eq!(
+        loser_storage
+            .get_message(&losing_unechoed.id)
+            .unwrap()
+            .state,
+        MessageState::Sent
+    );
+    loser.drain_events();
+
+    // Both winning commits arrive while the losing branch is still eligible
+    // within the rollback horizon.
+    buffer_at(loser, &group_id, winning_commit_1, 2_000);
+    buffer_at(loser, &group_id, winning_commit_2, 2_000);
+    let result = converge_at(loser, &group_id, u64::MAX);
+    let events = loser.drain_events();
+
+    for losing in [&losing_echoed, &losing_unechoed] {
+        let losing_hex = hex::encode(losing.id.as_slice());
+        assert!(
+            result.deferred_messages.iter().any(|deferred| {
+                deferred.message_id == losing_hex
+                    && deferred.kind == MessageKind::AppMessage
+                    && deferred.reason == DeferredMessageReason::NonSelectedEligibleBranch
+            }),
+            "own losing-branch app {losing_hex} must stay parked while its branch is eligible: {result:?}"
+        );
+        assert_eq!(
+            loser_storage.get_message(&losing.id).unwrap().state,
+            MessageState::ConvergenceDeferred,
+            "own losing-branch app {losing_hex} must stay ConvergenceDeferred for witness/revival parity"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        GroupEvent::AppMessageInvalidated {
+                            message_id,
+                            epoch,
+                            reason: AppMessageInvalidationReason::LosingBranch,
+                            ..
+                        } if *message_id == losing.id && *epoch == EpochId(2)
+                    )
+                })
+                .count(),
+            1,
+            "engine must emit AppMessageInvalidated(LosingBranch) once for own losing app: {events:?}"
+        );
+    }
+
+    // A follow-up pass that keeps the same winning branch must NOT re-emit
+    // `AppMessageInvalidated` for the already-parked own messages.
+    let winning_commit_3 = confirmed_rename(winner, &group_id, "winner still ahead");
+    buffer_at(loser, &group_id, winning_commit_3, 3_000);
+    let _ = converge_at(loser, &group_id, u64::MAX);
+    let repeat_events = loser.drain_events();
+    for losing in [&losing_echoed, &losing_unechoed] {
+        assert!(
+            !repeat_events.iter().any(|event| {
+                matches!(
+                    event,
+                    GroupEvent::AppMessageInvalidated { message_id, .. }
+                        if *message_id == losing.id
+                )
+            }),
+            "already-parked own app must not re-announce withdrawal: {repeat_events:?}"
+        );
+    }
+
+    // The pre-fork own message remains valid on the winning canonical branch.
+    let pre_fork_hex = hex::encode(pre_fork_own.id.as_slice());
+    assert!(
+        result.accepted_app_messages.contains(&pre_fork_hex),
+        "pre-fork own app must remain accepted: {result:?}"
+    );
+    assert_eq!(
+        loser_storage.get_message(&pre_fork_own.id).unwrap().state,
+        MessageState::Processed
+    );
+    assert!(
+        !events.iter().any(|event| {
+            matches!(
+                event,
+                GroupEvent::AppMessageInvalidated { message_id, .. }
+                    if *message_id == pre_fork_own.id
+            )
+        }),
+        "pre-fork own app must not be invalidated: {events:?}"
+    );
+}
+
+/// Arrival-order / witness-retention regression: when Branch A (1 commit +
+/// author's own app message) initially loses to Branch B (2 commits, winning
+/// committer tie-break), the author's own app must remain `ConvergenceDeferred`
+/// while withdrawing from the timeline. When a delayed second commit on
+/// Branch A later equalizes commit depth, BOTH the author and a peer that
+/// never delivered the message retain the same witness and converge onto
+/// Branch A (with `GroupStateRevalidated` emitted on the author).
+#[test]
+fn own_losing_branch_app_retains_witness_for_delayed_revival_parity() {
+    let mut clients = [
+        client_and_storage(b"alice"),
+        client_and_storage(b"bob"),
+        client_and_storage(b"carol"),
+        client_and_storage(b"dave"),
+    ];
+    // Order by MemberId so `clients[0]` (`branch_b_committer`) wins any
+    // committer tie-break over every other member (`commit_tiebreak_winner_index`
+    // picks the lexicographically smaller id). On equal commit depth (2 vs 2),
+    // Branch A can beat Branch B ONLY if the author's retained own app witness
+    // is still counted on BOTH the author and the peer.
+    clients.sort_by(|(a, _), (b, _)| a.self_id().as_slice().cmp(b.self_id().as_slice()));
+    let [
+        (mut branch_b_committer, _),
+        (mut branch_a_author, branch_a_storage),
+        (mut branch_a_extender, _),
+        (mut peer, peer_storage),
+    ] = clients;
+    assert_eq!(
+        commit_tiebreak_winner_index(&branch_b_committer.self_id(), &branch_a_extender.self_id()),
+        0,
+        "branch_b_committer must win the equal-depth committer tie-break over branch_a_extender"
+    );
+
+    let initial_admins = vec![
+        branch_a_author.self_id(),
+        branch_a_extender.self_id(),
+        peer.self_id(),
+    ];
+    let group_id = joined_group(
+        "own-witness-revival",
+        initial_admins,
+        &mut branch_b_committer,
+        &mut [&mut branch_a_author, &mut branch_a_extender, &mut peer],
+    );
+    branch_a_author.drain_events();
+    peer.drain_events();
+
+    // Branch A: commit 1 (epoch 1 -> 2), author's own app at epoch 2, and a
+    // delayed commit 2 (epoch 2 -> 3) authored by `branch_a_extender` and held
+    // back until Pass 2.
+    let a_commit_1 = confirmed_rename(&mut branch_a_author, &group_id, "branch-a-1");
+    let a_own_app = send_app(
+        &mut branch_a_author,
+        &group_id,
+        b"author witness on branch A",
+    );
+    buffer_at(&mut branch_a_extender, &group_id, a_commit_1.clone(), 1_000);
+    let _ = converge_at(&mut branch_a_extender, &group_id, 1_000_000);
+    let a_commit_2 = confirmed_rename(&mut branch_a_extender, &group_id, "branch-a-2");
+
+    // Branch B: depth-2 commits (epoch 1 -> 2 -> 3) with no app witnesses.
+    let b_commit_1 = confirmed_rename(&mut branch_b_committer, &group_id, "branch-b-1");
+    let b_commit_2 = confirmed_rename(&mut branch_b_committer, &group_id, "branch-b-2");
+
+    branch_a_author.drain_events();
+    peer.drain_events();
+
+    // Pass 1: Branch B (depth 2) beats Branch A (depth 1) on both the author
+    // and the peer (who has never delivered `a_own_app`).
+    buffer_at(&mut branch_a_author, &group_id, b_commit_1.clone(), 2_000);
+    buffer_at(&mut branch_a_author, &group_id, b_commit_2.clone(), 2_000);
+    let author_pass1 = converge_at(&mut branch_a_author, &group_id, 10_000);
+    let author_pass1_events = branch_a_author.drain_events();
+
+    buffer_at(&mut peer, &group_id, a_commit_1, 2_000);
+    buffer_at(&mut peer, &group_id, a_own_app.clone(), 2_000);
+    buffer_at(&mut peer, &group_id, b_commit_1, 2_000);
+    buffer_at(&mut peer, &group_id, b_commit_2, 2_000);
+    let peer_pass1 = converge_at(&mut peer, &group_id, 10_000);
+    let peer_pass1_events = peer.drain_events();
+
+    assert_eq!(author_pass1.selected_tip, Some(3));
+    assert_eq!(peer_pass1.selected_tip, Some(3));
+    assert_eq!(
+        author_pass1.selected_branch_id, peer_pass1.selected_branch_id,
+        "author and peer must select the same Branch B in Pass 1"
+    );
+    assert_eq!(
+        branch_a_storage.get_message(&a_own_app.id).unwrap().state,
+        MessageState::ConvergenceDeferred
+    );
+    assert_message_state(&peer_storage, &a_own_app, MessageState::ConvergenceDeferred);
+    assert!(
+        author_pass1_events.iter().any(|event| matches!(
+            event,
+            GroupEvent::AppMessageInvalidated {
+                message_id,
+                reason: AppMessageInvalidationReason::LosingBranch,
+                ..
+            } if *message_id == a_own_app.id
+        )),
+        "author must withdraw own losing-branch app in Pass 1: {author_pass1_events:?}"
+    );
+    assert!(
+        !peer_pass1_events
+            .iter()
+            .any(|event| matches!(event, GroupEvent::MessageReceived { .. })),
+        "peer must not deliver parked losing-branch app in Pass 1"
+    );
+
+    // Pass 2: delayed `a_commit_2` arrives on both devices, equalizing depth
+    // (2 vs 2). Both devices must retain `a_own_app` as a witness so both pick
+    // Branch A over Branch B's winning committer tie-break.
+    buffer_at(&mut branch_a_author, &group_id, a_commit_2.clone(), 20_000);
+    let author_pass2 = converge_at(&mut branch_a_author, &group_id, 30_000);
+    let author_pass2_events = branch_a_author.drain_events();
+
+    buffer_at(&mut peer, &group_id, a_commit_2, 20_000);
+    let peer_pass2 = converge_at(&mut peer, &group_id, 30_000);
+    let peer_pass2_events = peer.drain_events();
+
+    assert_ne!(
+        author_pass2.selected_branch_id, author_pass1.selected_branch_id,
+        "author must switch to Branch A once its retained own witness breaks the equal-depth tie"
+    );
+    assert_eq!(
+        author_pass2.selected_branch_id, peer_pass2.selected_branch_id,
+        "author and peer must converge onto the exact same revived Branch A"
+    );
+    assert_eq!(
+        branch_a_storage.get_message(&a_own_app.id).unwrap().state,
+        MessageState::Processed
+    );
+    assert_message_state(&peer_storage, &a_own_app, MessageState::Processed);
+    assert!(
+        author_pass2_events
+            .iter()
+            .any(|event| matches!(event, GroupEvent::GroupStateRevalidated { .. })),
+        "reviving Branch A must emit GroupStateRevalidated on the author: {author_pass2_events:?}"
+    );
+    assert!(
+        !author_pass2_events
+            .iter()
+            .any(|event| matches!(event, GroupEvent::MessageReceived { .. })),
+        "author must not receive a duplicate MessageReceived for own revived app"
+    );
+    assert!(
+        peer_pass2_events.iter().any(|event| matches!(
+            event,
+            GroupEvent::MessageReceived { payload, .. }
+                if app_content(payload) == b"author witness on branch A"
+        )),
+        "peer must deliver the revived app message on Pass 2: {peer_pass2_events:?}"
+    );
+}
+
+#[test]
+fn out_of_order_rival_commit_does_not_suppress_own_losing_branch_invalidation() {
+    // Regression for out-of-order relay delivery (B2 before B1):
+    // Pass 1 sees only B2 (missing parent B1), selects no branch, and parks
+    // Alice's own Sent app message as `NoCanonicalBranchSelected`
+    // (`ConvergenceDeferred`) while Alice's commit A1 stays `Processed`.
+    // When B1 arrives on Pass 2 and Branch B wins, A1 is newly parked as
+    // `NonSelectedEligibleBranch`, so Alice MUST still emit
+    // `AppMessageInvalidated { reason: LosingBranch }` once (and not re-emit
+    // on a subsequent Pass 3 where A1 is already parked).
+    let (mut alice, alice_storage) = client_and_storage(b"alice-ooo-losing");
+    let mut bob = client(b"bob-ooo-losing");
+    let mut carol = client(b"carol-ooo-losing");
+    let group_id = fork_group(&mut alice, &mut bob, &mut carol, "ooo-own-losing");
+    alice.drain_events();
+
+    // Branch A (Alice): 1 commit + 1 own app message.
+    let _a_commit_1 = confirmed_rename(&mut alice, &group_id, "alice-branch-a");
+    let own_app = send_app(&mut alice, &group_id, b"alice-ooo-message");
+    alice.drain_events();
+
+    // Branch B (Bob): 4 commits + 1 witness app. B3 (source_epoch 3 > Alice's
+    // live epoch 2) arrives first on Pass 1 (`MissingCandidateParent`), then
+    // B1 + B2 + witness arrive on Pass 2 so Branch B (depth 3 + 1 witness)
+    // beats Branch A (depth 1 + 1 witness), and B4 arrives on Pass 3.
+    let b_commit_1 = confirmed_rename(&mut bob, &group_id, "bob-branch-b-1");
+    let b_commit_2 = confirmed_rename(&mut bob, &group_id, "bob-branch-b-2");
+    let b_commit_3 = confirmed_rename(&mut bob, &group_id, "bob-branch-b-3");
+    let b_app = send_app(&mut bob, &group_id, b"bob-branch-b-witness");
+    let b_commit_4 = confirmed_rename(&mut bob, &group_id, "bob-branch-b-4");
+
+    // Pass 1: out-of-order future-epoch B3 alone -> selects no branch.
+    buffer_at(&mut alice, &group_id, b_commit_3, 1_000);
+    let pass1 = converge_at(&mut alice, &group_id, 10_000);
+    let pass1_events = alice.drain_events();
+    assert_eq!(pass1.selected_branch_id, None);
+    assert_eq!(
+        alice_storage.get_message(&own_app.id).unwrap().state,
+        MessageState::ConvergenceDeferred,
+        "unselected pass parks own app in ConvergenceDeferred"
+    );
+    assert!(
+        !pass1_events
+            .iter()
+            .any(|event| matches!(event, GroupEvent::AppMessageInvalidated { .. })),
+        "unselected pass must not invalidate own app: {pass1_events:?}"
+    );
+
+    // Pass 2: B1 + B2 + Bob's witness arrive -> Branch B (B1->B2->B3) beats Branch A (A1).
+    buffer_at(&mut alice, &group_id, b_commit_1, 20_000);
+    buffer_at(&mut alice, &group_id, b_commit_2, 20_000);
+    buffer_at(&mut alice, &group_id, b_app, 20_000);
+    let pass2 = converge_at(&mut alice, &group_id, 30_000);
+    let pass2_events = alice.drain_events();
+    assert!(pass2.selected_branch_id.is_some());
+    assert_eq!(
+        alice_storage.get_message(&own_app.id).unwrap().state,
+        MessageState::ConvergenceDeferred
+    );
+    let pass2_invalidations = pass2_events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                GroupEvent::AppMessageInvalidated {
+                    message_id,
+                    reason: AppMessageInvalidationReason::LosingBranch,
+                    ..
+                } if *message_id == own_app.id
+            )
+        })
+        .count();
+    assert_eq!(
+        pass2_invalidations, 1,
+        "Pass 2 must still announce LosingBranch for own app after prior NoCanonicalBranchSelected: {pass2_events:?}"
+    );
+
+    // Pass 3: B4 extends winning Branch B -> A1 is already parked, no repeat.
+    buffer_at(&mut alice, &group_id, b_commit_4, 40_000);
+    let _pass3 = converge_at(&mut alice, &group_id, 50_000);
+    let pass3_events = alice.drain_events();
+    assert!(
+        !pass3_events.iter().any(|event| matches!(
+            event,
+            GroupEvent::AppMessageInvalidated { message_id, .. } if *message_id == own_app.id
+        )),
+        "Pass 3 must not re-announce LosingBranch while A1 is already parked: {pass3_events:?}"
+    );
+}
+
+#[test]
+fn third_losing_branch_does_not_reannounce_own_parked_app_invalidation() {
+    // Regression for 3-way fork: Branch A (Alice's own message) loses to
+    // Branch B on Pass 1 and withdraws once with durable per-message evidence.
+    // On Pass 2, a previously unseen third branch C arrives and also loses to
+    // Branch B (parking C's commit for the first time). Alice's already-parked
+    // message on Branch A must NOT emit a second `AppMessageInvalidated`.
+    let (mut alice, alice_storage) = client_and_storage(b"alice-3way-losing");
+    let mut bob = client(b"bob-3way-losing");
+    let mut carol = client(b"carol-3way-losing");
+    let group_id = joined_group(
+        "three-way-own-losing",
+        vec![bob.self_id(), carol.self_id()],
+        &mut alice,
+        &mut [&mut bob, &mut carol],
+    );
+    alice.drain_events();
+
+    // Branch A (Alice): 1 commit + 1 own app message.
+    let _a_commit_1 = confirmed_rename(&mut alice, &group_id, "branch-a-1");
+    let own_app = send_app(&mut alice, &group_id, b"alice-3way-message");
+    alice.drain_events();
+
+    // Branch B (Bob): 3 commits + witness so B beats both A and C.
+    let b_commit_1 = confirmed_rename(&mut bob, &group_id, "branch-b-1");
+    let b_commit_2 = confirmed_rename(&mut bob, &group_id, "branch-b-2");
+    let b_commit_3 = confirmed_rename(&mut bob, &group_id, "branch-b-3");
+    let b_app = send_app(&mut bob, &group_id, b"bob-3way-witness");
+
+    // Branch C (Carol): 1 rival commit from the same base epoch.
+    let c_commit_1 = confirmed_rename(&mut carol, &group_id, "branch-c-1");
+
+    // Pass 1: Branch B beats Branch A -> Alice's own app parks and withdraws once.
+    buffer_at(&mut alice, &group_id, b_commit_1, 1_000);
+    buffer_at(&mut alice, &group_id, b_commit_2, 1_000);
+    buffer_at(&mut alice, &group_id, b_commit_3, 1_000);
+    buffer_at(&mut alice, &group_id, b_app, 1_000);
+    let pass1 = converge_at(&mut alice, &group_id, 10_000);
+    let pass1_events = alice.drain_events();
+    assert!(pass1.selected_branch_id.is_some());
+    let pass1_invalidations = pass1_events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                GroupEvent::AppMessageInvalidated {
+                    message_id,
+                    reason: AppMessageInvalidationReason::LosingBranch,
+                    ..
+                } if *message_id == own_app.id
+            )
+        })
+        .count();
+    assert_eq!(pass1_invalidations, 1, "{pass1_events:?}");
+    let stored_after_pass1 = alice_storage.get_message(&own_app.id).unwrap();
+    assert_eq!(stored_after_pass1.state, MessageState::ConvergenceDeferred);
+    assert!(
+        cgka_traits::message::StoredMessagePayload::decode(&stored_after_pass1.payload)
+            .unwrap()
+            .is_own_application_provisionally_withdrawn(),
+        "Pass 1 must durably persist provisional withdrawal evidence on own app"
+    );
+
+    // Pass 2: previously unseen Branch C arrives and also loses to Branch B.
+    buffer_at(&mut alice, &group_id, c_commit_1.clone(), 20_000);
+    let pass2 = converge_at(&mut alice, &group_id, 30_000);
+    let pass2_events = alice.drain_events();
+    assert!(
+        pass2.deferred_messages.iter().any(|deferred| {
+            deferred.message_id == content_hex(&c_commit_1)
+                && deferred.kind == MessageKind::Commit
+                && deferred.reason == DeferredMessageReason::NonSelectedEligibleBranch
+        }),
+        "Branch C must be newly parked on Pass 2: {pass2:?}"
+    );
+    assert!(
+        !pass2_events.iter().any(|event| matches!(
+            event,
+            GroupEvent::AppMessageInvalidated { message_id, .. } if *message_id == own_app.id
+        )),
+        "parking unrelated Branch C must not re-announce Alice's already-withdrawn message on A: {pass2_events:?}"
+    );
+}
+
 #[test]
 fn rebuilt_engine_emits_canonical_app_message_after_convergence() {
     let mut alice = client(b"alice");

@@ -228,6 +228,62 @@ fn maintenance_query_work() {
         assert_eq!(branches.to_revive, [hex::encode(format!("{:032x}", 1))]);
         assert_eq!(branches.to_withdraw, [hex::encode(format!("{:032x}", 3))]);
 
+        // Seed one provisionally withdrawn parked sent row and one out-of-window
+        // revived sent row so the query-work check proves real indexed lookups
+        // stay O(1) as history grows from 256 to 4,096 rows.
+        let parked_sent_id = cgka_traits::types::MessageId::new(vec![0xee; 32]);
+        let parked_sent_hex = hex::encode(parked_sent_id.as_slice());
+        let parked_wire = cgka_traits::transport::TransportMessage {
+            id: parked_sent_id.clone(),
+            payload: vec![1, 2, 3, 4],
+            timestamp: cgka_traits::transport::Timestamp(1),
+            causal_deps: Vec::new(),
+            source: cgka_traits::transport::TransportSource("fixture".into()),
+            envelope: cgka_traits::transport::TransportEnvelope::GroupMessage {
+                transport_group_id: vec![0xaa],
+            },
+        };
+        let mut parked_payload =
+            cgka_traits::message::StoredMessagePayload::signed_openmls_application_wire(
+                parked_wire.clone(),
+                parked_wire,
+                cgka_traits::message::OwnApplicationConvergenceStamp {
+                    sender: cgka_traits::types::MemberId::new(vec![0x11; 32]),
+                    source_epoch_authenticator: "22".repeat(32),
+                },
+            );
+        parked_payload.set_own_application_provisional_withdrawal(true);
+        let parked_payload_bytes = parked_payload.encode().unwrap();
+        let revived_sent_hex = hex::encode(format!("{:032x}", 2));
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO cgka_messages(id, group_id, epoch, state, storage_format, payload)
+                 VALUES (?1, x'aa', 1, 7, 2, ?2)",
+                rusqlite::params![parked_sent_id.as_slice(), parked_payload_bytes],
+            )
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO app_events(group_id_hex, message_id_hex, source_message_id_hex,
+                     direction, sender, plaintext, kind, tags_json, recorded_at, received_at,
+                     invalidated, invalidation_reason)
+                 VALUES
+                     ('aa', 'parked-sent-row', ?1, 'sent', 'alice', 'parked', 9, '[]', 1, 1, 0, NULL),
+                     ('aa', 'revived-sent-row', ?2, 'sent', 'alice', 'revived', 9, '[]', 1, 1, 1, 'LosingBranch')",
+                rusqlite::params![parked_sent_hex, revived_sent_hex],
+            )
+            .unwrap();
+
+        let sent_branches = measured(&store, "sent app branch reconciliation", 256, || {
+            app.diverged_sent_app_withdrawals().unwrap()
+        });
+        assert_eq!(sent_branches.to_withdraw, vec![parked_sent_hex]);
+        assert_eq!(sent_branches.to_revive_groups, vec!["aa".to_owned()]);
+
         let retired = measured(&store, "media epoch retirement", 160, || {
             let mut conn = store.lock().unwrap();
             let tx = conn.transaction().unwrap();

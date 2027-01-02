@@ -295,8 +295,11 @@ Rules:
   selected branch. If no matching state is selected, it is deferred or invalidated by the rule below.
 - An app message that decrypts only against non-selected branches is deferred (`NonSelectedEligibleBranch`) while any
   of those branches is still eligible, exactly as that branch's commits and proposals are. A later pass holding deeper
-  evidence can adopt the branch, and the deferred app message is then accepted and delivered with it. It is invalidated
-  (`LosingBranch`) only once no branch it decrypts on can be reconsidered.
+  evidence can adopt the branch, and the deferred app message is then accepted and delivered with it (for a locally
+  authored `Sent` message, parking preserves its witness weight while the engine emits a provisional
+  `AppMessageInvalidated { reason: LosingBranch }` once so the author's timeline withdraws it until a later re-adoption
+  restores it). It is terminally invalidated (`LosingBranch`) once no branch it decrypts on can be reconsidered, or
+  when an already-delivered (`Processed`) message is taken back by a reorg.
 - An app message older than the MLS past-epoch decryption limit is expired.
 - Duplicate app messages MUST be reported as `AlreadySeen`.
 - A future-epoch app message without a reachable commit in the frozen batch is deferred for a later pass; it is not

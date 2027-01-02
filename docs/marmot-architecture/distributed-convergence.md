@@ -414,8 +414,10 @@ Initial lemmas:
 12. **Canonical app output:** accepted app messages become application-visible only after their canonical branch is
     applied; an app message on a non-selected branch is never delivered as normal output. While that branch is still
     eligible the implementation parks the app message (`NonSelectedEligibleBranch`) alongside its commits and
-    proposals, so a later pass adopting the branch delivers it; the invalidation disposition is reserved for an app
-    message no branch it decrypts on can reconsider, and for one a reorg takes back after delivery. The v0 Tamarin
+    proposals, so a later pass adopting the branch delivers it — and for a locally authored `Sent` message, the engine
+    announces `AppMessageInvalidated { reason: LosingBranch }` once on parking so the author's timeline withdraws it
+    while keeping its witness in `ConvergenceDeferred` for revival; terminal invalidation (`EpochInvalidated`) is
+    reserved for an app message no branch it decrypts on can reconsider, and for one a reorg takes back after delivery. The v0 Tamarin
     model still encodes the older unconditional withdrawal in `Invalidate_Losing_Branch_App`; aligning it with rule 14's
     eligible/ineligible split — and with it the `commit_application_app_output_executable` and
     `delivery_order_robustness_executable` reachability lemmas — is tracked as a follow-up.

@@ -231,6 +231,14 @@ pub enum StoredMessagePayload {
         stamp: Option<OwnCommitConvergenceStamp>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         own_application_stamp: Option<Box<OwnApplicationConvergenceStamp>>,
+        /// Durable per-message evidence that a selecting convergence pass
+        /// parked this locally authored application on a losing-but-eligible
+        /// branch (`NonSelectedEligibleBranch`) and announced its provisional
+        /// `LosingBranch` withdrawal. Distinguishes a losing-branch park from
+        /// a `NoCanonicalBranchSelected` park across restarts and prevents
+        /// repeat announcements when unrelated branches lose later passes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        provisional_losing_branch_withdrawal: bool,
     },
     OwnCommitWire {
         message: TransportMessage,
@@ -400,6 +408,7 @@ impl StoredMessagePayload {
             openmls_message,
             stamp: None,
             own_application_stamp: None,
+            provisional_losing_branch_withdrawal: false,
         }
     }
 
@@ -413,6 +422,7 @@ impl StoredMessagePayload {
             openmls_message,
             stamp: None,
             own_application_stamp: Some(Box::new(own_application_stamp)),
+            provisional_losing_branch_withdrawal: false,
         }
     }
 
@@ -672,6 +682,40 @@ impl StoredMessagePayload {
         }
     }
 
+    /// Whether a selecting convergence pass has durably marked this locally
+    /// authored application message as provisionally withdrawn on a losing
+    /// branch (`NonSelectedEligibleBranch`).
+    pub fn is_own_application_provisionally_withdrawn(&self) -> bool {
+        matches!(
+            self,
+            Self::SignedOpenMlsWire {
+                own_application_stamp: Some(_),
+                provisional_losing_branch_withdrawal: true,
+                ..
+            }
+        )
+    }
+
+    /// Update the durable provisional losing-branch withdrawal flag on a
+    /// locally authored application payload. Returns `true` when the flag
+    /// changed; non-own-application payloads are unaffected and return `false`.
+    pub fn set_own_application_provisional_withdrawal(&mut self, withdrawn: bool) -> bool {
+        match self {
+            Self::SignedOpenMlsWire {
+                own_application_stamp: Some(_),
+                provisional_losing_branch_withdrawal,
+                ..
+            } => {
+                if *provisional_losing_branch_withdrawal == withdrawn {
+                    return false;
+                }
+                *provisional_losing_branch_withdrawal = withdrawn;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The transport message this payload holds. A sibling or unsealed
     /// Welcome holds none.
     pub fn into_message(self) -> Option<TransportMessage> {
@@ -840,8 +884,13 @@ fn encode_stored_message_payload_v2(
             openmls_message,
             stamp,
             own_application_stamp,
+            provisional_losing_branch_withdrawal,
         } => {
-            out.push(3);
+            out.push(if *provisional_losing_branch_withdrawal {
+                26
+            } else {
+                3
+            });
             encode_transport_message(exact_message, &mut out)?;
             encode_transport_message(openmls_message, &mut out)?;
             encode_option(stamp.as_ref(), &mut out, encode_own_commit_stamp)?;
@@ -1025,13 +1074,14 @@ fn decode_stored_message_payload_v2(
         0 => StoredMessagePayload::RawTransport(decoder.transport_message()?),
         tag @ (1 | 5..=9 | 13..=16 | 19 | 21 | 22) => decoder.sealed_welcome(tag)?,
         2 => StoredMessagePayload::OpenMlsWire(decoder.transport_message()?),
-        3 => StoredMessagePayload::SignedOpenMlsWire {
+        tag @ (3 | 26) => StoredMessagePayload::SignedOpenMlsWire {
             exact_message: decoder.transport_message()?,
             openmls_message: decoder.transport_message()?,
             stamp: decoder.option(|decoder| decoder.own_commit_stamp())?,
             own_application_stamp: decoder
                 .option(|decoder| decoder.own_application_stamp())?
                 .map(Box::new),
+            provisional_losing_branch_withdrawal: tag == 26,
         },
         4 => StoredMessagePayload::OwnCommitWire {
             message: decoder.transport_message()?,
@@ -1910,7 +1960,15 @@ mod stored_payload_codec_tests {
                 exact_message: group_message.clone(),
                 openmls_message: group_message.clone(),
                 stamp: Some(commit_stamp.clone()),
+                own_application_stamp: Some(Box::new(app_stamp.clone())),
+                provisional_losing_branch_withdrawal: false,
+            },
+            StoredMessagePayload::SignedOpenMlsWire {
+                exact_message: group_message.clone(),
+                openmls_message: group_message.clone(),
+                stamp: None,
                 own_application_stamp: Some(Box::new(app_stamp)),
+                provisional_losing_branch_withdrawal: true,
             },
             StoredMessagePayload::OwnCommitWire {
                 message: group_message,

@@ -5095,15 +5095,17 @@ impl AppClient {
     /// sweep — it runs on deferred opens too. Best-effort per commit: one
     /// failure must not fail account open, and the next open retries it.
     pub(crate) fn reconcile_branch_selection_withdrawals(&mut self) {
-        let divergence = match self
+        let (divergence, sent_divergence) = match self
             .app
             .account_storage(&self.state.label)
             .and_then(|storage| {
-                Ok(storage
-                    .app_storage()
-                    .diverged_branch_selection_withdrawals()?)
+                let app_storage = storage.app_storage();
+                Ok((
+                    app_storage.diverged_branch_selection_withdrawals()?,
+                    app_storage.diverged_sent_app_withdrawals()?,
+                ))
             }) {
-            Ok(divergence) => divergence,
+            Ok(divergences) => divergences,
             Err(error) => {
                 tracing::warn!(
                     target: "marmot_app::branch_selection_sweep",
@@ -5114,7 +5116,7 @@ impl AppClient {
                 return;
             }
         };
-        if divergence.is_empty() {
+        if divergence.is_empty() && sent_divergence.is_empty() {
             return;
         }
         let mut withdrawn = 0_u64;
@@ -5138,10 +5140,46 @@ impl AppClient {
                 }
             }
         }
+        for source_message_id_hex in &sent_divergence.to_withdraw {
+            match self.app.invalidate_timeline_source_message(
+                &self.state.label,
+                source_message_id_hex,
+                storage_sqlite::LOSING_BRANCH_WITHDRAWAL_REASON,
+            ) {
+                Ok(Some(update)) => {
+                    withdrawn = withdrawn.saturating_add(1);
+                    self.pending_projection_updates.push(update);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    failed = failed.saturating_add(1);
+                    first_error_kind.get_or_insert(error.privacy_safe_kind());
+                }
+            }
+        }
+        let mut revived_groups: std::collections::BTreeSet<String> =
+            sent_divergence.to_revive_groups.into_iter().collect();
         for origin_commit_id in &divergence.to_revive {
             match self
                 .app
                 .revalidate_timeline_origin_commit(&self.state.label, origin_commit_id)
+            {
+                Ok(Some(update)) => {
+                    revived = revived.saturating_add(1);
+                    revived_groups.insert(update.group_id_hex.clone());
+                    self.pending_projection_updates.push(update);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    failed = failed.saturating_add(1);
+                    first_error_kind.get_or_insert(error.privacy_safe_kind());
+                }
+            }
+        }
+        for group_id_hex in &revived_groups {
+            match self
+                .app
+                .revalidate_timeline_sent_messages(&self.state.label, group_id_hex)
             {
                 Ok(Some(update)) => {
                     revived = revived.saturating_add(1);
@@ -6546,6 +6584,14 @@ impl AppClient {
         if let Some(projection_update) = self
             .app
             .projection_update_for_invalidation_event(&self.state.label, event)?
+        {
+            summary.projection_updates.push(projection_update);
+        }
+        if let cgka_traits::engine::GroupEvent::GroupStateRevalidated { group_id, .. } = event
+            && let Some(projection_update) = self.app.revalidate_timeline_sent_messages(
+                &self.state.label,
+                &hex::encode(group_id.as_slice()),
+            )?
         {
             summary.projection_updates.push(projection_update);
         }
