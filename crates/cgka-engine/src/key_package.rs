@@ -676,6 +676,33 @@ enum WelcomeWrapKeyMode {
     ReInitOffer,
 }
 
+enum KeyPackageLeafSource<'a> {
+    EngineIdentity {
+        reinit_leaf_proof: Option<Vec<u8>>,
+    },
+    CustomSigner {
+        keypair: &'a openmls_basic_credential::SignatureKeyPair,
+        leaf_extensions: Extensions<openmls::prelude::LeafNode>,
+        protocol_profile: ProtocolProfile,
+    },
+}
+
+impl Default for KeyPackageLeafSource<'_> {
+    fn default() -> Self {
+        Self::EngineIdentity {
+            reinit_leaf_proof: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct KeyPackageBuildOptions<'a> {
+    last_resort: bool,
+    supported_override: Option<cgka_traits::app_components::AppComponentSet>,
+    lifetime_override: Option<Lifetime>,
+    leaf_source: KeyPackageLeafSource<'a>,
+}
+
 impl<S: StorageProvider> Engine<S> {
     /// Snapshot required capabilities, including component-owned member roles.
     pub fn invite_key_package_requirements(
@@ -1120,13 +1147,12 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
         self.build_key_package_for_ciphersuite_inner(
             storage,
-            last_resort,
             ciphersuite,
-            None,
-            None,
-            None,
             WelcomeWrapKeyMode::Published,
-            None,
+            KeyPackageBuildOptions {
+                last_resort,
+                ..Default::default()
+            },
         )
     }
 
@@ -1140,13 +1166,9 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
         self.build_key_package_for_ciphersuite_inner(
             storage,
-            false,
             ciphersuite,
-            None,
-            None,
-            None,
             WelcomeWrapKeyMode::Omit,
-            None,
+            KeyPackageBuildOptions::default(),
         )
     }
 
@@ -1218,13 +1240,17 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
         self.build_key_package_for_ciphersuite_inner(
             storage,
-            false,
             ciphersuite,
-            None,
-            Some(lifetime),
-            None,
             WelcomeWrapKeyMode::Published,
-            Some((signer, leaf_extensions, protocol_profile)),
+            KeyPackageBuildOptions {
+                lifetime_override: Some(lifetime),
+                leaf_source: KeyPackageLeafSource::CustomSigner {
+                    keypair: signer,
+                    leaf_extensions,
+                    protocol_profile,
+                },
+                ..Default::default()
+            },
         )
     }
 
@@ -1238,50 +1264,49 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
         self.build_key_package_for_ciphersuite_inner(
             storage,
-            false,
             ciphersuite,
-            Some(supported_app_components),
-            Some(lifetime),
-            Some(reinit_leaf_proof),
             WelcomeWrapKeyMode::ReInitOffer,
-            None,
+            KeyPackageBuildOptions {
+                supported_override: Some(supported_app_components),
+                lifetime_override: Some(lifetime),
+                leaf_source: KeyPackageLeafSource::EngineIdentity {
+                    reinit_leaf_proof: Some(reinit_leaf_proof),
+                },
+                ..Default::default()
+            },
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper shared by published, private sibling, ReInit, and custom-signer recovery KeyPackage builders"
-    )]
     fn build_key_package_for_ciphersuite_inner(
         &self,
         storage: &S,
-        last_resort: bool,
         ciphersuite: openmls_traits::types::Ciphersuite,
-        supported_override: Option<cgka_traits::app_components::AppComponentSet>,
-        lifetime_override: Option<Lifetime>,
-        reinit_leaf_proof: Option<Vec<u8>>,
         wrap_key_mode: WelcomeWrapKeyMode,
-        custom_signer: Option<(
-            &openmls_basic_credential::SignatureKeyPair,
-            Extensions<openmls::prelude::LeafNode>,
-            ProtocolProfile,
-        )>,
+        options: KeyPackageBuildOptions<'_>,
     ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
         self.ensure_ciphersuite_supported(ciphersuite)?;
-        let protocol_profile = custom_signer
-            .as_ref()
-            .map_or(self.new_protocol_profile, |(_, _, profile)| *profile);
+        let protocol_profile = match &options.leaf_source {
+            KeyPackageLeafSource::EngineIdentity { .. } => self.new_protocol_profile,
+            KeyPackageLeafSource::CustomSigner {
+                protocol_profile, ..
+            } => *protocol_profile,
+        };
         let caps = leaf_capabilities(
             &self.registry,
             &self.supported_ciphersuites,
             ciphersuite,
             protocol_profile,
         );
-        let supported = supported_override
+        let supported = options
+            .supported_override
             .as_ref()
             .unwrap_or(&self.supported_app_components);
-        let (leaf_extensions, signer, credential_with_key) = match custom_signer {
-            Some((custom_kp, leaf_extensions, _)) => {
+        let (leaf_extensions, signer, credential_with_key) = match options.leaf_source {
+            KeyPackageLeafSource::CustomSigner {
+                keypair: custom_kp,
+                leaf_extensions,
+                ..
+            } => {
                 let credential_with_key = openmls::prelude::CredentialWithKey {
                     credential: openmls::prelude::BasicCredential::new(
                         self.identity.self_id().as_slice().to_vec(),
@@ -1295,7 +1320,7 @@ impl<S: StorageProvider> Engine<S> {
                     credential_with_key,
                 )
             }
-            None => {
+            KeyPackageLeafSource::EngineIdentity { reinit_leaf_proof } => {
                 let device_tag = self
                     .own_device_tag(storage)
                     .ok()
@@ -1334,7 +1359,9 @@ impl<S: StorageProvider> Engine<S> {
 
         let mut builder = MlsKeyPackage::builder()
             .key_package_lifetime(
-                lifetime_override.unwrap_or_else(|| Lifetime::new(KEY_PACKAGE_LIFETIME_SECS)),
+                options
+                    .lifetime_override
+                    .unwrap_or_else(|| Lifetime::new(KEY_PACKAGE_LIFETIME_SECS)),
             )
             .leaf_node_capabilities(caps)
             .leaf_node_extensions(leaf_extensions);
@@ -1372,7 +1399,7 @@ impl<S: StorageProvider> Engine<S> {
         } else {
             None
         };
-        if last_resort {
+        if options.last_resort {
             builder = builder.mark_as_last_resort();
         }
         let bundle = builder
@@ -2380,13 +2407,12 @@ mod tests {
         let (no_ext_wire, _) = bob
             .build_key_package_for_ciphersuite_inner(
                 &bob_store,
-                true,
                 crate::DEFAULT_CIPHERSUITE,
-                None,
-                None,
-                None,
                 WelcomeWrapKeyMode::Omit,
-                None,
+                KeyPackageBuildOptions {
+                    last_resort: true,
+                    ..Default::default()
+                },
             )
             .unwrap();
         assert!(key_package_metadata(&no_ext_wire).is_err());
