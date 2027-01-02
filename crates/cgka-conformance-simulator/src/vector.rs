@@ -1521,6 +1521,7 @@ mod tests {
         ConformanceCanonicalStateSnapshot::Live(Box::new(ConformanceGroupSnapshot {
             group_id_hex: "0102".into(),
             epoch: 7,
+            high_water_tip_epoch: 7,
             group_context_sha256: "group-context".into(),
             selected_branch_id: "group-context".into(),
             exporter_commitment_sha256: exporter_commitment.into(),
@@ -1975,6 +1976,7 @@ mod tests {
         };
         ConformanceCanonicalStateSnapshot::Live(Box::new(ConformanceGroupSnapshot {
             epoch: 2,
+            high_water_tip_epoch: 2,
             leaves: accounts
                 .iter()
                 .enumerate()

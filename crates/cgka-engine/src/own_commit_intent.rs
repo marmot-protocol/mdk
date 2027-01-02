@@ -423,8 +423,8 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Whether a confirmed commit staged from `record.source_epoch` can no
-    /// longer be rolled back by a late rival: the group has advanced more than
-    /// `max_rewind_commits` epochs past it. An unhydrated group does not tell:
+    /// longer be rolled back by a late rival: the group's high-water tip is more
+    /// than `max_rewind_commits` epochs past it. An unhydrated group does not tell:
     /// hydration may still undo an interrupted apply, which lowers its epoch.
     fn own_commit_is_beyond_rewind_horizon(
         &self,
@@ -437,7 +437,9 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(true);
         };
         let max_rewind = self.convergence_policy.convergence.max_rewind_commits;
-        Ok(group.epoch.0 > record.source_epoch.0.saturating_add(max_rewind))
+        let high_water_tip =
+            crate::openmls_projection::high_water_tip(self.storage.as_ref(), &group)?;
+        Ok(high_water_tip.0 > record.source_epoch.0.saturating_add(max_rewind))
     }
 
     /// Durable fresh-material recovery records, including exhausted retries.

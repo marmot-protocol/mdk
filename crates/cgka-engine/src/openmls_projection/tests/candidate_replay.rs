@@ -970,6 +970,7 @@ fn resumable_search_matches_original_bfs_without_repeating_probes() {
 fn reconstruction_state(epoch: u64) -> super::CanonicalizationState {
     super::CanonicalizationState {
         current_tip_epoch: epoch,
+        pass_base_epoch: epoch,
         retained_anchor_epoch: 0,
         last_convergence_relevant_input_ms: 0,
         seen_message_ids: Default::default(),

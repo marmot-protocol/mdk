@@ -1666,6 +1666,7 @@ fn fuzz_openmls_replay_and_canonicalization(
 
     let state = CanonicalizationState {
         current_tip_epoch: 1,
+        pass_base_epoch: 1,
         retained_anchor_epoch: 0,
         last_convergence_relevant_input_ms: 1_000,
         seen_message_ids: BTreeSet::new(),

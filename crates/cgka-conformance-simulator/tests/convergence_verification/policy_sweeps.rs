@@ -10,6 +10,7 @@ fn fixed_input() -> CanonicalizationInput {
     CanonicalizationInput {
         state: CanonicalizationState {
             current_tip_epoch: 10,
+            pass_base_epoch: 10,
             retained_anchor_epoch: 5,
             last_convergence_relevant_input_ms: 0,
             seen_message_ids: BTreeSet::new(),

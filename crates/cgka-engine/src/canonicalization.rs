@@ -122,6 +122,9 @@ impl CanonicalizationPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalizationState {
     pub current_tip_epoch: u64,
+    /// The group's `high_water_tip_epoch` when the pass started. The rollback
+    /// horizon and the app-payload window are measured from it.
+    pub pass_base_epoch: u64,
     pub retained_anchor_epoch: u64,
     pub last_convergence_relevant_input_ms: u64,
     pub seen_message_ids: BTreeSet<String>,
@@ -367,7 +370,7 @@ pub(crate) fn canonicalize_with_shared_seen(
         .map(|candidate| (&candidate.branch, candidate.commit_message_ids.as_slice()))
         .collect();
     let selection_trace = select_latest_split_first(
-        input.state.current_tip_epoch,
+        input.state.pass_base_epoch,
         &branches,
         &input.policy.convergence,
     );
@@ -628,10 +631,11 @@ fn handle_app_message(
             InvalidatedAppMessageReason::BeyondAnchor,
             decrypted_payload_ref,
         ));
-    } else if app_message_expired(input.state.current_tip_epoch, &input.policy, epoch) {
-        // Delivery decisions use the canonical tip as the reference tip
-        // (retained-history.md). Witness counting uses the candidate tip instead;
-        // see attach_app_witnesses.
+    } else if app_message_expired(input.state.pass_base_epoch, &input.policy, epoch) {
+        // Delivery is judged from the high-water tip this pass started from, so
+        // one long catch-up still delivers what was in its window when it began
+        // (retained-history.md). Witness counting uses the candidate tip
+        // instead; see attach_app_witnesses.
         result.invalidated_app_messages.push(invalidated_app(
             message,
             epoch,
@@ -749,7 +753,7 @@ fn branch_ineligibility_reason(
     if candidate.fork_epoch < input.state.retained_anchor_epoch {
         Some(DroppedMessageReason::BeyondAnchor)
     } else if !is_branch_eligible(
-        input.state.current_tip_epoch,
+        input.state.pass_base_epoch,
         candidate,
         &input.policy.convergence,
     ) {
@@ -861,6 +865,18 @@ fn invalidated_app(
 }
 
 impl CanonicalizationResult {
+    /// The highest tip among the eligible branches of this pass, winner or not,
+    /// which settling raises `high_water_tip_epoch` to. `None` when the pass
+    /// selected nothing.
+    pub(crate) fn max_eligible_tip_epoch(&self) -> Option<u64> {
+        self.selection_trace
+            .iter()
+            .flat_map(|trace| &trace.candidates)
+            .filter(|candidate| candidate.eligible)
+            .map(|candidate| candidate.tip_epoch)
+            .max()
+    }
+
     fn sort(&mut self) {
         self.accepted_proposals.sort();
         self.accepted_app_messages.sort();

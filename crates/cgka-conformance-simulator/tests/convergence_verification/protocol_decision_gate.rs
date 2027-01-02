@@ -106,6 +106,7 @@ fn candidate(id: &str, depth: u64, digest: u8) -> ReferenceCandidate {
 fn closed_input() -> ReferenceInput {
     ReferenceInput {
         current_tip_epoch: 3,
+        pass_base_epoch: 3,
         retained_anchor_epoch: 1,
         candidates: vec![candidate("online", 1, 0xff), candidate("deeper", 2, 0x00)],
         commits: Vec::new(),

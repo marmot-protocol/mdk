@@ -2593,7 +2593,7 @@ impl<S: StorageProvider> Engine<S> {
             }
             Err(e) => return Err(e),
         };
-        let (anchor, ceiling) = self.convergence_gate_horizon(&group);
+        let (anchor, ceiling) = self.convergence_gate_horizon(&group)?;
         // Indexed fast path: `any_gating_convergence_input` can only report a
         // gate when some retained row is in an outbound-gating state
         // (`ClassifiedConvergenceInput::can_gate_outbound`). This runs on
@@ -2634,8 +2634,8 @@ impl<S: StorageProvider> Engine<S> {
     /// The convergence horizon is bounded on BOTH sides (mdk#736). The past
     /// side (`anchor`) drops inputs older than the retained-anchor window.
     /// The future side (`ceiling`) is symmetric: a convergence input more
-    /// than `max_rewind_commits` epochs ahead of the current tip cannot chain
-    /// from the tip yet (the candidate-path BFS in `openmls_projection` only
+    /// than `max_rewind_commits` epochs ahead of the high-water tip, where pass
+    /// admission ends too, cannot chain from the tip yet (the candidate-path BFS in `openmls_projection` only
     /// extends `source_epoch == tip_epoch`), so it is not *resolvable
     /// convergence work* and must not gate outbound sends. Without the
     /// ceiling, a single member could forge one far-future-epoch (e.g. 2^63)
@@ -2643,15 +2643,20 @@ impl<S: StorageProvider> Engine<S> {
     /// and never given a terminal disposition, permanently gating every send
     /// for the whole group. The row is left in storage (not dropped here), so
     /// it gates again correctly once the tip advances into `[anchor, ceiling]`.
-    pub(crate) fn convergence_gate_horizon(&self, group: &cgka_traits::group::Group) -> (u64, u64) {
+    pub(crate) fn convergence_gate_horizon(
+        &self,
+        group: &cgka_traits::group::Group,
+    ) -> Result<(u64, u64), StorageError> {
         let rewind = self.convergence_policy.convergence.max_rewind_commits;
-        (
+        let high_water_tip =
+            crate::openmls_projection::high_water_tip(self.storage.as_ref(), group)?;
+        Ok((
             crate::openmls_projection::effective_retained_anchor_epoch(
                 group,
-                group.epoch.0.saturating_sub(rewind),
+                high_water_tip.0.saturating_sub(rewind),
             ),
-            group.epoch.0.saturating_add(rewind),
-        )
+            high_water_tip.0.saturating_add(rewind),
+        ))
     }
 
     pub(crate) fn any_gating_convergence_input(
@@ -4403,7 +4408,7 @@ impl<S: StorageProvider> Engine<S> {
         edges: &[CommitEdge],
     ) -> Result<bool, EngineError> {
         let group = self.live_group_record(group_id)?;
-        let (floor, _) = self.convergence_gate_horizon(&group);
+        let (floor, _) = self.convergence_gate_horizon(&group)?;
         Ok(crate::openmls_projection::commit_edges_are_contested(
             edges
                 .iter()
@@ -4537,18 +4542,21 @@ impl<S: StorageProvider> Engine<S> {
         Option<crate::openmls_projection::CandidateBranchPeel>,
         DeferredPeelCandidateEnumerationFailure,
     > {
-        let group = self.live_group_record(group_id).map_err(|error| {
-            DeferredPeelCandidateEnumerationFailure {
+        let high_water_tip = self
+            .live_group_record(group_id)
+            .and_then(|group| {
+                Ok(crate::openmls_projection::high_water_tip(
+                    self.storage.as_ref(),
+                    &group,
+                )?)
+            })
+            .map_err(|error| DeferredPeelCandidateEnumerationFailure {
                 error,
                 replay_probe_count: 0,
-            }
-        })?;
+            })?;
         let max_rewind = self.convergence_policy.convergence.max_rewind_commits;
-        let anchor = group.epoch.0.saturating_sub(max_rewind);
-        let profile = crate::openmls_projection::ReplayProfilePolicy {
-            reject_legacy_group_additions: self.new_protocol_profile
-                == cgka_traits::group::ProtocolProfile::Current,
-        };
+        let anchor = high_water_tip.0.saturating_sub(max_rewind);
+        let profile = self.replay_profile_policy();
         let mut slice = match deadline {
             Some(deadline) => crate::openmls_projection::ReplaySlice::new(
                 self.monotonic.as_ref(),

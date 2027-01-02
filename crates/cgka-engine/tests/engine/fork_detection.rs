@@ -1592,6 +1592,7 @@ fn own_commit_checkpoint_survives_rival_anchor_overwrite_and_restart() {
         &group_id,
         CanonicalizationState {
             current_tip_epoch: 3,
+            pass_base_epoch: 3,
             retained_anchor_epoch: 0,
             last_convergence_relevant_input_ms: 0,
             seen_message_ids: BTreeSet::new(),
@@ -3612,6 +3613,7 @@ fn seed_enforces_local_copy_install_epoch_when_join_epoch_is_zero() {
         &group_id,
         CanonicalizationState {
             current_tip_epoch: 3,
+            pass_base_epoch: 3,
             retained_anchor_epoch: 0,
             last_convergence_relevant_input_ms: 0,
             seen_message_ids: BTreeSet::new(),

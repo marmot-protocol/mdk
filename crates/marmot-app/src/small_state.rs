@@ -346,10 +346,11 @@ pub(crate) fn decode_broadcast_request(content: &str) -> Result<(), AppError> {
 }
 
 /// Whether this device owes a broadcast at `now`, by its own clock, with the
-/// device group's tip epoch at `tip` and its roster `roster`: none has been
-/// made yet, the roster lists a device the last was not made for, a day has
-/// passed since the last, the tip has moved more than `window` epochs past
-/// the last one's, or a sibling asked and an hour has passed. A clock that
+/// device group's `high_water_tip_epoch` at `high_water_tip` and its roster
+/// `roster`: none has been made yet, the roster lists a device the last was not
+/// made for, a day has passed since the last, the high-water tip, from which
+/// messages expire, is more than `window` epochs past the canonical epoch at
+/// which the last began, or a sibling asked and an hour has passed. A clock that
 /// went back before the last broadcast owes one too, so a wrong clock never
 /// holds broadcasts back. A new device is owed one at once: it holds
 /// nothing, and an Add of it to a chat waits for that chat's decision
@@ -357,7 +358,7 @@ pub(crate) fn decode_broadcast_request(content: &str) -> Result<(), AppError> {
 pub(crate) fn broadcast_due(
     schedule: &SmallStateSchedule,
     now: u64,
-    tip: u64,
+    high_water_tip: u64,
     window: u64,
     roster: &DeviceRosterV1,
 ) -> bool {
@@ -372,7 +373,7 @@ pub(crate) fn broadcast_due(
         .keys()
         .any(|slot| !broadcast_reached(schedule, roster, slot))
         || elapsed >= BROADCAST_PERIOD_SECS
-        || tip > last.tip.saturating_add(window)
+        || high_water_tip > last.tip.saturating_add(window)
         || (schedule.answer_owed && elapsed >= ANSWER_INTERVAL_SECS)
 }
 

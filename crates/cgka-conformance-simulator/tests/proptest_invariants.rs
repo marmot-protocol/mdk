@@ -614,6 +614,7 @@ fn canonical_branch(
 fn canonical_state() -> CanonicalizationState {
     CanonicalizationState {
         current_tip_epoch: 4,
+        pass_base_epoch: 4,
         retained_anchor_epoch: 1,
         last_convergence_relevant_input_ms: 0,
         seen_message_ids: BTreeSet::new(),
@@ -1016,6 +1017,7 @@ fn canonicalization_quiescence_gate_holds(
     let input_at = |now_ms| CanonicalizationInput {
         state: CanonicalizationState {
             current_tip_epoch: 1,
+            pass_base_epoch: 1,
             retained_anchor_epoch: 1,
             last_convergence_relevant_input_ms: last_input_ms,
             seen_message_ids: BTreeSet::new(),

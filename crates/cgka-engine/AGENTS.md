@@ -568,7 +568,7 @@ owned `GroupContextSnapshot` (exporter secret derived while the state exists) be
   `Invite`, `RemoveMembers`, `UpdateGroupData`, `UpdateAppComponents` and the roster entry replacements, keyed by the
   commit's message id; `publish_failed` deletes it, confirmation does not, and
   `reissue_superseded_own_commits_from_state` garbage-collects a `Processed` record once
-  `group.epoch > source_epoch + max_rewind_commits`. On withdrawal,
+  `high_water_tip_epoch > source_epoch + max_rewind_commits`. On withdrawal,
   `reissue_superseded_own_commit` (event path: the account `GroupStateInvalidated` reconciler; derived path:
   `run_due_maintenance`; until then `owes_superseded_own_commit_reissue` reports the commit as not yet at its
   outcome) decides from the record, never the losing branch's bytes: re-queue an edit only when every

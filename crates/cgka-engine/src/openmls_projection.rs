@@ -963,10 +963,13 @@ pub(crate) struct RefusedRowRepair {
 /// `ConvergenceDeferred` forever. Malformed, non-OpenMLS, and other rows
 /// remain untouched: this maintenance path must not turn old unrelated storage
 /// damage into a convergence failure.
+///
+/// A commit retires only in one of `commit_states`.
 pub(crate) fn retire_stale_convergence_deferred_commits<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
     retained_anchor_epoch: u64,
+    commit_states: &[MessageState],
     now: u64,
 ) -> Result<Vec<(MessageId, MessageState, EpochId)>, OpenMlsProjectionError> {
     storage.with_transaction(|storage| {
@@ -986,14 +989,10 @@ pub(crate) fn retire_stale_convergence_deferred_commits<S: StorageProvider>(
             else {
                 continue;
             };
-            // `Created` / `Retryable` commits below the anchor still route
-            // through pass seeding so `MissingRetainedAnchor` checks run;
-            // proposals only apply to their own `source_epoch` and can retire
+            // Proposals only apply to their own `source_epoch` and can retire
             // here even if an earlier fairness hold or local mutation left
             // them unparked.
-            if record.state != MessageState::ConvergenceDeferred
-                && kind != OpenMlsContentKind::Proposal
-            {
+            if kind != OpenMlsContentKind::Proposal && !commit_states.contains(&record.state) {
                 continue;
             }
             if source_epoch >= retained_anchor_epoch {
@@ -2950,6 +2949,18 @@ pub(crate) fn apply_openmls_canonicalization_result_with_profile_policy<S: Stora
             }
         }
         persist_openmls_canonicalization_dispositions(storage, result)?;
+        // Losing branches count too, so devices that resolved the same branches
+        // measure the same horizon whichever one each of them applied first.
+        // After the replay: a longer losing branch must not prune a checkpoint
+        // that one of its steps still needed.
+        if let Some(max_eligible_tip) = result.max_eligible_tip_epoch() {
+            advance_high_water_tip(
+                storage,
+                group_id,
+                EpochId(max_eligible_tip),
+                retention.max_rewind,
+            )?;
+        }
         attach_late_application_source_metadata(&mut output.observations, &late_sources)?;
         if rewind_to_retained_anchor {
             crate::test_crash_hooks::pause_if_requested("historical-apply-before-commit");
@@ -3343,8 +3354,122 @@ pub(crate) fn retain_current_group_epoch_snapshot<S: StorageProvider>(
     // (`rollback_group_state_to_snapshot`).
     // Capturing them would make every applied commit O(retained bytes).
     storage.create_group_state_snapshot(group_id, &retained_anchor_snapshot_name(epoch))?;
-    prune_retained_anchor_snapshots(storage, group_id, epoch, max_retained_anchor_rewind)?;
-    prune_group_state_checkpoints(storage, group_id, epoch, max_retained_anchor_rewind)
+    advance_high_water_tip(
+        storage,
+        group_id,
+        EpochId(epoch),
+        max_retained_anchor_rewind,
+    )
+}
+
+/// The epoch the group's rollback horizon, app-payload window and retention
+/// are measured from: its recorded `high_water_tip_epoch`. Only a group that
+/// was not loaded since the field exists has none, and its tip stands in.
+pub(crate) fn high_water_tip<S: StorageProvider>(
+    storage: &S,
+    group: &cgka_traits::group::Group,
+) -> Result<EpochId, StorageError> {
+    Ok(storage
+        .high_water_tip_epoch(&group.id)?
+        .unwrap_or(group.epoch))
+}
+
+/// Raise `high_water_tip_epoch` to `epoch`, never lower it, and prune the
+/// retained state that the horizon left behind, inside the caller's
+/// transaction. Pruning from the canonical tip instead would keep different
+/// epochs on different devices once the tip falls.
+fn advance_high_water_tip<S: StorageProvider>(
+    storage: &S,
+    group_id: &GroupId,
+    epoch: EpochId,
+    max_retained_anchor_rewind: u64,
+) -> Result<(), StorageError> {
+    let recorded = storage.high_water_tip_epoch(group_id)?;
+    let high_water_tip = recorded.map_or(epoch, |recorded| recorded.max(epoch));
+    if recorded != Some(high_water_tip) {
+        storage.put_high_water_tip_epoch(group_id, high_water_tip)?;
+    }
+    prune_retained_anchor_snapshots(
+        storage,
+        group_id,
+        high_water_tip.0,
+        max_retained_anchor_rewind,
+    )?;
+    prune_group_state_checkpoints(
+        storage,
+        group_id,
+        high_water_tip.0,
+        max_retained_anchor_rewind,
+    )
+}
+
+/// The `high_water_tip_epoch` of a group recorded before the field existed: the
+/// highest tip among the canonical branch at `tip` and the losing branches that
+/// an earlier settled pass resolved and that are still eligible from `tip`.
+///
+/// Only a settled pass writes `ConvergenceDeferred` on a commit, and it also
+/// writes it on one whose parent it could not find, so the branches are
+/// replayed over settled rows alone. An unresolved row, an interrupted pass's
+/// batch included, is never read. A branch that cannot be replayed is left out.
+/// Reads only, and opens no pass.
+pub(crate) fn initial_high_water_tip<S: StorageProvider>(
+    storage: &S,
+    group_id: &GroupId,
+    tip: EpochId,
+    policy: &CanonicalizationPolicy,
+    replay_profile: ReplayProfilePolicy,
+) -> Result<EpochId, OpenMlsProjectionError> {
+    let floor = oldest_retained_epoch(tip.0, policy.convergence.max_rewind_commits);
+    let settled = storage.list_openmls_messages_in_states(
+        group_id,
+        &[MessageState::ConvergenceDeferred, MessageState::Processed],
+        EpochId(floor),
+        cgka_traits::storage::OpenMlsContentFilter::CommitsAndProposalsBetween {
+            from: EpochId(floor),
+            through: EpochId(i64::MAX as u64),
+        },
+    )?;
+    // The usual case: no losing branch reaches past the tip.
+    if !settled.iter().any(|record| {
+        record.state == MessageState::ConvergenceDeferred
+            && matches!(
+                stored_commit_or_proposal_epoch(&record.payload),
+                Some((OpenMlsContentKind::Commit, source_epoch)) if source_epoch >= tip.0
+            )
+    }) {
+        return Ok(tip);
+    }
+    let settled_ids: Vec<MessageId> = settled.into_iter().map(|record| record.id).collect();
+    let result = canonicalize_stored_slice(
+        storage,
+        group_id,
+        CanonicalizationState {
+            current_tip_epoch: tip.0,
+            pass_base_epoch: tip.0,
+            retained_anchor_epoch: floor,
+            last_convergence_relevant_input_ms: 0,
+            seen_message_ids: BTreeSet::new(),
+        },
+        policy.clone(),
+        0,
+        StoredCanonicalizationOptions {
+            replay_profile,
+            admitted_message_ids: Some(&settled_ids),
+            ..Default::default()
+        },
+        0,
+        &mut None,
+        &mut ReplaySlice::unlimited(),
+    );
+    match result {
+        Ok(result) => Ok(result
+            .and_then(|result| result.max_eligible_tip_epoch())
+            .map_or(tip, |losing_tip| tip.max(EpochId(losing_tip)))),
+        Err(error @ (OpenMlsProjectionError::Storage(_) | OpenMlsProjectionError::Snapshot(_))) => {
+            Err(error)
+        }
+        Err(_) => Ok(tip),
+    }
 }
 
 fn prune_group_state_checkpoints<S: StorageProvider>(

@@ -13,14 +13,15 @@
 //! one chat-list update.
 //!
 //! Recovery is a broadcast of every item this device holds, as updates: at
-//! start, at least daily, whenever the device group's tip has moved past the
-//! app-payload window since the last one, at once for a device the roster
+//! start, at least daily, whenever the device group's high-water tip has moved
+//! past the app-payload window since the last one, at once for a device the roster
 //! lists that the last one was not made for, and in answer to a sibling's
 //! broadcast request. Only which devices the last broadcast was made for is
 //! kept, not what each one holds.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cgka_traits::storage::GroupStorage as _;
 use cgka_traits::{EpochId, EpochPin, GroupId};
 use marmot_session::CanonicalizationPolicy;
 use storage_sqlite::{SmallStateItem, SmallStateItemName};
@@ -176,8 +177,13 @@ impl AppClient {
         let Some(tip) = self.stored_group(&group_id)?.map(|group| group.epoch.0) else {
             return Ok(());
         };
+        let high_water_tip = self
+            .app
+            .account_storage(&self.state.label)?
+            .high_water_tip_epoch(&group_id)?
+            .map_or(tip, |epoch| epoch.0);
         let window = CanonicalizationPolicy::default().app_message_past_epoch_limit;
-        if broadcast_due(&schedule, now, tip, window, &roster) {
+        if broadcast_due(&schedule, now, high_water_tip, window, &roster) {
             storage.begin_small_state_broadcast(now, tip, &broadcast_devices(&roster))?;
             tracing::debug!(
                 target: TRACE_TARGET,

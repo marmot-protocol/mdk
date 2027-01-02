@@ -274,7 +274,8 @@ refuses new native staging before mutation; already saved references can still b
 
 **Retained anchors** are engine/group policy, not hidden SQLite policy. `max_rewind_commits` defaults to `5` when no
 group policy is stored, and the engine persists negotiated policy bytes per group. Retained anchor snapshots are pruned
-after successful stable canonicalization advances the tip. Invalidated message records are kept as audit/debug
+after successful stable canonicalization raises the group's `high_water_tip_epoch` (`cgka_group_high_water_tips`, which
+snapshot restoration leaves alone). Invalidated message records are kept as audit/debug
 evidence so applications can decide whether to surface them.
 
 **OpenMLS proposal queues** are recoverable cached state. If `queued_proposals()` finds a `ProposalQueueRefs` entry

@@ -645,6 +645,7 @@ fn own_disband_realized_from_its_checkpoint_writes_the_members_it_ends() {
         &gid,
         CanonicalizationState {
             current_tip_epoch: source_epoch + 1,
+            pass_base_epoch: source_epoch + 1,
             retained_anchor_epoch: 0,
             last_convergence_relevant_input_ms: 0,
             seen_message_ids: std::collections::BTreeSet::new(),

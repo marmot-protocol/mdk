@@ -282,6 +282,19 @@ pub trait GroupStorage {
     fn list_group_reinit_lineage(&self)
     -> StorageResult<Vec<crate::group::GroupReInitLineageEdge>>;
 
+    /// The group's `high_water_tip_epoch` (convergence.md, "Eligibility"): the
+    /// highest tip a settled pass found eligible or this copy confirmed. The
+    /// rollback horizon and all retention are measured from it, because the
+    /// canonical tip can fall. `None` for a group recorded before the field.
+    ///
+    /// Restoring a group snapshot must not change it. A backend that does not
+    /// keep it cannot run convergence, so it has no default.
+    fn high_water_tip_epoch(&self, group_id: &GroupId) -> StorageResult<Option<EpochId>>;
+
+    /// Write `high_water_tip_epoch` inside the caller's transaction. The engine
+    /// only raises it, except where a new copy of the group replaces this one.
+    fn put_high_water_tip_epoch(&self, group_id: &GroupId, epoch: EpochId) -> StorageResult<()>;
+
     /// Highest epoch in which this copy authenticated non-self-account activity
     /// (a commit, processed application message, or non-self Welcome) on its
     /// current settled branch. Returns `None` when none has been recorded or

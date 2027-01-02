@@ -106,6 +106,9 @@ pub struct ReferenceAppMessage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferenceInput {
     pub current_tip_epoch: u64,
+    /// The group's `high_water_tip_epoch` when the pass opened, from which
+    /// eligibility and application expiry are measured.
+    pub pass_base_epoch: u64,
     pub retained_anchor_epoch: u64,
     #[serde(default)]
     pub candidates: Vec<ReferenceCandidate>,
@@ -285,7 +288,7 @@ pub fn evaluate(input: &ReferenceInput) -> ReferenceResult {
     let selected_branch = settle(
         graph
             .values()
-            .filter(|branch| eligible(input.current_tip_epoch, &branch.candidate, &input.policy))
+            .filter(|branch| eligible(input.pass_base_epoch, &branch.candidate, &input.policy))
             .collect(),
         0,
         &input.policy,
@@ -369,7 +372,7 @@ fn rejected_commit(
         Some(ReferenceDisposition::DroppedUnauthorized)
     } else if commit.fork_epoch < input.retained_anchor_epoch {
         Some(ReferenceDisposition::DroppedBeyondAnchor)
-    } else if input.current_tip_epoch.saturating_sub(commit.fork_epoch)
+    } else if input.pass_base_epoch.saturating_sub(commit.fork_epoch)
         > input.policy.max_rewind_commits
     {
         Some(ReferenceDisposition::DroppedBeyondRollbackHorizon)
@@ -451,7 +454,7 @@ fn proposal_disposition(
         if branch.fork_epoch < input.retained_anchor_epoch {
             return ReferenceDisposition::DroppedBeyondAnchor;
         }
-        if !eligible(input.current_tip_epoch, branch, &input.policy) {
+        if !eligible(input.pass_base_epoch, branch, &input.policy) {
             return ReferenceDisposition::DroppedBeyondRollbackHorizon;
         }
         return ReferenceDisposition::DeferredLosingEligibleBranch;
@@ -476,7 +479,7 @@ fn app_disposition(
         return ReferenceDisposition::DroppedBeyondAnchor;
     }
     if expired(
-        input.current_tip_epoch,
+        input.pass_base_epoch,
         message.epoch,
         input.policy.app_message_past_epoch_limit,
     ) {
@@ -501,7 +504,7 @@ fn app_disposition(
         .filter_map(|branch_id| graph.get(branch_id))
         .any(|branch| {
             branch.candidate.fork_epoch >= input.retained_anchor_epoch
-                && eligible(input.current_tip_epoch, &branch.candidate, &input.policy)
+                && eligible(input.pass_base_epoch, &branch.candidate, &input.policy)
         })
     {
         // Parked with the branch's commits, which take
@@ -535,14 +538,14 @@ pub fn score(candidate: &ReferenceCandidate, policy: &ReferencePolicy) -> Refere
 /// The best of the branches that part at one split, each scored from its
 /// `fork_epoch`. [`evaluate`] settles nested splits.
 pub fn select<'a>(
-    current_tip_epoch: u64,
+    pass_base_epoch: u64,
     candidates: &'a [&ReferenceCandidate],
     policy: &ReferencePolicy,
 ) -> Option<&'a ReferenceCandidate> {
     candidates
         .iter()
         .copied()
-        .filter(|candidate| eligible(current_tip_epoch, candidate, policy))
+        .filter(|candidate| eligible(pass_base_epoch, candidate, policy))
         .max_by(|a, b| compare(&score(a, policy), &score(b, policy)))
 }
 
@@ -591,8 +594,12 @@ fn settle<'a>(
         .max_by(|a, b| compare(&scores[&a.candidate.id], &scores[&b.candidate.id]))
 }
 
-fn eligible(current_tip: u64, candidate: &ReferenceCandidate, policy: &ReferencePolicy) -> bool {
-    current_tip.saturating_sub(candidate.fork_epoch) <= policy.max_rewind_commits
+fn eligible(
+    pass_base_epoch: u64,
+    candidate: &ReferenceCandidate,
+    policy: &ReferencePolicy,
+) -> bool {
+    pass_base_epoch.saturating_sub(candidate.fork_epoch) <= policy.max_rewind_commits
 }
 
 pub(crate) fn compare(a: &ReferenceScore, b: &ReferenceScore) -> Ordering {
@@ -658,6 +665,7 @@ mod tests {
     fn authentication_and_authorization_are_explicit_model_inputs() {
         let input = ReferenceInput {
             current_tip_epoch: 1,
+            pass_base_epoch: 1,
             retained_anchor_epoch: 0,
             candidates: vec![candidate("live", 0, 1, 0)],
             commits: Vec::new(),
