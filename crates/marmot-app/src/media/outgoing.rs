@@ -118,6 +118,7 @@ pub(crate) fn staging_error(error: MediaError) -> AppError {
         MediaError::InvalidBody(_) => {
             AppError::InvalidEncryptedMedia("media source changed during reading".into())
         }
+        MediaError::Io(_) => AppError::InvalidEncryptedMedia("media staging I/O failed".into()),
         _ => AppError::InvalidEncryptedMedia("media staging failed".into()),
     }
 }
@@ -662,6 +663,7 @@ impl<C: MediaCatalog> Read for HeldBodyReader<C> {
 /// ciphertext from its staged file in two passes, under the `rules` of the
 /// payload the host handed over. The descriptors carry the staged digests;
 /// nothing is written to disk. The caller settles the returned mirror batch.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "store, sources, targets and upload controls are separate inputs"
@@ -678,30 +680,110 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
     rules: super::UploadRules,
     tasks: &crate::runtime::account_worker::WorkerTaskScope,
 ) -> Result<(MediaUploadResult, super::mirror::MirrorBatch), AppError> {
+    upload_staged_with_audit(
+        media,
+        sources,
+        targets,
+        source_epoch,
+        media_secret,
+        policy,
+        transport,
+        control,
+        rules,
+        tasks,
+        None,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "store, sources, targets, upload controls, and optional audit handle are separate inputs"
+)]
+pub(crate) async fn upload_staged_with_audit<C: MediaCatalog + 'static>(
+    media: &MediaStore<C>,
+    sources: Vec<StagedSource>,
+    targets: &super::UploadTargets,
+    source_epoch: u64,
+    media_secret: &[u8],
+    policy: MediaOperationPolicy<'_>,
+    transport: &BlossomHttpTransport,
+    control: Arc<MediaFileTransferControl>,
+    rules: super::UploadRules,
+    tasks: &crate::runtime::account_worker::WorkerTaskScope,
+    audit: Option<&super::audit::AttachmentAuditRecorder>,
+) -> Result<(MediaUploadResult, super::mirror::MirrorBatch), AppError> {
     use rand::Rng as _;
     use rand::rand_core::UnwrapErr;
+    let started = std::time::Instant::now();
     if !super::locator_kind_allowed(
         cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1,
         policy.allowed_locator_kinds,
     ) {
+        if let Some(audit) = audit {
+            audit.record_upload(super::audit::UploadAuditOutcome {
+                endpoint_url: None,
+                stage: marmot_forensics::AttachmentUploadStage::Auth,
+                outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                failure_category: Some(marmot_forensics::AttachmentFailureCategory::PolicyBlocked),
+                http_status: None,
+                payload_bytes: None,
+                duration_ms: super::audit::elapsed_ms(started),
+            });
+        }
         return Err(AppError::InvalidEncryptedMedia(
             "media locator kind is not allowed by the group policy".into(),
         ));
     }
-    let mut mirrors = super::mirror::MirrorBatch::new(transport, rules, policy.allow_loopback_http);
+    let mut mirrors = super::mirror::MirrorBatch::new(
+        transport,
+        rules,
+        policy.allow_loopback_http,
+        audit.cloned(),
+    );
     let mut attachments = Vec::with_capacity(sources.len());
     for source in sources {
-        control.check()?;
+        let encrypt_started = std::time::Instant::now();
+        let source_len = source.len;
+        if let Err(err) = control.check() {
+            if let Some(audit) = audit {
+                audit.record_upload(super::audit::UploadAuditOutcome {
+                    endpoint_url: None,
+                    stage: marmot_forensics::AttachmentUploadStage::Encrypt,
+                    outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                    failure_category: Some(marmot_forensics::AttachmentFailureCategory::Cancelled),
+                    http_status: None,
+                    payload_bytes: Some(source_len),
+                    duration_ms: 0,
+                });
+            }
+            return Err(err);
+        }
         let mut nonce = [0u8; 12];
         UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut nonce);
+        let wire_key = match super::crypto::derive_media_file_key(
+            media_secret,
+            policy.version,
+            &source.digest,
+            &source.descriptor.media_type,
+            &source.descriptor.file_name,
+        ) {
+            Ok(key) => Zeroizing::new(key),
+            Err(err) => {
+                if let Some(audit) = audit {
+                    audit.record_upload_error(
+                        None,
+                        Some(marmot_forensics::AttachmentUploadStage::Encrypt),
+                        &err,
+                        Some(source_len),
+                        encrypt_started,
+                    );
+                }
+                return Err(err);
+            }
+        };
         let wire = WireKey {
-            key: Zeroizing::new(super::crypto::derive_media_file_key(
-                media_secret,
-                policy.version,
-                &source.digest,
-                &source.descriptor.media_type,
-                &source.descriptor.file_name,
-            )?),
+            key: wire_key,
             nonce,
             aad: super::crypto::media_aad(
                 policy.version,
@@ -717,8 +799,34 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                 (source, digest)
             })
             .await
-            .map_err(|_| AppError::BlockingTask("media file preparation failed".into()))?;
-        let digest = digest?;
+            .map_err(|_| {
+                let err = AppError::BlockingTask("media file preparation failed".into());
+                if let Some(audit) = audit {
+                    audit.record_upload_error(
+                        None,
+                        Some(marmot_forensics::AttachmentUploadStage::Encrypt),
+                        &err,
+                        Some(source_len),
+                        encrypt_started,
+                    );
+                }
+                err
+            })?;
+        let digest = match digest {
+            Ok(digest) => digest,
+            Err(err) => {
+                if let Some(audit) = audit {
+                    audit.record_upload_error(
+                        None,
+                        Some(marmot_forensics::AttachmentUploadStage::Encrypt),
+                        &err,
+                        Some(source_len),
+                        encrypt_started,
+                    );
+                }
+                return Err(err);
+            }
+        };
         let ciphertext_sha256 = hex::encode(digest);
         let len = source.len + MEDIA_AEAD_TAG_BYTES;
         let (file, plaintext_len) = (source.file, source.len);
@@ -759,7 +867,22 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                 if !passes.admits(index) {
                     continue;
                 }
-                control.check()?;
+                if let Err(err) = control.check() {
+                    if let Some(audit) = audit {
+                        audit.record_upload(super::audit::UploadAuditOutcome {
+                            endpoint_url: None,
+                            stage: marmot_forensics::AttachmentUploadStage::Http,
+                            outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                            failure_category: Some(
+                                marmot_forensics::AttachmentFailureCategory::Cancelled,
+                            ),
+                            http_status: None,
+                            payload_bytes: Some(len),
+                            duration_ms: 0,
+                        });
+                    }
+                    return Err(err);
+                }
                 if let Some(key) = super::blossom::canonical_group_blossom_upload_url(
                     server,
                     policy.allow_loopback_http,
@@ -768,6 +891,7 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                 }
                 attempt += 1;
                 let step = control.begin(MediaFileTransferPhase::Uploading, len, attempt);
+                let attempt_started = std::time::Instant::now();
                 let outcome = match super::blossom::upload_blossom_file(
                     server,
                     &body,
@@ -779,23 +903,72 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                 )
                 .await
                 {
-                    Ok(url) => source
-                        .descriptor
-                        .build_reference(
-                            policy,
-                            source_epoch,
-                            nonce,
-                            source.digest,
-                            &ciphertext_sha256,
-                            url,
-                        )
-                        .map_err(Into::into),
+                    Ok(success) => match source.descriptor.build_reference(
+                        policy,
+                        source_epoch,
+                        nonce,
+                        source.digest,
+                        &ciphertext_sha256,
+                        success.url,
+                    ) {
+                        Ok(reference) => Ok((success.status, reference)),
+                        Err(err) => {
+                            let (_, category) = super::audit::classify_upload_error(&err);
+                            Err(super::upload_retry::UploadFailure::verify(
+                                err,
+                                Some(success.status),
+                                category,
+                            ))
+                        }
+                    },
                     Err(failure) => Err(failure),
                 };
                 match outcome {
-                    Ok(reference) => break 'upload (server.as_str(), reference),
+                    Ok((status, reference)) => {
+                        if let Some(audit) = audit {
+                            audit.record_upload(super::audit::UploadAuditOutcome {
+                                endpoint_url: Some(server.as_str()),
+                                stage: marmot_forensics::AttachmentUploadStage::Verify,
+                                outcome: marmot_forensics::AttachmentUploadStatus::Succeeded,
+                                failure_category: None,
+                                http_status: Some(status),
+                                payload_bytes: Some(len),
+                                duration_ms: super::audit::elapsed_ms(attempt_started),
+                            });
+                        }
+                        break 'upload (server.as_str(), reference);
+                    }
                     Err(failure) => {
-                        control.check()?;
+                        if let Some(audit) = audit {
+                            audit.record_upload(super::audit::UploadAuditOutcome {
+                                endpoint_url: Some(server.as_str()),
+                                stage: failure.stage,
+                                outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                                failure_category: Some(failure.category),
+                                http_status: failure.status,
+                                payload_bytes: Some(len),
+                                duration_ms: super::audit::elapsed_ms(attempt_started),
+                            });
+                        }
+                        if let Err(err) = control.check() {
+                            if failure.category
+                                != marmot_forensics::AttachmentFailureCategory::Cancelled
+                                && let Some(audit) = audit
+                            {
+                                audit.record_upload(super::audit::UploadAuditOutcome {
+                                    endpoint_url: None,
+                                    stage: marmot_forensics::AttachmentUploadStage::Http,
+                                    outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                                    failure_category: Some(
+                                        marmot_forensics::AttachmentFailureCategory::Cancelled,
+                                    ),
+                                    http_status: None,
+                                    payload_bytes: Some(len),
+                                    duration_ms: 0,
+                                });
+                            }
+                            return Err(err);
+                        }
                         passes.record(index, &failure);
                     }
                 }
@@ -807,7 +980,22 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                 again = passes.next(pausing) => again,
                 () = control.cancelled() => false,
             };
-            control.check()?;
+            if let Err(err) = control.check() {
+                if let Some(audit) = audit {
+                    audit.record_upload(super::audit::UploadAuditOutcome {
+                        endpoint_url: None,
+                        stage: marmot_forensics::AttachmentUploadStage::Http,
+                        outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                        failure_category: Some(
+                            marmot_forensics::AttachmentFailureCategory::Cancelled,
+                        ),
+                        http_status: None,
+                        payload_bytes: Some(len),
+                        duration_ms: 0,
+                    });
+                }
+                return Err(err);
+            }
             if !again {
                 return Err(passes.into_error());
             }
@@ -850,7 +1038,18 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
             encrypted_size_bytes: len,
         });
     }
-    control.check()?;
+    if let Err(err) = control.check() {
+        if let Some(audit) = audit {
+            audit.record_upload_error(
+                None,
+                Some(marmot_forensics::AttachmentUploadStage::Verify),
+                &err,
+                attachments.first().map(|a| a.encrypted_size_bytes),
+                started,
+            );
+        }
+        return Err(err);
+    }
     Ok((
         MediaUploadResult {
             attachments,

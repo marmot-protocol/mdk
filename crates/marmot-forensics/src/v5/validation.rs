@@ -801,6 +801,57 @@ fn validate_operational(kind: &crate::audit::AuditEventKind) -> Result<(), Contr
                 "only a remainder change carries its ordered range",
             )
         }
+        AuditEventKind::AttachmentUploadOutcome {
+            endpoint_url,
+            stage,
+            outcome,
+            failure_category,
+            http_status_class,
+            ..
+        } => {
+            use crate::audit::{AttachmentUploadStage, AttachmentUploadStatus, HttpStatusClass};
+            require(
+                failure_category.is_some() == (*outcome == AttachmentUploadStatus::Failed),
+                "a failed upload names its failure category; a succeeded upload carries none",
+            )?;
+            require(
+                http_status_class.is_none()
+                    || matches!(
+                        stage,
+                        AttachmentUploadStage::Http | AttachmentUploadStage::Verify
+                    ),
+                "an upload HTTP status class applies only to http or verify stages",
+            )?;
+            require(
+                *outcome != AttachmentUploadStatus::Succeeded
+                    || (matches!(
+                        stage,
+                        AttachmentUploadStage::Http | AttachmentUploadStage::Verify
+                    ) && http_status_class.is_none_or(|c| c == HttpStatusClass::Status2xx)),
+                "a succeeded upload must settle at http or verify with a 2xx status if present",
+            )?;
+            require(
+                *stage != AttachmentUploadStage::Encrypt || endpoint_url.is_none(),
+                "an encrypt-stage upload outcome carries no endpoint",
+            )
+        }
+        AuditEventKind::AttachmentDownloadOutcome {
+            outcome,
+            failure_category,
+            http_status_class,
+            ..
+        } => {
+            use crate::audit::{AttachmentDownloadStatus, HttpStatusClass};
+            require(
+                failure_category.is_some() == (*outcome != AttachmentDownloadStatus::Completed),
+                "a completed download carries no failure category; failures and blocks name theirs",
+            )?;
+            require(
+                *outcome != AttachmentDownloadStatus::Completed
+                    || http_status_class.is_none_or(|c| c == HttpStatusClass::Status2xx),
+                "a completed download cannot carry a non-2xx HTTP status class",
+            )
+        }
         _ => Ok(()),
     }
 }

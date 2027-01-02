@@ -182,21 +182,26 @@ impl SqliteAppStorage {
 
     /// Park an unclaimed candidate without a timer or consuming a retry. A later
     /// permission update readmits it while preserving its existing backoff.
-    pub fn park_attachment_permission(&self, reference: &AttachmentAssetRef) -> StorageResult<()> {
+    /// Returns `true` when this call committed a park transition.
+    pub fn park_attachment_permission(
+        &self,
+        reference: &AttachmentAssetRef,
+    ) -> StorageResult<bool> {
         let conn = self.lock()?;
         if !matches_store(&conn, reference)? {
-            return Ok(());
+            return Ok(false);
         }
-        conn.execute(
-            "UPDATE attachment_acquisition SET permission_paused=1,
+        let updated = conn
+            .execute(
+                "UPDATE attachment_acquisition SET permission_paused=1,
             retry_not_before=CASE WHEN state=2 AND untrusted_host_blocked=1
                 THEN retry_not_before ELSE COALESCE(due,retry_not_before) END,
             state=5,due=NULL
             WHERE token=?1 AND state IN (0,2) AND explicit_request=0",
-            [&reference.token],
-        )
-        .storage()?;
-        Ok(())
+                [&reference.token],
+            )
+            .storage()?;
+        Ok(updated > 0)
     }
 
     /// Readmit at most one bounded page of permission-paused jobs. This does not
@@ -956,11 +961,11 @@ impl SqliteAppStorage {
         job: &AttachmentAcquisition,
         now: u64,
         policy: impl FnOnce(&rusqlite::Connection, bool) -> StorageResult<PolicyBlockSettlement>,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<AttachmentAcquisitionSettlement> {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             if !matches_store(&conn, &job.reference)? {
-                return Ok(());
+                return Ok(AttachmentAcquisitionSettlement::LostLease);
             }
             let Some((
                 explicit_request,
@@ -996,7 +1001,7 @@ impl SqliteAppStorage {
                 .optional()
                 .storage()?
             else {
-                return Ok(());
+                return Ok(AttachmentAcquisitionSettlement::LostLease);
             };
             let settlement = policy(&conn, explicit_request)?;
             let refund_delayed_lookup =
@@ -1038,7 +1043,7 @@ impl SqliteAppStorage {
                 && !body_completed
                 && !(automatic_history && network_attempts >= 64)
                 && age.is_some_and(|age| age < TRUSTED_COPY_WINDOW_SECONDS);
-            if await_copy {
+            let outcome = if await_copy {
                 // Finding no copy yet spends no acquisition and is no failure, so
                 // a later failure still gets the first backoff. If permission
                 // was revoked while the lookup was in flight, park in state 5
@@ -1066,6 +1071,7 @@ impl SqliteAppStorage {
                         params![job.reference.token, job.attempt],
                     )
                     .storage()?;
+                    AttachmentAcquisitionSettlement::PermissionPaused
                 } else {
                     conn.execute(
                         "UPDATE attachment_acquisition SET
@@ -1081,6 +1087,7 @@ impl SqliteAppStorage {
                         params![job.reference.token, job.attempt, next_due],
                     )
                     .storage()?;
+                    AttachmentAcquisitionSettlement::RetryScheduled
                 }
             } else if requeue {
                 conn.execute(
@@ -1103,6 +1110,7 @@ impl SqliteAppStorage {
                     ],
                 )
                 .storage()?;
+                AttachmentAcquisitionSettlement::Requeued
             } else {
                 // Refund a delayed mirror lookup even when the waiting window
                 // closes, while leaving ordinary (non-delayed) claims charged.
@@ -1127,8 +1135,15 @@ impl SqliteAppStorage {
                     ],
                 )
                 .storage()?;
-            }
-            Ok(())
+                if settlement.park_size_blocked_max.is_some()
+                    || settlement.park_untrusted_host_blocked
+                {
+                    AttachmentAcquisitionSettlement::Blocked
+                } else {
+                    AttachmentAcquisitionSettlement::TerminalFailure
+                }
+            };
+            Ok(outcome)
         })
     }
 
@@ -1147,7 +1162,7 @@ impl SqliteAppStorage {
         job: &AttachmentAcquisition,
         max: u64,
         now: u64,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<AttachmentAcquisitionSettlement> {
         let recorded_max = max.min(MAX_RETAINED_FILE_ATTACHMENT_BYTES);
         self.settle_policy_blocked_attachment(job, now, |conn, explicit_request| {
             let current_transfer_limit: Option<i64> = conn
@@ -1201,7 +1216,7 @@ impl SqliteAppStorage {
         &self,
         job: &AttachmentAcquisition,
         now: u64,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<AttachmentAcquisitionSettlement> {
         self.block_attachment_untrusted_host_with_wait(job, now, true)
     }
 
@@ -1214,7 +1229,7 @@ impl SqliteAppStorage {
         job: &AttachmentAcquisition,
         now: u64,
         allow_mirror_wait: bool,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<AttachmentAcquisitionSettlement> {
         self.settle_policy_blocked_attachment(job, now, |conn, explicit_request| {
             let current_host_policy: Option<i64> = conn
                 .query_row(
@@ -1322,15 +1337,15 @@ impl SqliteAppStorage {
         job: &AttachmentAcquisition,
         headroom: u64,
         now: u64,
-    ) -> StorageResult<bool> {
+    ) -> StorageResult<AttachmentAcquisitionSettlement> {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             if !matches_store(&conn, &job.reference)? {
-                return Ok(false);
+                return Ok(AttachmentAcquisitionSettlement::LostLease);
             }
             let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
-            let parked = conn
-                .execute(
+            let state: Option<u8> = conn
+                .query_row(
                     "UPDATE attachment_acquisition SET
                     storage_blocked_headroom=CASE WHEN permission_paused=1 THEN NULL ELSE ?3 END,
                     state=CASE WHEN permission_paused=1 THEN 5 ELSE 4 END,due=NULL,attempt=NULL,
@@ -1341,27 +1356,34 @@ impl SqliteAppStorage {
                         ELSE min(storage_park_count+1,2147483647) END,
                     attempts=max(0,attempts-1),
                     acquisition_attempts=max(0,acquisition_attempts-automatic_history),body_completed=0
-                    WHERE token=?1 AND state=1 AND attempt=?2",
+                    WHERE token=?1 AND state=1 AND attempt=?2
+                    RETURNING state",
                     params![
                         job.reference.token,
                         job.attempt,
                         u64_to_i64(headroom)?,
                         allow_sender
                     ],
+                    |r| r.get(0),
                 )
-                .storage()?
-                == 1;
-            if parked {
-                conn.execute(
-                    "UPDATE attachment_partial SET expires_at=?2 WHERE token=?1",
-                    params![
-                        job.reference.token,
-                        u64_to_i64(now.saturating_add(super::partial::PARTIAL_TTL_SECONDS))?
-                    ],
-                )
+                .optional()
                 .storage()?;
-            }
-            Ok(parked)
+            let Some(state) = state else {
+                return Ok(AttachmentAcquisitionSettlement::LostLease);
+            };
+            conn.execute(
+                "UPDATE attachment_partial SET expires_at=?2 WHERE token=?1",
+                params![
+                    job.reference.token,
+                    u64_to_i64(now.saturating_add(super::partial::PARTIAL_TTL_SECONDS))?
+                ],
+            )
+            .storage()?;
+            Ok(match state {
+                5 => AttachmentAcquisitionSettlement::PermissionPaused,
+                4 => AttachmentAcquisitionSettlement::Blocked,
+                _ => return Err(invalid("invalid attachment settlement state")),
+            })
         })
     }
 

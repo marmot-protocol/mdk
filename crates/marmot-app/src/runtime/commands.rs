@@ -3012,7 +3012,6 @@ impl AccountManager {
         request: crate::media::file_transfer::FileUploadSources,
         control: std::sync::Arc<crate::MediaFileTransferControl>,
     ) -> Result<MediaUploadResult, AppError> {
-        control.check()?;
         self.upload_media_payload(
             self.resolve(account_ref)?,
             group_id,
@@ -3671,6 +3670,7 @@ mod tests {
                 read_state: Default::default(),
                 relay_checks: tokio::sync::watch::channel(Default::default()).1,
                 tasks: Default::default(),
+                media_audit: crate::media::audit::MediaAuditSink::disabled(),
             },
         );
         let error = manager
@@ -3763,6 +3763,7 @@ mod tests {
                 read_state: Default::default(),
                 relay_checks: tokio::sync::watch::channel(Default::default()).1,
                 tasks: Default::default(),
+                media_audit: crate::media::audit::MediaAuditSink::disabled(),
             },
         );
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
@@ -3863,6 +3864,7 @@ mod tests {
                 read_state: Default::default(),
                 relay_checks: tokio::sync::watch::channel(Default::default()).1,
                 tasks: Default::default(),
+                media_audit: crate::media::audit::MediaAuditSink::disabled(),
             },
         );
         assert!(
@@ -3965,6 +3967,7 @@ mod tests {
                 read_state,
                 relay_checks: tokio::sync::watch::channel(Default::default()).1,
                 tasks: Default::default(),
+                media_audit: crate::media::audit::MediaAuditSink::disabled(),
             },
         );
         let telemetry = runtime.shared_services().observer.performance().clone();

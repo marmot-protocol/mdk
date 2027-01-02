@@ -99,6 +99,32 @@ pub enum AttachmentAcquisitionState {
     /// Temporarily ineligible at claim time; eligible demand requeues it.
     Parked,
 }
+/// Durable disposition committed by a lease-fenced attachment settlement
+/// (`fail_attachment_acquisition`, `block_attachment_size_policy`,
+/// `block_attachment_untrusted_host_with_wait`, `block_attachment_storage`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentAcquisitionSettlement {
+    /// The attempt no longer owned the active lease (superseded, cancelled,
+    /// completed, or reclaimed); no row was updated.
+    LostLease,
+    /// Requeued immediately (`state = 0`) after a mid-flight policy change or
+    /// explicit promotion.
+    Requeued,
+    /// Scheduled for a later retry or delayed trusted-copy check (`state = 2`).
+    RetryScheduled,
+    /// Parked by permission pause (`state = 5`).
+    PermissionPaused,
+    /// Parked by local capacity, size policy, or trusted-host policy (`state = 4`).
+    Blocked,
+    /// Terminally failed or exhausted its retry budget (`state = 4`).
+    TerminalFailure,
+}
+impl AttachmentAcquisitionSettlement {
+    /// Whether this settlement updated the live row (i.e. did not lose its lease).
+    pub const fn applied(self) -> bool {
+        !matches!(self, Self::LostLease)
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachmentDemand {
     /// Existing or newly admitted demand. Inspect status for ready/failed work;
@@ -126,6 +152,9 @@ pub struct AttachmentAcquisition {
     pub source_message_id_hex: String,
     pub source_epoch: u64,
     pub slot: serde_json::Value,
+    /// Attempt count recorded when this lease was claimed (`1` on first claim),
+    /// captured before settlement can refund or mutate `attempts`.
+    pub claimed_attempt: u64,
     attempt: Vec<u8>,
     digest: Vec<u8>,
 }
@@ -559,30 +588,33 @@ impl SqliteAppStorage {
 
     /// Defer resource admission without recording a transfer attempt, or block a
     /// structurally invalid source. Never replace an active lease or newer job.
+    /// Returns whether the row was updated.
     pub fn finish_attachment_preparation(
         &self,
         reference: &AttachmentAssetRef,
         now: u64,
         retry_at: Option<u64>,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<bool> {
         let due = retry_at.map(u64_to_i64).transpose()?;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             if !matches_store(&conn, reference)? {
-                return Ok(());
+                return Ok(false);
             }
-            conn.execute(
-                "UPDATE attachment_acquisition SET state=?3,due=?4,untrusted_host_blocked=0
-                WHERE token=?1 AND due<=?2 AND state IN (0,2)",
-                params![
-                    reference.token,
-                    u64_to_i64(now)?,
-                    if due.is_some() { 2 } else { 4 },
-                    due
-                ],
-            )
-            .storage()?;
-            Ok(())
+            let updated = conn
+                .execute(
+                    "UPDATE attachment_acquisition SET state=?3,due=?4,untrusted_host_blocked=0
+                    WHERE token=?1 AND due<=?2 AND state IN (0,2)",
+                    params![
+                        reference.token,
+                        u64_to_i64(now)?,
+                        if due.is_some() { 2 } else { 4 },
+                        due
+                    ],
+                )
+                .storage()?
+                == 1;
+            Ok(updated)
         })
     }
 
@@ -750,7 +782,7 @@ impl SqliteAppStorage {
             let job = conn
                 .query_row(
                     "SELECT group_id_hex,message_id_hex,attachment_index,source_message_id_hex,
-                    source_epoch,slot_json,attempt,plaintext_digest
+                    source_epoch,slot_json,attempts,attempt,plaintext_digest
                  FROM attachment_acquisition WHERE token=?1",
                     [&reference.token],
                     |r| {
@@ -761,8 +793,9 @@ impl SqliteAppStorage {
                             r.get::<_, String>(3)?,
                             nonnegative(r, 4)?,
                             r.get::<_, String>(5)?,
-                            r.get::<_, Vec<u8>>(6)?,
+                            nonnegative(r, 6)?,
                             r.get::<_, Vec<u8>>(7)?,
+                            r.get::<_, Vec<u8>>(8)?,
                         ))
                     },
                 )
@@ -776,8 +809,9 @@ impl SqliteAppStorage {
                 source_epoch: job.4,
                 slot: serde_json::from_str(&job.5)
                     .map_err(|_| invalid("invalid stored attachment slot"))?,
-                attempt: job.6,
-                digest: job.7,
+                claimed_attempt: job.6,
+                attempt: job.7,
+                digest: job.8,
             }))
         })
     }
@@ -874,27 +908,39 @@ impl SqliteAppStorage {
         &self,
         job: &AttachmentAcquisition,
         retry_at: Option<u64>,
-    ) -> StorageResult<bool> {
+    ) -> StorageResult<AttachmentAcquisitionSettlement> {
         let due = retry_at.map(u64_to_i64).transpose()?;
-        let conn = self.lock()?;
-        if !matches_store(&conn, &job.reference)? {
-            return Ok(false);
-        }
-        let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
-        Ok(conn
-            .execute(
-                "UPDATE attachment_acquisition SET attempts=max(0,attempts-CASE WHEN (permission_paused=1 OR explicit_request=1) AND untrusted_host_blocked=1 AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END),acquisition_attempts=max(0,acquisition_attempts-CASE WHEN (permission_paused=1 OR (explicit_request=1 AND untrusted_host_blocked=1)) AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END),state=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR (explicit_request=1 AND untrusted_host_blocked=1)) AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4) THEN 4 WHEN permission_paused=1 AND ?4 IS NOT NULL THEN 5 ELSE ?3 END,due=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR (explicit_request=1 AND untrusted_host_blocked=1)) AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4) THEN NULL WHEN permission_paused=1 THEN NULL ELSE ?4 END,retry_not_before=CASE WHEN permission_paused=1 THEN COALESCE(?4,retry_not_before) ELSE retry_not_before END,permission_paused=CASE WHEN ?4 IS NULL OR (automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR (explicit_request=1 AND untrusted_host_blocked=1)) AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4)) THEN 0 ELSE permission_paused END,untrusted_host_blocked=CASE WHEN permission_paused=1 AND ?4 IS NOT NULL AND explicit_request=0 AND NOT (automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR (explicit_request=1 AND untrusted_host_blocked=1)) AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4)) AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?5) THEN untrusted_host_blocked ELSE 0 END,attempt=NULL
-             WHERE token=?1 AND state=1 AND attempt=?2",
-                params![
-                    job.reference.token,
-                    job.attempt,
-                    if due.is_some() { 2 } else { 4 },
-                    due,
-                    allow_sender
-                ],
-            )
-            .storage()?
-            == 1)
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            if !matches_store(&conn, &job.reference)? {
+                return Ok(AttachmentAcquisitionSettlement::LostLease);
+            }
+            let allow_sender = crate::AutoFetchHostPolicy::AllowSenderLocators as i64;
+            let state: Option<u8> = conn
+                .query_row(
+                    "UPDATE attachment_acquisition SET attempts=max(0,attempts-CASE WHEN (permission_paused=1 OR explicit_request=1) AND untrusted_host_blocked=1 AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END),acquisition_attempts=max(0,acquisition_attempts-CASE WHEN (permission_paused=1 OR (explicit_request=1 AND untrusted_host_blocked=1)) AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END),state=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR (explicit_request=1 AND untrusted_host_blocked=1)) AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4) THEN 4 WHEN permission_paused=1 AND ?4 IS NOT NULL THEN 5 ELSE ?3 END,due=CASE WHEN automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR (explicit_request=1 AND untrusted_host_blocked=1)) AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4) THEN NULL WHEN permission_paused=1 THEN NULL ELSE ?4 END,retry_not_before=CASE WHEN permission_paused=1 THEN COALESCE(?4,retry_not_before) ELSE retry_not_before END,permission_paused=CASE WHEN ?4 IS NULL OR (automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR (explicit_request=1 AND untrusted_host_blocked=1)) AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4)) THEN 0 ELSE permission_paused END,untrusted_host_blocked=CASE WHEN permission_paused=1 AND ?4 IS NOT NULL AND explicit_request=0 AND NOT (automatic_history=1 AND (body_completed=1 OR network_attempts>=64 OR acquisition_attempts-CASE WHEN (permission_paused=1 OR (explicit_request=1 AND untrusted_host_blocked=1)) AND body_completed=0 AND ?4 IS NOT NULL THEN 1 ELSE 0 END>=4)) AND NOT EXISTS(SELECT 1 FROM automatic_fetch_policy WHERE id=1 AND host_policy=?5) THEN untrusted_host_blocked ELSE 0 END,attempt=NULL
+                 WHERE token=?1 AND state=1 AND attempt=?2
+                 RETURNING state",
+                    params![
+                        job.reference.token,
+                        job.attempt,
+                        if due.is_some() { 2 } else { 4 },
+                        due,
+                        allow_sender
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()
+                .storage()?;
+            Ok(match state {
+                None => AttachmentAcquisitionSettlement::LostLease,
+                Some(0) => AttachmentAcquisitionSettlement::Requeued,
+                Some(2) => AttachmentAcquisitionSettlement::RetryScheduled,
+                Some(5) => AttachmentAcquisitionSettlement::PermissionPaused,
+                Some(4) => AttachmentAcquisitionSettlement::TerminalFailure,
+                Some(_) => return Err(invalid("invalid attachment settlement state")),
+            })
+        })
     }
     /// Explicit retry of an existing failed/parked/delayed job. Ready bytes and active
     /// attempts are not changed; this never clears explicit-removal suppression.

@@ -4,6 +4,7 @@
 )]
 
 use super::*;
+use crate::client::boxed;
 use crate::client::upload_cleanup_tests::{prepare_file_upload, upload_group};
 use storage_sqlite::SqliteAppStorage;
 
@@ -492,6 +493,22 @@ async fn offline_fixture_with(
 
 /// Supply a bounded media HTTP lane and its completion receiver to worker tests.
 fn context() -> (MediaHttpContext, mpsc::UnboundedReceiver<MediaHttpDone>) {
+    context_with_audit_sink(crate::media::audit::MediaAuditSink::disabled())
+}
+
+fn context_with_audit(
+    app: &MarmotApp,
+    recorder: marmot_forensics::SharedRecorder,
+) -> (MediaHttpContext, mpsc::UnboundedReceiver<MediaHttpDone>) {
+    context_with_audit_sink(crate::media::audit::MediaAuditSink::live(
+        recorder,
+        app.audit_consent_tracker(),
+    ))
+}
+
+fn context_with_audit_sink(
+    audit: crate::media::audit::MediaAuditSink,
+) -> (MediaHttpContext, mpsc::UnboundedReceiver<MediaHttpDone>) {
     let (tx, rx) = mpsc::unbounded_channel();
     (
         MediaHttpContext {
@@ -507,6 +524,7 @@ fn context() -> (MediaHttpContext, mpsc::UnboundedReceiver<MediaHttpDone>) {
             )
             .0,
             tasks: super::WorkerTaskScope::new(),
+            audit,
         },
         rx,
     )
@@ -3488,6 +3506,7 @@ async fn forced_worker_shutdown_drains_tracked_blocking_tasks_after_abort() {
         read_state: Default::default(),
         relay_checks: watch::channel(Default::default()).1,
         tasks: tasks.clone(),
+        media_audit: crate::media::audit::MediaAuditSink::disabled(),
     };
     let draining = tokio::spawn(worker.shutdown_with_timeout(Duration::ZERO));
     let cancelled = tasks.token();
@@ -5788,6 +5807,7 @@ async fn before_network_revocation_between_checks_returns_retry_while_network_ca
         app_storage
             .fail_attachment_acquisition(&job, Some(now + 30))
             .unwrap()
+            .applied()
     );
     let row: (i64, i64, i64, i64) = conn
         .query_row(
@@ -6253,6 +6273,7 @@ async fn policy_revocation_between_permission_check_and_claim_preserves_waiting_
         job,
         result,
         background_permit: _permit,
+        ..
     } = tokio::time::timeout(std::time::Duration::from_secs(5), completions2.recv())
         .await
         .expect("revoked transfer completes promptly")
@@ -6340,6 +6361,7 @@ async fn policy_revocation_between_permission_check_and_claim_preserves_waiting_
         app_storage
             .fail_attachment_acquisition(&claimed, Some(now + 17))
             .unwrap()
+            .applied()
     );
     assert_eq!(row_state(&conn), (5, 1, 1, 3, 3, 0));
 
@@ -6417,6 +6439,7 @@ async fn policy_revocation_between_permission_check_and_claim_preserves_waiting_
         job: job4,
         result: result4,
         background_permit: _permit4,
+        ..
     } = tokio::time::timeout(std::time::Duration::from_secs(5), completions4.recv())
         .await
         .expect("durable-policy-paused transfer completes promptly")
@@ -6536,6 +6559,7 @@ async fn policy_revocation_between_permission_check_and_claim_preserves_waiting_
         job: job5,
         result: result5,
         background_permit: _permit5,
+        ..
     } = tokio::time::timeout(std::time::Duration::from_secs(5), completions5.recv())
         .await
         .expect("tapped superseded transfer completes promptly")
@@ -6586,4 +6610,3862 @@ async fn policy_revocation_between_permission_check_and_claim_preserves_waiting_
     );
 
     runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_settlement_audit_records_v5_outcomes_and_retry_count() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        native_loopback_config(),
+    );
+    let runtime = app.runtime();
+    let client = app.client("alice").await.unwrap();
+    let recorder = app.build_audit_recorder("alice", true);
+    let audit_path = recorder.audit_log_path().expect("v5 audit path");
+    client.audit.swap(recorder);
+
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let now = crate::unix_now_seconds();
+    let (mut reference, _) =
+        crate::media::tests::attachment_worker_fixture(b"attachment settlement audit plaintext");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!(
+            "https://blossom.settlement.example/{}.bin",
+            reference.ciphertext_sha256
+        ),
+    }];
+    seed(&storage, &reference, false);
+    let target = automatic_target();
+    let entry = app_storage
+        .attachment_control_entry(
+            GROUP,
+            &target.message_id_hex,
+            &target.source_message_id_hex,
+            0,
+            now,
+        )
+        .unwrap()
+        .unwrap();
+    let digest = crate::media::media_hash_from_reference(&reference).unwrap();
+
+    let storage_sqlite::AttachmentDemand::Requested(asset) = app_storage
+        .request_attachment_acquisition(GROUP, &entry, digest, now)
+        .unwrap()
+    else {
+        panic!("expected demand");
+    };
+
+    // First claim (retry_count = 0) fails retryably on HTTP 503.
+    let job1 = app_storage
+        .claim_attachment_acquisition(&asset, now, now + 60)
+        .unwrap()
+        .unwrap();
+    let obs1 = crate::media::audit::new_download_observation(&client.audit).unwrap();
+    crate::media::audit::record_download_endpoint(Some(&obs1), &reference.locators[0].value);
+    crate::media::audit::record_download_http_status(Some(&obs1), 503);
+    complete_acquired_with_audit(
+        &client,
+        &job1,
+        Err(AttachmentDownloadFailure::Retry(AppError::BlobStore(
+            "download returned HTTP 503".into(),
+        ))),
+        Some(AttachmentSettlementAudit {
+            sink: client.audit.clone().into(),
+            started_at: Instant::now(),
+            observation: Some(&obs1),
+        }),
+    )
+    .unwrap();
+
+    // Second claim (retry_count = 1) completes via retained copy.
+    let status = app_storage
+        .attachment_acquisition_status(&asset)
+        .unwrap()
+        .unwrap();
+    let due = status.due.unwrap();
+    let job2 = app_storage
+        .claim_attachment_acquisition(&asset, due, due + 60)
+        .unwrap()
+        .unwrap();
+    let obs2 = crate::media::audit::new_download_observation(&client.audit).unwrap();
+    crate::media::audit::record_download_endpoint(Some(&obs2), &reference.locators[0].value);
+    crate::media::audit::record_download_http_status(Some(&obs2), 200);
+    complete_acquired_with_audit(
+        &client,
+        &job2,
+        Ok(crate::client::AcquiredMediaBody::Retained),
+        Some(AttachmentSettlementAudit {
+            sink: client.audit.clone().into(),
+            started_at: Instant::now(),
+            observation: Some(&obs2),
+        }),
+    )
+    .unwrap();
+
+    // Superseded reuse and a lost-lease retry must not emit any extra audit rows.
+    complete_acquired_with_audit(
+        &client,
+        &job2,
+        Ok(crate::client::AcquiredMediaBody::Superseded),
+        Some(AttachmentSettlementAudit {
+            sink: client.audit.clone().into(),
+            started_at: Instant::now(),
+            observation: Some(&obs2),
+        }),
+    )
+    .unwrap();
+    complete_acquired_with_audit(
+        &client,
+        &job1,
+        Err(AttachmentDownloadFailure::Retry(AppError::BlobStore(
+            "download returned HTTP 503".into(),
+        ))),
+        Some(AttachmentSettlementAudit {
+            sink: client.audit.clone().into(),
+            started_at: Instant::now(),
+            observation: Some(&obs1),
+        }),
+    )
+    .unwrap();
+
+    let raw = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(!raw.contains("https://"));
+    assert!(!raw.contains(&reference.file_name));
+    assert!(!raw.contains("blossom.settlement.example"));
+    assert!(!raw.contains(&reference.ciphertext_sha256));
+    let rows: Vec<serde_json::Value> = raw
+        .lines()
+        .filter_map(|line| {
+            marmot_forensics::v5::Record::from_json(line.as_bytes()).unwrap();
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            (value["event"]["type"] == "attachment_download_outcome").then_some(value)
+        })
+        .collect();
+    assert_eq!(rows.len(), 2);
+    let expected_endpoint = marmot_forensics::v5::EndpointRef::from_normalized_url(
+        "https://blossom.settlement.example",
+    )
+    .unwrap();
+    assert_eq!(rows[0]["event"]["outcome"], "retryable_failure");
+    assert_eq!(rows[0]["event"]["failure_category"], "server_error");
+    assert_eq!(rows[0]["event"]["http_status_class"], "5xx");
+    assert_eq!(rows[0]["event"]["retry_count"], 0);
+    assert_eq!(rows[0]["event"]["endpoint_ref"], expected_endpoint.as_str());
+
+    assert_eq!(rows[1]["event"]["outcome"], "completed");
+    assert!(rows[1]["event"].get("failure_category").is_none());
+    assert_eq!(rows[1]["event"]["http_status_class"], "2xx");
+    assert_eq!(rows[1]["event"]["retry_count"], 1);
+    assert_eq!(rows[1]["event"]["endpoint_ref"], expected_endpoint.as_str());
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+fn read_attachment_v5_rows(path: &std::path::Path) -> (String, Vec<serde_json::Value>) {
+    let raw = std::fs::read_to_string(path).unwrap();
+    let rows = raw
+        .lines()
+        .filter_map(|line| {
+            marmot_forensics::v5::Record::from_json(line.as_bytes()).unwrap();
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            matches!(
+                value["event"]["type"].as_str(),
+                Some("attachment_upload_outcome" | "attachment_download_outcome")
+            )
+            .then_some(value)
+        })
+        .collect();
+    (raw, rows)
+}
+
+async fn spawn_scripted_blossom_server(
+    handler: impl Fn(String, Vec<u8>) -> Vec<u8> + Send + Sync + 'static,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handler = Arc::new(handler);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    headers.push_str(&line);
+                    if headers.ends_with("\r\n\r\n") {
+                        break;
+                    }
+                }
+                let content_length = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; content_length];
+                if content_length > 0 && reader.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let response = handler(headers, body);
+                let mut stream = reader.into_inner();
+                let _ = stream.write_all(&response).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (url, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_upload_and_interactive_download_v5_audit_wiring() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let stored_blob: Arc<std::sync::Mutex<Option<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(None));
+    let download_mode = Arc::new(AtomicUsize::new(0));
+
+    let cdn_blob = stored_blob.clone();
+    let (cdn_server, cdn_task) = spawn_scripted_blossom_server(move |_headers, _body| {
+        let bytes = cdn_blob.lock().unwrap().clone().unwrap_or_default();
+        crate::media::tests::http_ok_response(&bytes)
+    })
+    .await;
+
+    let fail_mode = download_mode.clone();
+    let (failing_server, fail_task) = spawn_scripted_blossom_server(move |headers, _body| {
+        if headers.starts_with("PUT ") {
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec()
+        } else {
+            match fail_mode.load(Ordering::Acquire) {
+                0 => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+                _ => b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            }
+        }
+    })
+    .await;
+
+    let ok_blob = stored_blob.clone();
+    let ok_mode = download_mode.clone();
+    let ok_cdn = cdn_server.clone();
+    let (succeeding_server, ok_task) = spawn_scripted_blossom_server(move |headers, body| {
+        use sha2::Digest as _;
+        if headers.starts_with("PUT ") {
+            let hash = hex::encode(sha2::Sha256::digest(&body));
+            let json = format!(r#"{{"sha256":"{hash}","size":{}}}"#, body.len());
+            *ok_blob.lock().unwrap() = Some(body);
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            )
+            .into_bytes()
+        } else {
+            match ok_mode.load(Ordering::Acquire) {
+                0 => {
+                    let hash = headers
+                        .lines()
+                        .next()
+                        .and_then(|req| req.split_whitespace().nth(1))
+                        .unwrap_or("/blob")
+                        .trim_start_matches('/')
+                        .trim_end_matches(".bin");
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {ok_cdn}/uploads2/a/b/{hash}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes()
+                }
+                1 => b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+                _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            }
+        }
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::default()
+            .with_deployment(crate::MarmotDeployment {
+                new_group_media_endpoints: vec![failing_server.clone(), succeeding_server.clone()],
+                ..crate::MarmotDeployment::neutral()
+            })
+            .with_allow_loopback_blob_endpoints(true),
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+    let runtime = app.runtime();
+
+    let group = crate::client::boxed(|| runtime.create_group("alice", "audit-wiring", &[], None))
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+
+    // 1. File-backed upload with failover through the real runtime worker.
+    let source_dir = tempfile::tempdir().unwrap();
+    let secret_file = source_dir.path().join("top-secret-runtime-wiring.bin");
+    let plaintext = b"runtime-wiring-file-upload-payload-4093";
+    std::fs::write(&secret_file, plaintext).unwrap();
+    let control = Arc::new(crate::MediaFileTransferControl::default());
+    let uploaded = crate::client::boxed(|| {
+        runtime.upload_media_files(
+            "alice",
+            &group,
+            crate::MediaFileUploadRequest {
+                attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                    source_path: secret_file.to_string_lossy().into_owned(),
+                    expected_size: Some(plaintext.len() as u64),
+                    file_name: "top-secret-runtime-wiring.bin".to_owned(),
+                    media_type: "application/octet-stream".to_owned(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: true,
+                blossom_server: None,
+                message_tags: Vec::new(),
+            },
+            control,
+        )
+    })
+    .await
+    .expect("file upload should fail over to succeeding_server");
+    let reference = uploaded.attachments[0].reference.clone();
+    let sent_msg_id = uploaded.sent.as_ref().unwrap().message_ids[0].clone();
+
+    // 2. Interactive download success across a sharded 302 redirect.
+    download_mode.store(0, Ordering::Release);
+    let downloaded = crate::client::boxed(|| {
+        runtime.download_media("alice", &group, Some(&sent_msg_id), reference.clone())
+    })
+    .await
+    .expect("redirected interactive download must succeed");
+    assert_eq!(downloaded.plaintext, plaintext);
+
+    // 3. Interactive download HTTP 503 failure -> RetryableFailure + ServerError + 5xx.
+    download_mode.store(1, Ordering::Release);
+    let err_503 = crate::client::boxed(|| {
+        runtime.download_media("alice", &group, Some(&sent_msg_id), reference.clone())
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(err_503, AppError::MediaDownloadFailed(_)));
+
+    // 4. Interactive download with Server A = 503 and Server B = 404:
+    //    downloader classifies as Retry, so audit must report RetryableFailure
+    //    (not TerminalFailure from Server B's 404).
+    download_mode.store(2, Ordering::Release);
+    let err_mixed = crate::client::boxed(|| {
+        runtime.download_media("alice", &group, Some(&sent_msg_id), reference.clone())
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(err_mixed, AppError::MediaDownloadFailed(_)));
+
+    runtime.shutdown_and_close().await.unwrap();
+    fail_task.abort();
+    ok_task.abort();
+    cdn_task.abort();
+
+    let audit_files = app.audit_log_files().unwrap();
+    assert_eq!(audit_files.len(), 1);
+    let (raw, rows) = read_attachment_v5_rows(std::path::Path::new(&audit_files[0].path));
+    assert!(!raw.contains("http://"));
+    assert!(!raw.contains("top-secret-runtime-wiring.bin"));
+    assert!(!raw.contains(&reference.ciphertext_sha256));
+    assert!(!raw.contains("uploads2"));
+
+    let upload_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r["event"]["type"] == "attachment_upload_outcome")
+        .collect();
+    let download_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r["event"]["type"] == "attachment_download_outcome")
+        .collect();
+    assert_eq!(upload_rows.len(), 2, "upload rows: {upload_rows:#?}");
+    assert_eq!(download_rows.len(), 3, "download rows: {download_rows:#?}");
+
+    let expected_fail_ref = marmot_forensics::v5::EndpointRef::from_normalized_url(
+        &crate::media::audit::normalized_blossom_endpoint_url(&failing_server).unwrap(),
+    )
+    .unwrap();
+    let expected_ok_ref = marmot_forensics::v5::EndpointRef::from_normalized_url(
+        &crate::media::audit::normalized_blossom_endpoint_url(&succeeding_server).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(upload_rows[0]["event"]["stage"], "http");
+    assert_eq!(upload_rows[0]["event"]["outcome"], "failed");
+    assert_eq!(upload_rows[0]["event"]["failure_category"], "server_error");
+    assert_eq!(upload_rows[0]["event"]["http_status_class"], "5xx");
+    assert_eq!(
+        upload_rows[0]["event"]["endpoint_ref"],
+        expected_fail_ref.as_str()
+    );
+
+    assert_eq!(upload_rows[1]["event"]["stage"], "verify");
+    assert_eq!(upload_rows[1]["event"]["outcome"], "succeeded");
+    assert_eq!(upload_rows[1]["event"]["http_status_class"], "2xx");
+    assert_eq!(
+        upload_rows[1]["event"]["endpoint_ref"],
+        expected_ok_ref.as_str()
+    );
+
+    // Redirected download matches succeeding_server's upload endpoint_ref.
+    assert_eq!(download_rows[0]["event"]["outcome"], "completed");
+    assert_eq!(download_rows[0]["event"]["http_status_class"], "2xx");
+    assert_eq!(download_rows[0]["event"]["retry_count"], 0);
+    assert_eq!(
+        download_rows[0]["event"]["endpoint_ref"],
+        expected_ok_ref.as_str()
+    );
+
+    // Interactive 503 failure on both servers (aggregate across two servers).
+    assert_eq!(download_rows[1]["event"]["outcome"], "retryable_failure");
+    assert_eq!(
+        download_rows[1]["event"]["failure_category"],
+        "server_error"
+    );
+    assert_eq!(download_rows[1]["event"]["http_status_class"], "5xx");
+    assert!(
+        download_rows[1]["event"].get("endpoint_ref").is_none(),
+        "aggregate 503 across two distinct servers must omit ambiguous endpoint_ref: {}",
+        download_rows[1]
+    );
+    assert_eq!(download_rows[1]["event"]["retry_count"], 0);
+
+    // Interactive mixed 503 (failing_server) + 404 (succeeding_server):
+    // keeps failing_server's retryable cause (5xx + server_error + endpoint_ref),
+    // never pairing the later 4xx with retryable_failure.
+    assert_eq!(download_rows[2]["event"]["outcome"], "retryable_failure");
+    assert_eq!(
+        download_rows[2]["event"]["failure_category"],
+        "server_error"
+    );
+    assert_eq!(download_rows[2]["event"]["http_status_class"], "5xx");
+    assert_eq!(
+        download_rows[2]["event"]["endpoint_ref"],
+        expected_fail_ref.as_str()
+    );
+    assert_eq!(download_rows[2]["event"]["retry_count"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_upload_message_send_failure_emits_no_failed_upload_audit_row() {
+    let (succeeding_server, ok_task) = spawn_scripted_blossom_server(move |headers, body| {
+        use sha2::Digest as _;
+        assert!(
+            headers.starts_with("PUT "),
+            "unexpected Blossom request: {headers}"
+        );
+        let hash = hex::encode(sha2::Sha256::digest(&body));
+        let json = format!(r#"{{"sha256":"{hash}","size":{}}}"#, body.len());
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        )
+        .into_bytes()
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::default()
+            .with_deployment(crate::MarmotDeployment {
+                new_group_media_endpoints: vec![succeeding_server.clone()],
+                ..crate::MarmotDeployment::neutral()
+            })
+            .with_allow_loopback_blob_endpoints(true),
+    )
+    .with_test_relay_client(relay.clone());
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+    let runtime = app.runtime();
+
+    let group =
+        crate::client::boxed(|| runtime.create_group("alice", "audit-send-fail", &[], None))
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+
+    // Reject the post-upload group message publish after Blossom PUT succeeds.
+    relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 1);
+
+    let source_dir = tempfile::tempdir().unwrap();
+    let secret_file = source_dir.path().join("send-fail-after-put.bin");
+    let plaintext = b"blossom-put-succeeded-before-relay-rejection-4093";
+    std::fs::write(&secret_file, plaintext).unwrap();
+    let control = Arc::new(crate::MediaFileTransferControl::default());
+    let err = crate::client::boxed(|| {
+        runtime.upload_media_files(
+            "alice",
+            &group,
+            crate::MediaFileUploadRequest {
+                attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                    source_path: secret_file.to_string_lossy().into_owned(),
+                    expected_size: Some(plaintext.len() as u64),
+                    file_name: "send-fail-after-put.bin".to_owned(),
+                    media_type: "application/octet-stream".to_owned(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: true,
+                blossom_server: None,
+                message_tags: Vec::new(),
+            },
+            control,
+        )
+    })
+    .await
+    .expect_err("rejected group message publish must fail upload_media_files(send: true)");
+    assert!(
+        !matches!(
+            err,
+            AppError::MediaReferenceStaleEpoch { .. }
+                | AppError::MediaAttachmentRejected(_)
+                | AppError::InvalidEncryptedMedia(_)
+        ),
+        "expected message-send error after successful Blossom PUT, got {err:?}",
+    );
+
+    runtime.shutdown_and_close().await.unwrap();
+    ok_task.abort();
+
+    let audit_files = app.audit_log_files().unwrap();
+    assert_eq!(audit_files.len(), 1);
+    let (_raw, rows) = read_attachment_v5_rows(std::path::Path::new(&audit_files[0].path));
+    let upload_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r["event"]["type"] == "attachment_upload_outcome")
+        .collect();
+    assert_eq!(
+        upload_rows.len(),
+        1,
+        "message-send failure after Blossom PUT must not emit a failed upload row: {upload_rows:#?}"
+    );
+    let expected_ok_ref = marmot_forensics::v5::EndpointRef::from_normalized_url(
+        &crate::media::audit::normalized_blossom_endpoint_url(&succeeding_server).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(upload_rows[0]["event"]["stage"], "verify");
+    assert_eq!(upload_rows[0]["event"]["outcome"], "succeeded");
+    assert_eq!(upload_rows[0]["event"]["http_status_class"], "2xx");
+    assert_eq!(
+        upload_rows[0]["event"]["endpoint_ref"],
+        expected_ok_ref.as_str()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_acquisition_run_transfer_pass_v5_audit_wiring() {
+    use crate::{AutomaticFetchPolicy, RuntimeNetworkClass};
+    let (trusted_server, trusted_task) = spawn_scripted_blossom_server(|_headers, _body| {
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig {
+            allow_loopback_blob_endpoints: true,
+            attachment_acquisition_mode: crate::AttachmentAcquisitionMode::NativeAutomatic,
+            deployment: crate::MarmotDeployment {
+                new_group_media_endpoints: vec![trusted_server.clone()],
+                ..crate::MarmotDeployment::neutral()
+            },
+            ..MarmotAppConfig::default()
+        },
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let runtime = app.runtime();
+    let mut client = app.client("alice").await.unwrap();
+    let recorder = app.build_audit_recorder("alice", true);
+    let audit_path = recorder.audit_log_path().expect("v5 audit path");
+    client.audit.swap(recorder);
+
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let now = crate::unix_now_seconds();
+    let (mut reference, _) =
+        crate::media::tests::attachment_worker_fixture(b"background-acquisition-audit-wiring");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://127.0.0.1:9/{}.bin", reference.ciphertext_sha256),
+    }];
+    seed(&storage, &reference, false);
+    let mut group_proj = projection(&reference);
+    group_proj.encrypted_media.default_blob_endpoints = vec![crate::AppBlobEndpoint {
+        locator_kind: "blossom-v1".into(),
+        base_url: trusted_server.clone(),
+    }];
+    client.state.groups.push(group_proj);
+    cache_epoch_secret(&storage);
+    // Keep `recorded_at` recent so `TrustedServersOnly` enters the bounded
+    // trusted-copy wait (`state = 2`) on 404.
+    {
+        let conn = retention_fault_connection(&client.app);
+        conn.execute(
+            "UPDATE app_events SET recorded_at=?1 WHERE message_id_hex=?2",
+            rusqlite::params![now as i64, automatic_target().message_id_hex],
+        )
+        .unwrap();
+    }
+    let net_gen = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", net_gen, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+    runtime
+        .set_automatic_fetch_policy(
+            "alice",
+            AutomaticFetchPolicy {
+                files: storage_sqlite::AutoFetchNetworkRule::Always,
+                host_policy: storage_sqlite::AutoFetchHostPolicy::TrustedServersOnly,
+                ..AutomaticFetchPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    admit_demands(&app_storage, now, true).unwrap();
+
+    // 1. Real `run_transfer_pass` under `TrustedServersOnly` hits 404 on
+    //    trusted_server -> enters trusted-copy wait (`state = 2`) -> MUST emit
+    //    `retryable_failure` (not `blocked`) with trusted_server's endpoint_ref.
+    let (http, mut completions) = context_with_audit_sink(
+        crate::media::audit::MediaAuditSink::standalone(client.audit.clone()),
+    );
+    let mut admission = Admission {
+        permit: Some(
+            runtime
+                .shared
+                .attachment_transfer
+                .clone()
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+        ..Admission::default()
+    };
+    run_transfer_pass(
+        TransferPass::Scheduled(&client),
+        &runtime.shared,
+        &http,
+        &mut admission,
+    )
+    .unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(10), completions.recv())
+        .await
+        .expect("background acquisition completes")
+        .unwrap();
+    let MediaHttpCompletion::Attachment {
+        job: wait_job,
+        result: wait_result,
+        started_at: wait_started,
+        audit_observation: wait_obs,
+        ..
+    } = done.completion
+    else {
+        panic!("expected attachment completion");
+    };
+    assert!(matches!(
+        wait_result,
+        Err(AttachmentDownloadFailure::UntrustedHost {
+            missing_on_trusted: true,
+            ..
+        })
+    ));
+    complete_acquired_with_audit(
+        &client,
+        &wait_job,
+        wait_result,
+        Some(AttachmentSettlementAudit {
+            sink: client.audit.clone().into(),
+            started_at: wait_started,
+            observation: wait_obs.as_ref(),
+        }),
+    )
+    .unwrap();
+    let after_wait = app_storage
+        .attachment_acquisition_status(&wait_job.reference)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_wait.state,
+        storage_sqlite::AttachmentAcquisitionState::RetryScheduled
+    );
+
+    // 2. Mid-flight policy switch to `AllowSenderLocators` causes
+    //    `block_attachment_untrusted_host_with_wait` to requeue (`state = 0`)
+    //    -> MUST emit `retryable_failure` (not `blocked`).
+    let wait_due = after_wait.due.unwrap();
+    let policy_job = app_storage
+        .claim_attachment_acquisition(&wait_job.reference, wait_due, wait_due + 60)
+        .unwrap()
+        .unwrap();
+    app_storage
+        .set_automatic_fetch_policy(
+            &AutomaticFetchPolicy {
+                files: storage_sqlite::AutoFetchNetworkRule::Always,
+                host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
+                ..AutomaticFetchPolicy::default()
+            },
+            wait_due + 1,
+        )
+        .unwrap();
+    complete_acquired_with_audit(
+        &client,
+        &policy_job,
+        Err(AttachmentDownloadFailure::UntrustedHost {
+            error: AppError::MediaDownloadFailed("missing on trusted".into()),
+            missing_on_trusted: true,
+        }),
+        Some(AttachmentSettlementAudit {
+            sink: client.audit.clone().into(),
+            started_at: Instant::now(),
+            observation: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        app_storage
+            .attachment_acquisition_status(&policy_job.reference)
+            .unwrap()
+            .unwrap()
+            .state,
+        storage_sqlite::AttachmentAcquisitionState::Queued
+    );
+
+    // 3. Lost-lease settlements on a superseded job must emit ZERO audit rows.
+    for stale_failure in [
+        AttachmentDownloadFailure::SizeLimit(AppError::BlobStore("too large".into()), 64),
+        AttachmentDownloadFailure::UntrustedHost {
+            error: AppError::MediaDownloadFailed("untrusted".into()),
+            missing_on_trusted: false,
+        },
+        AttachmentDownloadFailure::StorageBlocked { headroom: 4096 },
+        AttachmentDownloadFailure::Retry(AppError::BlobStore("stale retry".into())),
+    ] {
+        complete_acquired_with_audit(
+            &client,
+            &policy_job,
+            Err(stale_failure),
+            Some(AttachmentSettlementAudit {
+                sink: client.audit.clone().into(),
+                started_at: Instant::now(),
+                observation: None,
+            }),
+        )
+        .unwrap();
+    }
+
+    // 4. Third attempt hitting `StorageBlocked` (which refunds SQLite `attempts`
+    //    from 3 back to 2) MUST report `retry_count == 2` (not off-by-one `1`),
+    //    and a permission-paused `Retry` (`state = 5`) MUST report `blocked`.
+    let asset = policy_job.reference.clone();
+    let mut t = wait_due + 20;
+    for _ in 0..2 {
+        let j = app_storage
+            .claim_attachment_acquisition(&asset, t, t + 60)
+            .unwrap()
+            .unwrap();
+        assert!(
+            app_storage
+                .fail_attachment_acquisition(&j, Some(t + 5))
+                .unwrap()
+                .applied()
+        );
+        t += 5;
+    }
+    let attempt3 = app_storage
+        .claim_attachment_acquisition(&asset, t, t + 60)
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempt3.claimed_attempt, 3);
+    complete_acquired_with_audit(
+        &client,
+        &attempt3,
+        Err(AttachmentDownloadFailure::StorageBlocked { headroom: 8192 }),
+        Some(AttachmentSettlementAudit {
+            sink: client.audit.clone().into(),
+            started_at: Instant::now(),
+            observation: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        app_storage
+            .attachment_acquisition_status(&asset)
+            .unwrap()
+            .unwrap()
+            .attempts,
+        2,
+        "storage park refunds SQLite attempts from 3 back to 2"
+    );
+
+    // Permission-paused `fail_attachment_acquisition` sets `state = 5` -> `blocked`.
+    assert!(
+        app_storage
+            .retry_attachment_acquisition(&asset, t + 10)
+            .unwrap()
+    );
+    let paused_job = app_storage
+        .claim_attachment_acquisition(&asset, t + 10, t + 70)
+        .unwrap()
+        .unwrap();
+    app_storage.pause_automatic_attachments(t + 11).unwrap();
+    complete_acquired_with_audit(
+        &client,
+        &paused_job,
+        Err(AttachmentDownloadFailure::Retry(AppError::BlobStore(
+            "attachment transfer cancelled".into(),
+        ))),
+        Some(AttachmentSettlementAudit {
+            sink: client.audit.clone().into(),
+            started_at: Instant::now(),
+            observation: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        app_storage
+            .attachment_acquisition_status(&asset)
+            .unwrap()
+            .unwrap()
+            .state,
+        storage_sqlite::AttachmentAcquisitionState::Parked
+    );
+
+    // 5. Unparseable reference during `run_transfer_pass` finishes preparation
+    //    and emits `terminal_failure` + `validation` + `retry_count = 0`.
+    {
+        let conn = retention_fault_connection(&client.app);
+        conn.execute(
+            "UPDATE attachment_history
+             SET slot_json='{}'
+             WHERE message_id_hex=?1 AND attachment_index=0",
+            rusqlite::params![automatic_target().message_id_hex],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE attachment_acquisition
+             SET state=0, due=?1, permission_paused=0, slot_json='{}'
+             WHERE message_id_hex=?2",
+            rusqlite::params![now as i64, automatic_target().message_id_hex],
+        )
+        .unwrap();
+    }
+    let mut bad_ref_admission = Admission {
+        permit: Some(
+            runtime
+                .shared
+                .attachment_transfer
+                .clone()
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+        ..Admission::default()
+    };
+    run_transfer_pass(
+        TransferPass::Scheduled(&client),
+        &runtime.shared,
+        &http,
+        &mut bad_ref_admission,
+    )
+    .unwrap();
+
+    trusted_task.abort();
+    runtime.shutdown_and_close().await.unwrap();
+
+    let (_raw, rows) = read_attachment_v5_rows(&audit_path);
+    assert_eq!(rows.len(), 5, "unexpected audit rows: {rows:#?}");
+
+    let expected_trusted_ref = marmot_forensics::v5::EndpointRef::from_normalized_url(
+        &crate::media::audit::normalized_blossom_endpoint_url(&trusted_server).unwrap(),
+    )
+    .unwrap();
+
+    // Row 0: Trusted-copy wait (`state = 2`) preserves the trusted server's 404 category.
+    assert_eq!(rows[0]["event"]["outcome"], "retryable_failure");
+    assert_eq!(rows[0]["event"]["failure_category"], "client_rejected");
+    assert_eq!(rows[0]["event"]["http_status_class"], "4xx");
+    assert_eq!(rows[0]["event"]["retry_count"], 0);
+    assert_eq!(
+        rows[0]["event"]["endpoint_ref"],
+        expected_trusted_ref.as_str()
+    );
+
+    // Row 1: Requeued after policy change (`state = 0`).
+    assert_eq!(rows[1]["event"]["outcome"], "retryable_failure");
+    assert_eq!(rows[1]["event"]["failure_category"], "policy_blocked");
+
+    // Row 2: Refunded StorageBlocked on 3rd attempt keeps retry_count = 2.
+    assert_eq!(rows[2]["event"]["outcome"], "blocked");
+    assert_eq!(rows[2]["event"]["failure_category"], "storage_full");
+    assert_eq!(rows[2]["event"]["retry_count"], 2);
+
+    // Row 3: Permission-paused settlement (`state = 5`) reports `blocked` + `policy_blocked`.
+    assert_eq!(rows[3]["event"]["outcome"], "blocked");
+    assert_eq!(rows[3]["event"]["failure_category"], "policy_blocked");
+
+    // Row 4: Unparseable reference in `run_transfer_pass`.
+    assert_eq!(rows[4]["event"]["outcome"], "terminal_failure");
+    assert_eq!(rows[4]["event"]["failure_category"], "validation");
+    assert_eq!(rows[4]["event"]["retry_count"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_download_audit_is_locator_order_independent() {
+    let (retry_server, retry_task) = spawn_scripted_blossom_server(|_headers, _body| {
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec()
+    })
+    .await;
+    let (missing_server, missing_task) = spawn_scripted_blossom_server(|headers, body| {
+        if headers.starts_with("PUT ") {
+            use sha2::Digest as _;
+            let hash = hex::encode(sha2::Sha256::digest(&body));
+            let json = format!(r#"{{"sha256":"{hash}","size":{}}}"#, body.len());
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            )
+            .into_bytes()
+        } else {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        }
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let mut deployment = crate::MarmotDeployment::neutral();
+    deployment.new_group_media_endpoints = vec![missing_server.clone()];
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::default()
+            .with_deployment(deployment)
+            .with_allow_loopback_blob_endpoints(true),
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+    let runtime = app.runtime();
+
+    let group = crate::client::boxed(|| runtime.create_group("alice", "order-audit", &[], None))
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+
+    let source_dir = tempfile::tempdir().unwrap();
+    let secret_file = source_dir.path().join("order-test.bin");
+    let plaintext = b"locator-order-independence-4093";
+    std::fs::write(&secret_file, plaintext).unwrap();
+    let uploaded = crate::client::boxed(|| {
+        runtime.upload_media_files(
+            "alice",
+            &group,
+            crate::MediaFileUploadRequest {
+                attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                    source_path: secret_file.to_string_lossy().into_owned(),
+                    expected_size: Some(plaintext.len() as u64),
+                    file_name: "order-test.bin".to_owned(),
+                    media_type: "application/octet-stream".to_owned(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: true,
+                blossom_server: Some(missing_server.clone()),
+                message_tags: Vec::new(),
+            },
+            Arc::new(crate::MediaFileTransferControl::default()),
+        )
+    })
+    .await
+    .unwrap();
+    let base_ref = uploaded.attachments[0].reference.clone();
+    let sent_msg_id = uploaded.sent.as_ref().unwrap().message_ids[0].clone();
+    let hash = &base_ref.ciphertext_sha256;
+    let wrong_hash = "00".repeat(32);
+
+    let retry_loc = crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("{retry_server}/{hash}.bin"),
+    };
+    let missing_loc = crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("{missing_server}/{hash}.bin"),
+    };
+    let refusal_loc = crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("{missing_server}/{wrong_hash}.bin"),
+    };
+
+    // 1. [503, 404] and [404, 503]: identical retryable_failure attributed to retry_server.
+    // 2. [404, hash_mismatch] and [hash_mismatch, 404]: identical terminal_failure attributed
+    //    to missing_server (never turned into `blocked` by the unrelated locator refusal).
+    for locators in [
+        vec![retry_loc.clone(), missing_loc.clone()],
+        vec![missing_loc.clone(), retry_loc],
+        vec![missing_loc.clone(), refusal_loc.clone()],
+        vec![refusal_loc, missing_loc],
+    ] {
+        let mut r = base_ref.clone();
+        r.locators = locators;
+        let _ =
+            crate::client::boxed(|| runtime.download_media("alice", &group, Some(&sent_msg_id), r))
+                .await
+                .unwrap_err();
+    }
+
+    runtime.shutdown_and_close().await.unwrap();
+    retry_task.abort();
+    missing_task.abort();
+
+    let audit_files = app.audit_log_files().unwrap();
+    assert_eq!(audit_files.len(), 1);
+    let (_raw, rows) = read_attachment_v5_rows(std::path::Path::new(&audit_files[0].path));
+    let dl: Vec<_> = rows
+        .iter()
+        .filter(|r| r["event"]["type"] == "attachment_download_outcome")
+        .collect();
+    assert_eq!(dl.len(), 4, "download rows: {dl:#?}");
+
+    let expected_retry_ref = marmot_forensics::v5::EndpointRef::from_normalized_url(
+        &crate::media::audit::normalized_blossom_endpoint_url(&retry_server).unwrap(),
+    )
+    .unwrap();
+    let expected_missing_ref = marmot_forensics::v5::EndpointRef::from_normalized_url(
+        &crate::media::audit::normalized_blossom_endpoint_url(&missing_server).unwrap(),
+    )
+    .unwrap();
+
+    for idx in [0, 1] {
+        assert_eq!(dl[idx]["event"]["outcome"], "retryable_failure");
+        assert_eq!(dl[idx]["event"]["failure_category"], "server_error");
+        assert_eq!(dl[idx]["event"]["http_status_class"], "5xx");
+        assert_eq!(
+            dl[idx]["event"]["endpoint_ref"],
+            expected_retry_ref.as_str()
+        );
+    }
+    for idx in [2, 3] {
+        assert_eq!(dl[idx]["event"]["outcome"], "terminal_failure");
+        assert_eq!(dl[idx]["event"]["failure_category"], "client_rejected");
+        assert_eq!(dl[idx]["event"]["http_status_class"], "4xx");
+        assert_eq!(
+            dl[idx]["event"]["endpoint_ref"],
+            expected_missing_ref.as_str()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_download_classifies_truncated_body_per_candidate_before_combining() {
+    let plaintext = vec![0x5au8; 4096];
+    let (base_ref, encrypted) = crate::media::tests::attachment_worker_fixture(&plaintext);
+    let truncated_body = encrypted[..encrypted.len() / 2].to_vec();
+    let declared_len = encrypted.len();
+
+    let (missing_server, missing_task) = spawn_scripted_blossom_server(|_headers, _body| {
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+    })
+    .await;
+    let (server_err_server, err_task) = spawn_scripted_blossom_server(|_headers, _body| {
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec()
+    })
+    .await;
+    let trunc_bytes = truncated_body.clone();
+    let (truncated_server, trunc_task) = spawn_scripted_blossom_server(move |_headers, _body| {
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        resp.extend_from_slice(&trunc_bytes);
+        resp
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::default().with_allow_loopback_blob_endpoints(true),
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let recorder = marmot_forensics::SharedRecorder::new(app.build_audit_recorder("alice", true));
+    let storage = app.account_storage("alice").unwrap();
+    let media = app.account_media_store("alice", &storage).unwrap();
+    let app_storage = storage.app_storage();
+    let now = crate::unix_now_seconds();
+    let mut seed_ref = base_ref.clone();
+    seed_ref.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("{missing_server}/{}.bin", base_ref.ciphertext_sha256),
+    }];
+    seed(&storage, &seed_ref, false);
+    admit_demands(&app_storage, now, true).unwrap();
+    let asset = first_due(&storage, now);
+    let job = app_storage
+        .claim_attachment_acquisition(&asset, now, now + 120)
+        .unwrap()
+        .unwrap();
+    let ciphertext_digest: [u8; 32] = hex::decode(&base_ref.ciphertext_sha256)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let policy = super::super::super::attachment_controls::default_policy(&app.inner.config);
+    let tasks = super::super::WorkerTaskScope::new();
+    let resume = Arc::new(crate::media::attachment_resume::AttachmentResume {
+        explicit_permission: Default::default(),
+        storage: storage.clone(),
+        job,
+        ciphertext_digest,
+        media,
+        directory: app.account_dir("alice"),
+        policy,
+        automatic: false,
+        permission: None,
+        finishing: Default::default(),
+        updates: None,
+        tasks: tasks.clone(),
+    });
+    let transport = crate::media::BlossomHttpTransport::new(true);
+    let allowed = ["blossom-v1".to_owned()];
+    let hash = &base_ref.ciphertext_sha256;
+    let missing_loc = crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("{missing_server}/{hash}.bin"),
+    };
+    let err_loc = crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("{server_err_server}/{hash}.bin"),
+    };
+    let trunc_loc = crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("{truncated_server}/{hash}.bin"),
+    };
+    let expected_trunc_endpoint =
+        crate::media::audit::normalized_blossom_endpoint_url(&truncated_server);
+
+    // 1. Earlier 404 followed by 200 truncated (and reversed): must pair
+    //    truncated_server's 2xx with `InvalidResponse`, never the 404's `ClientRejected`.
+    for locators in [
+        vec![missing_loc.clone(), trunc_loc.clone()],
+        vec![trunc_loc.clone(), missing_loc],
+    ] {
+        let mut r = base_ref.clone();
+        r.locators = locators;
+        let obs = crate::media::audit::new_download_observation(&recorder).unwrap();
+        let failure = crate::media::file_transfer::download_file_with_observation(
+            r,
+            crate::media::MediaKey::EpochSecret(&[7; 32]),
+            &[],
+            &[],
+            true,
+            &allowed,
+            &transport,
+            crate::media::file_transfer::media_staging_directory(&app, "alice"),
+            crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES,
+            Arc::new(crate::MediaFileTransferControl::default()),
+            resume.clone(),
+            Some(&obs),
+        )
+        .await
+        .err()
+        .expect("truncated file download must fail");
+        assert!(matches!(failure, AttachmentDownloadFailure::Retry(_)));
+        let snap = crate::media::audit::snapshot_download_observation(Some(&obs));
+        assert_eq!(snap.endpoint_url, expected_trunc_endpoint);
+        assert_eq!(snap.http_status, Some(200));
+        assert_eq!(
+            snap.effective_failure_category(),
+            Some(marmot_forensics::AttachmentFailureCategory::InvalidResponse)
+        );
+        assert_eq!(
+            crate::media::audit::classify_download_failure(
+                &failure,
+                snap.effective_failure_category()
+            ),
+            marmot_forensics::AttachmentFailureCategory::InvalidResponse
+        );
+    }
+
+    // 2. Earlier 503 followed by 200 truncated (two distinct retryable causes):
+    //    must omit ambiguous endpoint and 2xx status rather than pairing
+    //    truncated_server + 2xx with ServerError.
+    let mut mixed_ref = base_ref;
+    mixed_ref.locators = vec![err_loc, trunc_loc];
+    let mixed_obs = crate::media::audit::new_download_observation(&recorder).unwrap();
+    let mixed_failure = crate::media::file_transfer::download_file_with_observation(
+        mixed_ref,
+        crate::media::MediaKey::EpochSecret(&[7; 32]),
+        &[],
+        &[],
+        true,
+        &allowed,
+        &transport,
+        crate::media::file_transfer::media_staging_directory(&app, "alice"),
+        crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES,
+        Arc::new(crate::MediaFileTransferControl::default()),
+        resume,
+        Some(&mixed_obs),
+    )
+    .await
+    .err()
+    .expect("mixed 503 + truncated download must fail");
+    assert!(matches!(mixed_failure, AttachmentDownloadFailure::Retry(_)));
+    let mixed_snap = crate::media::audit::snapshot_download_observation(Some(&mixed_obs));
+    assert_eq!(mixed_snap.endpoint_url, None);
+    assert_eq!(mixed_snap.http_status, None);
+    assert_eq!(
+        mixed_snap.effective_failure_category(),
+        Some(marmot_forensics::AttachmentFailureCategory::Other)
+    );
+
+    tasks.end().await;
+    missing_task.abort();
+    err_task.abort();
+    trunc_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_keeps_audit_recorder_open_through_already_started_storage_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::default().with_allow_loopback_blob_endpoints(true),
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let runtime = app.runtime();
+    let mut client = app.client("alice").await.unwrap();
+    let recorder = app.build_audit_recorder("alice", true);
+    let audit_path = recorder.audit_log_path().expect("v5 audit path");
+    client.audit.swap(recorder);
+
+    let storage = app.account_storage("alice").unwrap();
+    let media = app.account_media_store("alice", &storage).unwrap();
+    let app_storage = storage.app_storage();
+    let now = crate::unix_now_seconds();
+    let plaintext = b"durable-publication-during-shutdown-4093".to_vec();
+    let (mut reference, _) = crate::media::tests::attachment_worker_fixture(&plaintext);
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://127.0.0.1:9/{}.bin", reference.ciphertext_sha256),
+    }];
+    seed(&storage, &reference, false);
+    admit_demands(&app_storage, now, true).unwrap();
+    let asset = first_due(&storage, now);
+    let job = app_storage
+        .claim_attachment_acquisition(&asset, now, now + 120)
+        .unwrap()
+        .unwrap();
+
+    let media_http_tasks = super::super::WorkerTaskScope::new();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let pub_storage = storage.clone();
+    let pub_media = media.clone();
+    let pub_fallback = super::super::super::attachment_controls::default_policy(&app.inner.config);
+    let pub_dir = app.account_dir("alice");
+    let pub_audit = client.audit.clone();
+    let pub_job = job.clone();
+    let pub_body = crate::client::AcquiredMediaBody::Memory(crate::MediaDownloadResult {
+        plaintext: plaintext.clone(),
+        file_name: reference.file_name.clone(),
+        media_type: reference.media_type.clone(),
+        size_bytes: plaintext.len() as u64,
+    });
+    let pub_obs = crate::media::audit::new_download_observation(&pub_audit).unwrap();
+    crate::media::audit::record_download_endpoint(Some(&pub_obs), "https://blossom.shutdown.test");
+    crate::media::audit::record_download_http_status(Some(&pub_obs), 200);
+
+    media_http_tasks.spawn_blocking(move || {
+        started_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+        complete_acquired_stored_with_audit(
+            &pub_storage,
+            &pub_media,
+            &pub_fallback,
+            &pub_dir,
+            &pub_job,
+            Ok(pub_body),
+            &|| false,
+            Some(AttachmentSettlementAudit {
+                sink: pub_audit.clone().into(),
+                started_at: Instant::now(),
+                observation: Some(&pub_obs),
+            }),
+        )
+        .unwrap();
+    });
+    started_rx.recv().unwrap();
+
+    let account_id_hex = app.account_home().account("alice").unwrap().account_id_hex;
+    let (events, _) = super::super::RuntimeEventSender::channel(4);
+    let mut push_trigger_runs = super::super::push_triggers::PushTriggerRuns::default();
+    let mut welcome_runs = super::super::welcome_runs::WelcomeRuns::default();
+    let mut fanout_tail_runs = super::super::fanout_tails::FanoutTailRuns::default();
+    let mut recovery_runner = None;
+    {
+        let mut stop = std::pin::pin!(super::super::stop_worker(
+            super::super::WorkerStop::Shutdown {
+                deadline: None,
+                shared: &runtime.shared,
+            },
+            &mut client,
+            super::super::WorkerEvents::new(&events, &account_id_hex, "alice"),
+            &mut push_trigger_runs,
+            &mut welcome_runs,
+            &mut fanout_tail_runs,
+            &mut recovery_runner,
+            &media_http_tasks,
+        ));
+        assert!(
+            futures::poll!(stop.as_mut()).is_pending(),
+            "stop_worker must wait for in-flight storage settlement before closing the recorder"
+        );
+        release_tx.send(()).unwrap();
+        stop.await;
+    }
+    // Durable publication succeeded.
+    assert_eq!(
+        app_storage
+            .attachment_acquisition_status(&job.reference)
+            .unwrap()
+            .unwrap()
+            .state,
+        storage_sqlite::AttachmentAcquisitionState::Ready
+    );
+    runtime.shutdown_and_close().await.unwrap();
+
+    // The `completed` attachment_download_outcome row MUST appear before
+    // `recording_session_stopped`.
+    let raw = std::fs::read_to_string(&audit_path).unwrap();
+    let mut completed_idx = None;
+    let mut stopped_idx = None;
+    for (idx, line) in raw.lines().enumerate() {
+        marmot_forensics::v5::Record::from_json(line.as_bytes()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        match value["event"]["type"].as_str() {
+            Some("attachment_download_outcome") if value["event"]["outcome"] == "completed" => {
+                completed_idx = Some(idx);
+            }
+            Some("recording_session_stopped") => stopped_idx = Some(idx),
+            _ => {}
+        }
+    }
+    let completed_idx = completed_idx.expect("durable settlement must emit completed audit row");
+    let stopped_idx = stopped_idx.expect("clean shutdown must emit recording_session_stopped");
+    assert!(
+        completed_idx < stopped_idx,
+        "completed row ({completed_idx}) must precede recording_session_stopped ({stopped_idx})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_permission_change_audits_committed_park_and_inflight_revocation_as_policy_blocked() {
+    use crate::{AutomaticFetchPolicy, RuntimeNetworkClass};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Slow server that holds the GET open until the test releases it so we can
+    // exercise a real network-class permission revocation while the transfer is in flight.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hold_server = format!("http://{}", listener.local_addr().unwrap());
+    let (hit_tx, mut hit_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let server_task = tokio::spawn(async move {
+        let mut release_rx = release_rx;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let hit_tx = hit_tx.clone();
+            let mut rx = release_rx.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = hit_tx.send(());
+                let _ = rx.wait_for(|done| *done).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            });
+            let _ = &mut release_rx;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig {
+            allow_loopback_blob_endpoints: true,
+            attachment_acquisition_mode: crate::AttachmentAcquisitionMode::NativeAutomatic,
+            deployment: crate::MarmotDeployment {
+                new_group_media_endpoints: vec![hold_server.clone()],
+                ..crate::MarmotDeployment::neutral()
+            },
+            ..MarmotAppConfig::default()
+        },
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let runtime = app.runtime();
+    let mut client = app.client("alice").await.unwrap();
+    let recorder = app.build_audit_recorder("alice", true);
+    let audit_path = recorder.audit_log_path().expect("v5 audit path");
+    client.audit.swap(recorder);
+
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let now = crate::unix_now_seconds();
+    let (mut reference, _) =
+        crate::media::tests::attachment_worker_fixture(b"permission-change-audit-4093");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("{hold_server}/{}.bin", reference.ciphertext_sha256),
+    }];
+    seed(&storage, &reference, false);
+    let mut group_proj = projection(&reference);
+    group_proj.encrypted_media.default_blob_endpoints = vec![crate::AppBlobEndpoint {
+        locator_kind: "blossom-v1".into(),
+        base_url: hold_server.clone(),
+    }];
+    client.state.groups.push(group_proj);
+    cache_epoch_secret(&storage);
+
+    // Configure Wi-Fi-only automatic downloads on a Metered network before
+    // admitting the queued transfer candidate so `run_transfer_pass` itself
+    // evaluates the policy and commits `park_attachment_permission`.
+    runtime
+        .set_automatic_fetch_policy(
+            "alice",
+            AutomaticFetchPolicy {
+                files: storage_sqlite::AutoFetchNetworkRule::UnmeteredOnly,
+                host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
+                ..AutomaticFetchPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    let gen1 = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", gen1, RuntimeNetworkClass::Metered)
+            .await
+            .unwrap()
+    );
+    admit_demands(&app_storage, now, true).unwrap();
+    let asset = first_due(&storage, now);
+
+    // Part A: `run_transfer_pass` under Metered + UnmeteredOnly commits
+    // `park_attachment_permission` and emits `blocked` + `policy_blocked`.
+    let (http, mut completions) = context_with_audit_sink(
+        crate::media::audit::MediaAuditSink::standalone(client.audit.clone()),
+    );
+    let mut admission = Admission {
+        permit: Some(
+            runtime
+                .shared
+                .attachment_transfer
+                .clone()
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+        ..Admission::default()
+    };
+    run_transfer_pass(
+        TransferPass::Scheduled(&client),
+        &runtime.shared,
+        &http,
+        &mut admission,
+    )
+    .unwrap();
+    assert_eq!(
+        app_storage
+            .attachment_acquisition_status(&asset)
+            .unwrap()
+            .unwrap()
+            .state,
+        storage_sqlite::AttachmentAcquisitionState::Parked
+    );
+
+    // Part B: Restore Unmetered so transfer starts against hold_server, then
+    // switch to Metered while HTTP is in flight -> settles as PermissionPaused
+    // and emits `blocked` + `policy_blocked` (never `other` or `cancelled`).
+    let gen3 = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", gen3, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+    let mut admission2 = Admission {
+        permit: Some(
+            runtime
+                .shared
+                .attachment_transfer
+                .clone()
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+        ..Admission::default()
+    };
+    run_transfer_pass(
+        TransferPass::Scheduled(&client),
+        &runtime.shared,
+        &http,
+        &mut admission2,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), hit_rx.recv())
+        .await
+        .expect("in-flight download reached hold_server")
+        .unwrap();
+
+    let gen4 = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", gen4, RuntimeNetworkClass::Metered)
+            .await
+            .unwrap()
+    );
+    let done = tokio::time::timeout(Duration::from_secs(10), completions.recv())
+        .await
+        .expect("in-flight permission revocation interrupts download")
+        .unwrap();
+    let MediaHttpCompletion::Attachment {
+        job,
+        result,
+        started_at,
+        audit_observation,
+        ..
+    } = done.completion
+    else {
+        panic!("expected attachment completion");
+    };
+    complete_acquired_with_audit(
+        &client,
+        &job,
+        result,
+        Some(AttachmentSettlementAudit {
+            sink: client.audit.clone().into(),
+            started_at,
+            observation: audit_observation.as_ref(),
+        }),
+    )
+    .unwrap();
+    let paused_status = app_storage
+        .attachment_acquisition_status(&job.reference)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        paused_status.state,
+        storage_sqlite::AttachmentAcquisitionState::Parked
+    );
+    assert_eq!(
+        paused_status.attempts, 1,
+        "ordinary in-flight permission revocation preserves SQLite attempts for backoff while refunding acquisition_attempts"
+    );
+
+    // Part C: Restore Unmetered, readmit the paused row, and claim it again
+    // once its pause cooldown elapses -> claimed_attempt advances from the
+    // retained SQLite `attempts` counter (2), so `retry_count == 1`.
+    let gen5 = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", gen5, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        app_storage
+            .resume_permitted_attachments(crate::unix_now_seconds(), [true; 4])
+            .unwrap(),
+        1
+    );
+    let readmitted = app_storage
+        .attachment_acquisition_status(&asset)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        readmitted.state,
+        storage_sqlite::AttachmentAcquisitionState::Queued
+    );
+    assert_eq!(readmitted.attempts, 1);
+    let resumed_due = readmitted.due.expect("readmitted row carries due time");
+    let resumed_job = app_storage
+        .claim_attachment_acquisition(&asset, resumed_due, resumed_due + 120)
+        .unwrap()
+        .expect("readmitted row claims cleanly after pause cooldown");
+    assert_eq!(
+        resumed_job.claimed_attempt, 2,
+        "resumed claim after ordinary permission pause reflects SQLite's retained attempts counter"
+    );
+    complete_acquired_with_audit(
+        &client,
+        &resumed_job,
+        Err(AttachmentDownloadFailure::Retry(AppError::BlobStore(
+            "download returned HTTP 503".into(),
+        ))),
+        Some(AttachmentSettlementAudit {
+            sink: client.audit.clone().into(),
+            started_at: Instant::now(),
+            observation: None,
+        }),
+    )
+    .unwrap();
+
+    let _ = release_tx.send(true);
+    server_task.abort();
+    runtime.shutdown_and_close().await.unwrap();
+
+    let (_raw, rows) = read_attachment_v5_rows(&audit_path);
+    assert_eq!(
+        rows.len(),
+        3,
+        "expected pre-claim park + in-flight revocation + resumed claim rows: {rows:#?}"
+    );
+    for (idx, row) in rows[..2].iter().enumerate() {
+        assert_eq!(row["event"]["outcome"], "blocked", "row {idx}: {row}");
+        assert_eq!(
+            row["event"]["failure_category"], "policy_blocked",
+            "row {idx}: {row}"
+        );
+        assert_eq!(row["event"]["retry_count"], 0, "row {idx}: {row}");
+    }
+    assert_eq!(rows[2]["event"]["outcome"], "retryable_failure");
+    assert_eq!(rows[2]["event"]["failure_category"], "server_error");
+    assert_eq!(
+        rows[2]["event"]["retry_count"], 1,
+        "resumed claim reports claimed_attempt - 1 (prior persisted SQLite attempts): {}",
+        rows[2]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_capacity_read_audits_local_io_distinct_from_measured_storage_full() {
+    use crate::{AutomaticFetchPolicy, RuntimeNetworkClass};
+
+    struct ClearFreeSpaceGuard(std::path::PathBuf);
+    impl Drop for ClearFreeSpaceGuard {
+        fn drop(&mut self) {
+            crate::media::attachment_resume::test_free_space::clear(&self.0);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig {
+            allow_loopback_blob_endpoints: true,
+            attachment_acquisition_mode: crate::AttachmentAcquisitionMode::NativeAutomatic,
+            ..MarmotAppConfig::default()
+        },
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let runtime = app.runtime();
+    let mut client = app.client("alice").await.unwrap();
+    let recorder = app.build_audit_recorder("alice", true);
+    let audit_path = recorder.audit_log_path().expect("v5 audit path");
+    client.audit.swap(recorder);
+
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let now = crate::unix_now_seconds();
+    let (mut reference, _) =
+        crate::media::tests::attachment_worker_fixture(b"capacity-read-vs-exhaustion-4093");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://127.0.0.1:9/{}.bin", reference.ciphertext_sha256),
+    }];
+    seed(&storage, &reference, false);
+    client.state.groups.push(projection(&reference));
+    cache_epoch_secret(&storage);
+    let gen1 = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", gen1, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+    runtime
+        .set_automatic_fetch_policy(
+            "alice",
+            AutomaticFetchPolicy {
+                files: storage_sqlite::AutoFetchNetworkRule::Always,
+                host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
+                ..AutomaticFetchPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    admit_demands(&app_storage, now, true).unwrap();
+    let asset = first_due(&storage, now);
+
+    let account_dir = app.account_dir("alice");
+    let _clear_guard = ClearFreeSpaceGuard(account_dir.clone());
+    let (http, _completions) = context_with_audit_sink(
+        crate::media::audit::MediaAuditSink::standalone(client.audit.clone()),
+    );
+
+    // 1. Failed capacity probe -> blocked + `local_io` (NOT `storage_full`).
+    crate::media::attachment_resume::test_free_space::set_unavailable(&account_dir);
+    let mut admission1 = Admission {
+        permit: Some(
+            runtime
+                .shared
+                .attachment_transfer
+                .clone()
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+        ..Admission::default()
+    };
+    run_transfer_pass(
+        TransferPass::Scheduled(&client),
+        &runtime.shared,
+        &http,
+        &mut admission1,
+    )
+    .unwrap();
+
+    // 2. Re-queue (due immediately at `now`) and pin measured 0 free bytes ->
+    //    blocked + `storage_full`.
+    assert!(
+        app_storage
+            .retry_attachment_acquisition(&asset, now)
+            .unwrap()
+    );
+    crate::media::attachment_resume::test_free_space::set(&account_dir, 0);
+    let mut admission2 = Admission {
+        permit: Some(
+            runtime
+                .shared
+                .attachment_transfer
+                .clone()
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+        ..Admission::default()
+    };
+    run_transfer_pass(
+        TransferPass::Scheduled(&client),
+        &runtime.shared,
+        &http,
+        &mut admission2,
+    )
+    .unwrap();
+
+    runtime.shutdown_and_close().await.unwrap();
+
+    let (_raw, rows) = read_attachment_v5_rows(&audit_path);
+    assert_eq!(
+        rows.len(),
+        2,
+        "expected unknown-capacity + storage-full rows: {rows:#?}"
+    );
+    assert_eq!(rows[0]["event"]["outcome"], "blocked");
+    assert_eq!(rows[0]["event"]["failure_category"], "local_io");
+    assert_eq!(rows[1]["event"]["outcome"], "blocked");
+    assert_eq!(rows[1]["event"]["failure_category"], "storage_full");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_count_counts_prior_charged_attempts_across_refunded_park_and_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::default().with_allow_loopback_blob_endpoints(true),
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let client = app.client("alice").await.unwrap();
+    let recorder = app.build_audit_recorder("alice", true);
+    let audit_path = recorder.audit_log_path().expect("v5 audit path");
+    client.audit.swap(recorder);
+
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let now = crate::unix_now_seconds();
+    let (mut reference, _) =
+        crate::media::tests::attachment_worker_fixture(b"retry-count-refunded-park-4093");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://127.0.0.1:9/{}.bin", reference.ciphertext_sha256),
+    }];
+    seed(&storage, &reference, false);
+    admit_demands(&app_storage, now, true).unwrap();
+    let asset = first_due(&storage, now);
+
+    // Attempt 1: charged retryable failure -> retry_count = 0, stored attempts = 1.
+    let job1 = app_storage
+        .claim_attachment_acquisition(&asset, now, now + 60)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job1.claimed_attempt, 1);
+    complete_acquired_with_audit(
+        &client,
+        &job1,
+        Err(AttachmentDownloadFailure::Retry(AppError::BlobStore(
+            "download returned HTTP 503".into(),
+        ))),
+        Some(AttachmentSettlementAudit {
+            sink: client.audit.clone().into(),
+            started_at: Instant::now(),
+            observation: None,
+        }),
+    )
+    .unwrap();
+    let after1 = app_storage
+        .attachment_acquisition_status(&asset)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after1.attempts, 1);
+
+    // Attempt 2: refunded StorageBlocked park -> retry_count = 1, stored attempts refunded to 1.
+    let t2 = after1.due.unwrap();
+    let job2 = app_storage
+        .claim_attachment_acquisition(&asset, t2, t2 + 60)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job2.claimed_attempt, 2);
+    complete_acquired_with_audit(
+        &client,
+        &job2,
+        Err(AttachmentDownloadFailure::StorageBlocked { headroom: 4096 }),
+        Some(AttachmentSettlementAudit {
+            sink: client.audit.clone().into(),
+            started_at: Instant::now(),
+            observation: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        app_storage
+            .attachment_acquisition_status(&asset)
+            .unwrap()
+            .unwrap()
+            .attempts,
+        1,
+        "refunded park restores stored charged attempts to 1"
+    );
+
+    // Readmit the refunded storage-blocked row (preserving charged attempts = 1):
+    // claimed_attempt is again 2 -> retry_count = 1 (prior charged attempts),
+    // then charged failure increments attempts to 2.
+    let t3 = t2 + 10;
+    let policy = super::super::super::attachment_controls::default_policy(&app.inner.config);
+    let ample_free = policy.disk_reserve + 4 * policy.transfer_limit;
+    assert_eq!(
+        app_storage
+            .readmit_storage_blocked_attachments(
+                t3,
+                policy.disk_reserve,
+                ample_free,
+                true,
+                readmit_admission(&policy, ample_free),
+                |recorded| admission_need(policy.transfer_limit, recorded),
+            )
+            .unwrap(),
+        1
+    );
+    let job3 = app_storage
+        .claim_attachment_acquisition(&asset, t3, t3 + 60)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job3.claimed_attempt, 2);
+    complete_acquired_with_audit(
+        &client,
+        &job3,
+        Err(AttachmentDownloadFailure::Retry(AppError::BlobStore(
+            "download returned HTTP 503".into(),
+        ))),
+        Some(AttachmentSettlementAudit {
+            sink: client.audit.clone().into(),
+            started_at: Instant::now(),
+            observation: None,
+        }),
+    )
+    .unwrap();
+    let after3 = app_storage
+        .attachment_acquisition_status(&asset)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after3.attempts, 2);
+
+    // Next retry after the charged failure: claimed_attempt = 3 -> retry_count = 2.
+    let t4 = after3.due.unwrap();
+    let job4 = app_storage
+        .claim_attachment_acquisition(&asset, t4, t4 + 60)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job4.claimed_attempt, 3);
+    complete_acquired_with_audit(
+        &client,
+        &job4,
+        Ok(crate::client::AcquiredMediaBody::Retained),
+        Some(AttachmentSettlementAudit {
+            sink: client.audit.clone().into(),
+            started_at: Instant::now(),
+            observation: None,
+        }),
+    )
+    .unwrap();
+
+    let (_raw, rows) = read_attachment_v5_rows(&audit_path);
+    assert_eq!(rows.len(), 4, "expected 4 download audit rows: {rows:#?}");
+    assert_eq!(rows[0]["event"]["outcome"], "retryable_failure");
+    assert_eq!(rows[0]["event"]["retry_count"], 0);
+    assert_eq!(rows[1]["event"]["outcome"], "blocked");
+    assert_eq!(rows[1]["event"]["failure_category"], "storage_full");
+    assert_eq!(rows[1]["event"]["retry_count"], 1);
+    assert_eq!(rows[2]["event"]["outcome"], "retryable_failure");
+    assert_eq!(rows[2]["event"]["retry_count"], 1);
+    assert_eq!(rows[3]["event"]["outcome"], "completed");
+    assert_eq!(rows[3]["event"]["retry_count"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_swap_closes_old_audit_recorder_and_blocks_post_opt_out_writes() {
+    use marmot_forensics::ForensicRecorder as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::default().with_allow_loopback_blob_endpoints(true),
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+
+    let client1 = app.client("alice").await.unwrap();
+    let audit_path = client1
+        .audit
+        .audit_log_path()
+        .expect("initial client opens v5 audit log");
+    assert!(client1.audit.is_enabled());
+
+    // Simulate an off-worker media task on `media_http.tasks` that outlives
+    // `client1` across reconnect and holds a clone of the old `SharedRecorder`.
+    let media_http_tasks = super::super::WorkerTaskScope::new();
+    let old_audit = client1.audit.clone();
+    let old_attachment_audit =
+        crate::media::audit::AttachmentAuditRecorder::new(old_audit.clone(), "aa".repeat(16))
+            .expect("v5 recorder enables attachment audit");
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let task_attachment_audit = old_attachment_audit.clone();
+    media_http_tasks.spawn(async move {
+        let _ = started_tx.send(());
+        let _ = release_rx.await;
+        task_attachment_audit.record_upload(crate::media::audit::UploadAuditOutcome {
+            endpoint_url: Some("https://stale-mirror.example"),
+            stage: marmot_forensics::AttachmentUploadStage::Verify,
+            outcome: marmot_forensics::AttachmentUploadStatus::Succeeded,
+            failure_category: None,
+            http_status: Some(200),
+            payload_bytes: Some(1024),
+            duration_ms: 5,
+        });
+        task_attachment_audit.record_download(
+            Some("https://stale-download.example".into()),
+            marmot_forensics::AttachmentDownloadStatus::Completed,
+            None,
+            Some(200),
+            0,
+            5,
+        );
+    });
+    started_rx.await.unwrap();
+
+    // Reconnect teardown closes and silences `client1.audit` before dropping
+    // `client1`, while `media_http_tasks` (and `old_audit`) still live.
+    assert!(client1.close_audit_recording());
+    assert!(
+        !old_audit.is_enabled(),
+        "reconnect swap must immediately disable surviving clones"
+    );
+    assert_eq!(
+        old_audit.audit_log_path(),
+        None,
+        "reconnect swap must close the old file handle before the replacement client opens"
+    );
+    assert!(
+        app.audit_recorder_slot("alice")
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_none(),
+        "reconnect swap must clear the stale recorder registration"
+    );
+    drop(client1);
+
+    // Reopen the replacement client on the same audit log: only one live writer
+    // exists, and the surviving old clone cannot write concurrently to it.
+    let mut client2 = app.client("alice").await.unwrap();
+    assert!(client2.audit.is_enabled());
+    assert_eq!(
+        client2.audit.audit_log_path().as_deref(),
+        Some(audit_path.as_path())
+    );
+    assert_eq!(old_audit.audit_log_path(), None);
+
+    let raw_while_reopened = std::fs::read_to_string(&audit_path).unwrap();
+    old_attachment_audit.record_upload(crate::media::audit::UploadAuditOutcome {
+        endpoint_url: Some("https://dual-writer.example"),
+        stage: marmot_forensics::AttachmentUploadStage::Verify,
+        outcome: marmot_forensics::AttachmentUploadStatus::Succeeded,
+        failure_category: None,
+        http_status: Some(200),
+        payload_bytes: Some(512),
+        duration_ms: 1,
+    });
+    assert_eq!(
+        std::fs::read_to_string(&audit_path).unwrap(),
+        raw_while_reopened,
+        "stale pre-reconnect handle must never write concurrently alongside reopened client"
+    );
+
+    // User disables audit logging on the replacement client, then the old media
+    // task finishes and attempts to record both upload and download rows.
+    client2.set_audit_recording(false);
+    assert!(!client2.audit.is_enabled());
+    assert_eq!(client2.audit.audit_log_path(), None);
+    let raw_after_opt_out = std::fs::read_to_string(&audit_path).unwrap();
+
+    release_tx.send(()).unwrap();
+    media_http_tasks.end().await;
+
+    assert_eq!(
+        std::fs::read_to_string(&audit_path).unwrap(),
+        raw_after_opt_out,
+        "surviving pre-reconnect media task must write ZERO rows after opt-out"
+    );
+    let (_raw, rows) = read_attachment_v5_rows(&audit_path);
+    assert!(
+        rows.is_empty(),
+        "stale handle must not emit any attachment audit rows: {rows:#?}"
+    );
+    drop(client2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_copy_commit_across_reconnect_emits_exactly_one_completed_audit_row() {
+    use marmot_forensics::ForensicRecorder as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = attachment_app(dir.path(), MarmotAppConfig::default());
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+
+    let mut client1 = app.client("alice").await.unwrap();
+    let audit_path = client1
+        .audit
+        .audit_log_path()
+        .expect("initial client opens v5 audit log");
+    let storage = app.account_storage("alice").unwrap();
+    let now = crate::unix_now_seconds();
+    allow_file_fetches(&storage, now);
+    let (mut reference, _) =
+        crate::media::tests::attachment_worker_fixture(b"retained worker bytes");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("https://media.example/{}", reference.ciphertext_sha256),
+    }];
+    seed(&storage, &reference, false);
+    client1.state.groups.push(projection(&reference));
+    retain_twin(&client1, &storage, &reference);
+    admit_demands(&storage.app_storage(), now, false).unwrap();
+
+    let shared = RuntimeSharedServices::default();
+    let (http, mut completions) = context_with_audit(&app, client1.audit.clone());
+    let (before_attach_gate, mut before_attach_guard) = HousekeepingBlockingGate::new();
+    let mut admission = Admission {
+        before_attach_gate: Some(before_attach_gate),
+        ..Admission::default()
+    };
+    schedule_through_permit(&client1, &shared, &http, &mut admission).await;
+    tokio::time::timeout(Duration::from_secs(10), &mut before_attach_guard.arrived)
+        .await
+        .expect("retained-copy task must reach before_attach_gate")
+        .unwrap();
+
+    // Reconnect swaps out `client1` and switches the worker's media audit sink
+    // to its reconnect buffer while the retained-copy blocking task is still in
+    // flight and audit logging stays on.
+    http.audit
+        .begin_reconnect(|| client1.close_audit_recording());
+    drop(client1);
+
+    // Release the retained-copy task so it commits while reconnecting.
+    before_attach_guard.release();
+    let done = tokio::time::timeout(Duration::from_secs(10), completions.recv())
+        .await
+        .expect("retained-copy task completes across reconnect")
+        .unwrap();
+    assert!(matches!(
+        &done.completion,
+        MediaHttpCompletion::Attachment {
+            result: Ok(crate::client::AcquiredMediaBody::Retained),
+            audit_recorded: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        transfer_status(&storage.app_storage(), GROUP, now).state,
+        storage_sqlite::AttachmentTransferState::Ready
+    );
+    let (_raw, rows_before_reopen) = read_attachment_v5_rows(&audit_path);
+    assert!(
+        rows_before_reopen.is_empty(),
+        "closed pre-reconnect recorder must not write directly: {rows_before_reopen:#?}"
+    );
+
+    // Replacement client opens, attaches to the sink (flushing the buffered
+    // row once), and settles the completion without duplicating it.
+    let mut client2 = app.client("alice").await.unwrap();
+    assert!(client2.audit.is_enabled());
+    assert_eq!(
+        client2.audit.audit_log_path().as_deref(),
+        Some(audit_path.as_path())
+    );
+    http.audit.finish_reconnect(client2.audit.clone());
+    complete_and_settle(&mut client2, done, &shared, &http, &mut completions).await;
+    http.tasks.end().await;
+    assert_eq!(
+        transfer_status(&storage.app_storage(), GROUP, now).state,
+        storage_sqlite::AttachmentTransferState::Ready
+    );
+    let (_raw, rows) = read_attachment_v5_rows(&audit_path);
+    assert_eq!(
+        rows.len(),
+        1,
+        "retained-copy commit across reconnect must emit exactly one audit row: {rows:#?}"
+    );
+    assert_eq!(rows[0]["event"]["type"], "attachment_download_outcome");
+    assert_eq!(rows[0]["event"]["outcome"], "completed");
+    assert_eq!(rows[0]["event"]["retry_count"], 0);
+    drop(client2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_copy_commit_before_reconnect_does_not_duplicate_completed_audit_row() {
+    use marmot_forensics::ForensicRecorder as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = attachment_app(dir.path(), MarmotAppConfig::default());
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+
+    let mut client1 = app.client("alice").await.unwrap();
+    let audit_path = client1
+        .audit
+        .audit_log_path()
+        .expect("initial client opens v5 audit log");
+    let storage = app.account_storage("alice").unwrap();
+    let now = crate::unix_now_seconds();
+    allow_file_fetches(&storage, now);
+    let (mut reference, _) =
+        crate::media::tests::attachment_worker_fixture(b"retained worker bytes");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("https://media.example/{}", reference.ciphertext_sha256),
+    }];
+    seed(&storage, &reference, false);
+    client1.state.groups.push(projection(&reference));
+    retain_twin(&client1, &storage, &reference);
+    admit_demands(&storage.app_storage(), now, false).unwrap();
+
+    let shared = RuntimeSharedServices::default();
+    let (http, mut completions) = context_with_audit(&app, client1.audit.clone());
+    let mut admission = Admission::default();
+    schedule_through_permit(&client1, &shared, &http, &mut admission).await;
+
+    // Task commits while `client1`'s recorder is still open, then reconnect
+    // happens before the worker processes the completion.
+    let done = tokio::time::timeout(Duration::from_secs(10), completions.recv())
+        .await
+        .expect("retained-copy task finishes before reconnect")
+        .unwrap();
+    assert!(matches!(
+        &done.completion,
+        MediaHttpCompletion::Attachment {
+            result: Ok(crate::client::AcquiredMediaBody::Retained),
+            audit_recorded: true,
+            ..
+        }
+    ));
+
+    http.audit
+        .begin_reconnect(|| client1.close_audit_recording());
+    drop(client1);
+    let mut client2 = app.client("alice").await.unwrap();
+    http.audit.finish_reconnect(client2.audit.clone());
+
+    complete_and_settle(&mut client2, done, &shared, &http, &mut completions).await;
+    http.tasks.end().await;
+    let (_raw, rows) = read_attachment_v5_rows(&audit_path);
+    assert_eq!(
+        rows.len(),
+        1,
+        "already-recorded retained-copy commit must not be duplicated after reconnect: {rows:#?}"
+    );
+    assert_eq!(rows[0]["event"]["type"], "attachment_download_outcome");
+    assert_eq!(rows[0]["event"]["outcome"], "completed");
+    drop(client2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_copy_commit_across_reconnect_respects_opt_out() {
+    use marmot_forensics::ForensicRecorder as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = attachment_app(dir.path(), MarmotAppConfig::default());
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+
+    let mut client1 = app.client("alice").await.unwrap();
+    let audit_path = client1
+        .audit
+        .audit_log_path()
+        .expect("initial client opens v5 audit log");
+    let storage = app.account_storage("alice").unwrap();
+    let now = crate::unix_now_seconds();
+    allow_file_fetches(&storage, now);
+    let (mut reference, _) =
+        crate::media::tests::attachment_worker_fixture(b"retained worker bytes");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("https://media.example/{}", reference.ciphertext_sha256),
+    }];
+    seed(&storage, &reference, false);
+    client1.state.groups.push(projection(&reference));
+    retain_twin(&client1, &storage, &reference);
+    admit_demands(&storage.app_storage(), now, false).unwrap();
+
+    let shared = RuntimeSharedServices::default();
+    let (http, mut completions) = context_with_audit(&app, client1.audit.clone());
+    let (before_attach_gate, mut before_attach_guard) = HousekeepingBlockingGate::new();
+    let mut admission = Admission {
+        before_attach_gate: Some(before_attach_gate),
+        ..Admission::default()
+    };
+    schedule_through_permit(&client1, &shared, &http, &mut admission).await;
+    tokio::time::timeout(Duration::from_secs(10), &mut before_attach_guard.arrived)
+        .await
+        .expect("retained-copy task must reach before_attach_gate")
+        .unwrap();
+
+    // User disables audit logging across reconnect before replacement opens.
+    http.audit
+        .begin_reconnect(|| client1.close_audit_recording());
+    drop(client1);
+    before_attach_guard.release();
+    let done = tokio::time::timeout(Duration::from_secs(10), completions.recv())
+        .await
+        .expect("retained-copy task completes across reconnect")
+        .unwrap();
+
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: false })
+        .unwrap();
+    let mut client2 = app.client("alice").await.unwrap();
+    assert!(!client2.audit.is_enabled());
+    http.audit.finish_reconnect(client2.audit.clone());
+
+    complete_and_settle(&mut client2, done, &shared, &http, &mut completions).await;
+    http.tasks.end().await;
+
+    assert_eq!(
+        transfer_status(&storage.app_storage(), GROUP, now).state,
+        storage_sqlite::AttachmentTransferState::Ready
+    );
+    let (_raw, rows) = read_attachment_v5_rows(&audit_path);
+    assert!(
+        rows.is_empty(),
+        "buffered retained-copy settlement must emit zero rows when audit logging is disabled: {rows:#?}"
+    );
+    drop(client2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_copy_commit_while_disabled_does_not_emit_retroactively_after_opt_in() {
+    use marmot_forensics::ForensicRecorder as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = attachment_app(dir.path(), MarmotAppConfig::default());
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: false })
+        .unwrap();
+
+    let mut client = app.client("alice").await.unwrap();
+    assert!(!client.audit.is_enabled());
+    let storage = app.account_storage("alice").unwrap();
+    let now = crate::unix_now_seconds();
+    allow_file_fetches(&storage, now);
+    let (mut reference, _) =
+        crate::media::tests::attachment_worker_fixture(b"retained worker bytes");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("https://media.example/{}", reference.ciphertext_sha256),
+    }];
+    seed(&storage, &reference, false);
+    client.state.groups.push(projection(&reference));
+    retain_twin(&client, &storage, &reference);
+    admit_demands(&storage.app_storage(), now, false).unwrap();
+
+    let shared = RuntimeSharedServices::default();
+    let (http, mut completions) = context_with_audit(&app, client.audit.clone());
+    let mut admission = Admission::default();
+    schedule_through_permit(&client, &shared, &http, &mut admission).await;
+
+    // Retained-copy commits while audit logging is explicitly disabled.
+    let done = tokio::time::timeout(Duration::from_secs(10), completions.recv())
+        .await
+        .expect("retained-copy task finishes while audit logging is disabled")
+        .unwrap();
+    assert!(matches!(
+        &done.completion,
+        MediaHttpCompletion::Attachment {
+            result: Ok(crate::client::AcquiredMediaBody::Retained),
+            audit_recorded: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        transfer_status(&storage.app_storage(), GROUP, now).state,
+        storage_sqlite::AttachmentTransferState::Ready
+    );
+
+    // User enables audit logging BEFORE the worker processes the completion.
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+    client.set_audit_recording(true);
+    http.audit.sync_active(client.audit.clone());
+    assert!(
+        http.audit.is_accepting_v5(),
+        "test must activate http.audit so complete_and_settle exercises audit_recorded suppression"
+    );
+    let audit_path = client
+        .audit
+        .audit_log_path()
+        .expect("opt-in opens v5 audit log");
+
+    complete_and_settle(&mut client, done, &shared, &http, &mut completions).await;
+    http.tasks.end().await;
+
+    let (_raw, rows) = read_attachment_v5_rows(&audit_path);
+    assert!(
+        rows.is_empty(),
+        "activity committed while audit logging was disabled must NEVER be recorded retroactively: {rows:#?}"
+    );
+    drop(client);
+}
+
+#[test]
+fn storage_publication_across_reconnect_emits_exactly_one_completed_audit_row() {
+    use marmot_forensics::ForensicRecorder as _;
+
+    // Use a single blocking thread so the production storage-publication
+    // blocking task spawned by `complete_media_http` waits deterministically
+    // until after reconnect closes `client1`'s recorder.
+    one_blocking_thread_runtime().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let app = attachment_app(dir.path(), MarmotAppConfig::default());
+        app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+            .unwrap();
+
+        let mut client1 = app.client("alice").await.unwrap();
+        let audit_path = client1
+            .audit
+            .audit_log_path()
+            .expect("initial client opens v5 audit log");
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+        let now = crate::unix_now_seconds();
+        let plaintext = b"storage-publication-across-reconnect-4093".to_vec();
+        let (mut reference, _) = crate::media::tests::attachment_worker_fixture(&plaintext);
+        reference.locators = vec![crate::MediaLocator {
+            kind: "blossom-v1".into(),
+            value: format!(
+                "https://blossom.reconnect.example/{}.bin",
+                reference.ciphertext_sha256
+            ),
+        }];
+        seed(&storage, &reference, false);
+        admit_demands(&app_storage, now, false).unwrap();
+        let asset = first_due(&storage, now);
+        let job = app_storage
+            .claim_attachment_acquisition(&asset, now, now + 120)
+            .unwrap()
+            .unwrap();
+
+        let obs = crate::media::audit::new_download_observation(&client1.audit).unwrap();
+        crate::media::audit::record_download_endpoint(
+            Some(&obs),
+            "https://blossom.reconnect.example/blob",
+        );
+        crate::media::audit::record_download_http_status(Some(&obs), 200);
+
+        let shared = RuntimeSharedServices::default();
+        let (http, mut completions) = context_with_audit(&app, client1.audit.clone());
+        let permit = http.permits.clone().try_acquire_owned().unwrap();
+        let background_permit = shared
+            .attachment_transfer
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+
+        // Hold the blocking thread and drive the real production
+        // `complete_media_http` storage-publication spawn path.
+        let release_blocking = hold_blocking_thread().await;
+        complete_media_http(
+            &mut client1,
+            MediaHttpDone {
+                permit,
+                completion: MediaHttpCompletion::Attachment {
+                    job: Box::new(job.clone()),
+                    result: Ok(crate::client::AcquiredMediaBody::Memory(
+                        crate::MediaDownloadResult {
+                            plaintext: plaintext.clone(),
+                            file_name: reference.file_name.clone(),
+                            media_type: reference.media_type.clone(),
+                            size_bytes: plaintext.len() as u64,
+                        },
+                    )),
+                    background_permit,
+                    started_at: Instant::now(),
+                    audit_observation: Some(obs),
+                    audit_recorded: false,
+                },
+                cancellation: None,
+            },
+            &shared,
+            &http,
+        )
+        .await;
+
+        // Reconnect closes `client1`'s recorder before the queued blocking
+        // storage-publication task executes.
+        http.audit
+            .begin_reconnect(|| client1.close_audit_recording());
+        drop(client1);
+
+        // Release the blocking thread so production storage publication commits
+        // while the sink is in `Reconnecting`.
+        drop(release_blocking);
+        let done = tokio::time::timeout(Duration::from_secs(10), completions.recv())
+            .await
+            .expect("storage publication finishes across reconnect")
+            .unwrap();
+        assert!(matches!(
+            &done.completion,
+            MediaHttpCompletion::AttachmentRetained { result: Ok(()), .. }
+        ));
+        assert_eq!(
+            app_storage
+                .attachment_acquisition_status(&job.reference)
+                .unwrap()
+                .unwrap()
+                .state,
+            storage_sqlite::AttachmentAcquisitionState::Ready
+        );
+        let (_raw, rows_before_reopen) = read_attachment_v5_rows(&audit_path);
+        assert!(rows_before_reopen.is_empty());
+
+        let mut client2 = app.client("alice").await.unwrap();
+        http.audit.finish_reconnect(client2.audit.clone());
+        complete_media_http(&mut client2, done, &shared, &http).await;
+        http.tasks.end().await;
+
+        let (_raw, rows) = read_attachment_v5_rows(&audit_path);
+        assert_eq!(
+            rows.len(),
+            1,
+            "storage publication across reconnect must emit exactly one audit row: {rows:#?}"
+        );
+        let expected_endpoint = marmot_forensics::v5::EndpointRef::from_normalized_url(
+            "https://blossom.reconnect.example",
+        )
+        .unwrap();
+        assert_eq!(rows[0]["event"]["type"], "attachment_download_outcome");
+        assert_eq!(rows[0]["event"]["outcome"], "completed");
+        assert_eq!(rows[0]["event"]["http_status_class"], "2xx");
+        assert_eq!(rows[0]["event"]["endpoint_ref"], expected_endpoint.as_str());
+        drop(client2);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_copy_commit_during_reconnect_shutdown_flushes_on_teardown_and_respects_opt_out() {
+    use marmot_forensics::ForensicRecorder as _;
+
+    for opt_out_before_shutdown in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = attachment_app(dir.path(), MarmotAppConfig::default());
+        app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+            .unwrap();
+
+        let mut client1 = app.client("alice").await.unwrap();
+        let audit_path = client1
+            .audit
+            .audit_log_path()
+            .expect("initial client opens v5 audit log");
+        let storage = app.account_storage("alice").unwrap();
+        let now = crate::unix_now_seconds();
+        allow_file_fetches(&storage, now);
+        let (mut reference, _) =
+            crate::media::tests::attachment_worker_fixture(b"retained worker bytes");
+        reference.locators = vec![crate::MediaLocator {
+            kind: "blossom-v1".into(),
+            value: format!("https://media.example/{}", reference.ciphertext_sha256),
+        }];
+        seed(&storage, &reference, false);
+        client1.state.groups.push(projection(&reference));
+        retain_twin(&client1, &storage, &reference);
+        admit_demands(&storage.app_storage(), now, false).unwrap();
+
+        let shared = RuntimeSharedServices::default();
+        let (http, mut completions) = context_with_audit(&app, client1.audit.clone());
+        let (before_attach_gate, mut before_attach_guard) = HousekeepingBlockingGate::new();
+        let mut admission = Admission {
+            before_attach_gate: Some(before_attach_gate),
+            ..Admission::default()
+        };
+        schedule_through_permit(&client1, &shared, &http, &mut admission).await;
+        tokio::time::timeout(Duration::from_secs(10), &mut before_attach_guard.arrived)
+            .await
+            .expect("retained-copy task must reach before_attach_gate")
+            .unwrap();
+
+        // Worker closes `client1` for reconnect and drops it without opening a
+        // replacement client.
+        http.audit
+            .begin_reconnect(|| client1.close_audit_recording());
+        drop(client1);
+
+        // Release the blocking task so it commits while reconnecting, then
+        // simulate graceful shutdown cancelling `media_http.tasks` and draining
+        // `media_http_rx` without ever processing completions on a new client.
+        before_attach_guard.release();
+        let done = tokio::time::timeout(Duration::from_secs(10), completions.recv())
+            .await
+            .expect("retained-copy task commits before shutdown")
+            .unwrap();
+        drop(done);
+        http.tasks.end().await;
+        completions.close();
+        while completions.try_recv().is_ok() {}
+        assert_eq!(
+            transfer_status(&storage.app_storage(), GROUP, now).state,
+            storage_sqlite::AttachmentTransferState::Ready
+        );
+        let (_raw, rows_before_flush) = read_attachment_v5_rows(&audit_path);
+        assert!(rows_before_flush.is_empty());
+
+        if opt_out_before_shutdown {
+            app.set_audit_log_settings(crate::AuditLogSettings { enabled: false })
+                .unwrap();
+        }
+        let pending = http.audit.take_pending_on_shutdown();
+        if opt_out_before_shutdown {
+            assert!(
+                pending.is_none(),
+                "opt-out before reconnect shutdown must discard buffered rows at drain time"
+            );
+        } else {
+            let pending = pending.expect("buffered retained-copy row");
+            assert_eq!(pending.records.len(), 1);
+            let account_id_hex = hex::encode(app.member_id("alice").unwrap().as_slice());
+            super::super::flush_pending_media_audit_on_shutdown(
+                &app,
+                "alice",
+                &account_id_hex,
+                pending,
+                true,
+            );
+        }
+
+        let (raw, rows) = read_attachment_v5_rows(&audit_path);
+        if opt_out_before_shutdown {
+            assert!(
+                rows.is_empty(),
+                "opt-out before reconnect shutdown must flush zero rows: {rows:#?}"
+            );
+        } else {
+            assert_eq!(
+                rows.len(),
+                1,
+                "graceful shutdown during reconnect must flush committed retained-copy row: {rows:#?}"
+            );
+            assert_eq!(rows[0]["event"]["type"], "attachment_download_outcome");
+            assert_eq!(rows[0]["event"]["outcome"], "completed");
+            assert_eq!(rows[0]["event"]["retry_count"], 0);
+            let parsed: Vec<serde_json::Value> = raw
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                parsed.last().unwrap()["event"]["type"],
+                "recording_session_stopped"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_copy_off_then_on_during_reconnect_reopen_and_shutdown_emits_zero_rows() {
+    use marmot_forensics::ForensicRecorder as _;
+
+    for shutdown_before_reopen in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = attachment_app(dir.path(), MarmotAppConfig::default());
+        app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+            .unwrap();
+
+        let mut client1 = app.client("alice").await.unwrap();
+        let audit_path = client1
+            .audit
+            .audit_log_path()
+            .expect("initial client opens v5 audit log");
+        let storage = app.account_storage("alice").unwrap();
+        let now = crate::unix_now_seconds();
+        allow_file_fetches(&storage, now);
+        let (mut reference, _) =
+            crate::media::tests::attachment_worker_fixture(b"retained worker bytes");
+        reference.locators = vec![crate::MediaLocator {
+            kind: "blossom-v1".into(),
+            value: format!("https://media.example/{}", reference.ciphertext_sha256),
+        }];
+        seed(&storage, &reference, false);
+        client1.state.groups.push(projection(&reference));
+        retain_twin(&client1, &storage, &reference);
+        admit_demands(&storage.app_storage(), now, false).unwrap();
+
+        let shared = RuntimeSharedServices::default();
+        let (http, mut completions) = context_with_audit(&app, client1.audit.clone());
+        let (before_attach_gate, mut before_attach_guard) = HousekeepingBlockingGate::new();
+        let mut admission = Admission {
+            before_attach_gate: Some(before_attach_gate),
+            ..Admission::default()
+        };
+        schedule_through_permit(&client1, &shared, &http, &mut admission).await;
+        tokio::time::timeout(Duration::from_secs(10), &mut before_attach_guard.arrived)
+            .await
+            .expect("retained-copy task must reach before_attach_gate")
+            .unwrap();
+
+        // Enter reconnect with logging enabled, disable logging during backoff,
+        // let the retained-copy commit during opt-out, then re-enable logging
+        // before reopening (or shutting down).
+        http.audit
+            .begin_reconnect(|| client1.close_audit_recording());
+        drop(client1);
+
+        app.set_audit_log_settings(crate::AuditLogSettings { enabled: false })
+            .unwrap();
+        before_attach_guard.release();
+        let done = tokio::time::timeout(Duration::from_secs(10), completions.recv())
+            .await
+            .expect("retained-copy task commits during opt-out")
+            .unwrap();
+        assert_eq!(
+            transfer_status(&storage.app_storage(), GROUP, now).state,
+            storage_sqlite::AttachmentTransferState::Ready
+        );
+
+        // User re-enables logging before replacement open / shutdown.
+        app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+            .unwrap();
+
+        if shutdown_before_reopen {
+            drop(done);
+            http.tasks.end().await;
+            completions.close();
+            while completions.try_recv().is_ok() {}
+            assert!(
+                http.audit.take_pending_on_shutdown().is_none(),
+                "off-then-on toggle during reconnect must discard rows on shutdown"
+            );
+        } else {
+            let mut client2 = app.client("alice").await.unwrap();
+            assert!(client2.audit.is_enabled());
+            http.audit.finish_reconnect(client2.audit.clone());
+            complete_and_settle(&mut client2, done, &shared, &http, &mut completions).await;
+            http.tasks.end().await;
+            drop(client2);
+        }
+
+        let (_raw, rows) = read_attachment_v5_rows(&audit_path);
+        assert!(
+            rows.is_empty(),
+            "off-then-on toggle during reconnect (shutdown={shutdown_before_reopen}) must emit zero rows: {rows:#?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_media_publication_audits_cancelled_not_staging() {
+    use marmot_forensics::ForensicRecorder as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = attachment_app(dir.path(), MarmotAppConfig::default());
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+
+    let client = app.client("alice").await.unwrap();
+    let audit_path = client
+        .audit
+        .audit_log_path()
+        .expect("v5 audit log should open");
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let now = crate::unix_now_seconds();
+    let plaintext = b"cancelled-publication-audit-payload-4093";
+    let (mut reference, _) = crate::media::tests::attachment_worker_fixture(plaintext);
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("https://media.example/{}", reference.ciphertext_sha256),
+    }];
+    seed(&storage, &reference, false);
+    admit_demands(&app_storage, now, false).unwrap();
+    let asset = first_due(&storage, now);
+    let job = app_storage
+        .claim_attachment_acquisition(&asset, now, now + LEASE_SECONDS)
+        .unwrap()
+        .expect("claimed attachment job");
+
+    let media = app.account_media_store("alice", &storage).unwrap();
+    let fallback = crate::runtime::attachment_controls::default_policy(&app.inner.config);
+    let account_dir = app.account_dir("alice");
+    let obs = crate::media::audit::new_download_observation(&client.audit).unwrap();
+    let sink = crate::media::audit::MediaAuditSink::live(
+        client.audit.clone(),
+        app.audit_consent_tracker(),
+    );
+    complete_acquired_stored_with_audit(
+        &storage,
+        &media,
+        &fallback,
+        &account_dir,
+        &job,
+        Ok(crate::client::AcquiredMediaBody::Memory(
+            crate::MediaDownloadResult {
+                plaintext: plaintext.to_vec(),
+                file_name: reference.file_name.clone(),
+                media_type: reference.media_type.clone(),
+                size_bytes: plaintext.len() as u64,
+            },
+        )),
+        &|| true,
+        Some(AttachmentSettlementAudit {
+            sink,
+            observation: Some(&obs),
+            started_at: Instant::now(),
+        }),
+    )
+    .unwrap();
+    drop(client);
+
+    let (_raw, rows) = read_attachment_v5_rows(&audit_path);
+    assert_eq!(rows.len(), 1, "expected 1 download audit row: {rows:#?}");
+    assert_eq!(rows[0]["event"]["type"], "attachment_download_outcome");
+    assert_eq!(rows[0]["event"]["outcome"], "retryable_failure");
+    assert_eq!(rows[0]["event"]["failure_category"], "cancelled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_blocked_demand_parked_at_admission_emits_policy_blocked_audit() {
+    use crate::{AutomaticFetchPolicy, RuntimeNetworkClass};
+    use marmot_forensics::ForensicRecorder as _;
+    use storage_sqlite::AutoFetchNetworkRule;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig {
+            attachment_acquisition_mode: crate::AttachmentAcquisitionMode::NativeAutomatic,
+            ..MarmotAppConfig::default()
+        },
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+
+    let runtime = app.runtime();
+    let client = app.client("alice").await.unwrap();
+    let audit_path = client
+        .audit
+        .audit_log_path()
+        .expect("v5 audit log should open");
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let now = crate::unix_now_seconds();
+    let (mut reference, _) =
+        crate::media::tests::attachment_worker_fixture(b"admission-park-audit-4093");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("https://media.example/{}", reference.ciphertext_sha256),
+    }];
+    seed(&storage, &reference, false);
+
+    let policy = AutomaticFetchPolicy {
+        images: AutoFetchNetworkRule::UnmeteredOnly,
+        videos: AutoFetchNetworkRule::UnmeteredOnly,
+        audio: AutoFetchNetworkRule::UnmeteredOnly,
+        files: AutoFetchNetworkRule::UnmeteredOnly,
+        ..AutomaticFetchPolicy::default()
+    };
+    runtime
+        .set_automatic_fetch_policy("alice", policy)
+        .await
+        .unwrap();
+    let gen_m = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", gen_m, RuntimeNetworkClass::Metered)
+            .await
+            .unwrap()
+    );
+
+    let store_identity = app_storage.attachment_store_identity().unwrap();
+    admit_demands_with_policy(
+        &client,
+        &runtime.shared,
+        &app_storage,
+        &store_identity,
+        true,
+        policy,
+        now,
+        false,
+    )
+    .unwrap();
+    drop(client);
+
+    let (_raw, rows) = read_attachment_v5_rows(&audit_path);
+    assert_eq!(
+        rows.len(),
+        1,
+        "expected 1 admission-parked audit row: {rows:#?}"
+    );
+    assert_eq!(rows[0]["event"]["type"], "attachment_download_outcome");
+    assert_eq!(rows[0]["event"]["outcome"], "blocked");
+    assert_eq!(rows[0]["event"]["failure_category"], "policy_blocked");
+    assert!(rows[0]["event"].get("endpoint_ref").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_cancelled_public_file_upload_emits_cancelled_audit_row() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig {
+            allow_loopback_blob_endpoints: true,
+            ..MarmotAppConfig::default()
+        },
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("pre-cancel-4093", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    drop(client);
+
+    let source_dir = tempfile::tempdir().unwrap();
+    let path = source_dir.path().join("pre-cancelled.bin");
+    std::fs::write(&path, b"pre-cancelled-upload-payload").unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let control = Arc::new(crate::MediaFileTransferControl::default());
+    control.cancel();
+    let err = crate::client::boxed(|| {
+        runtime.upload_media_files(
+            "alice",
+            &group,
+            crate::MediaFileUploadRequest {
+                attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                    source_path: path.to_string_lossy().into_owned(),
+                    expected_size: Some(28),
+                    file_name: "pre-cancelled.bin".to_owned(),
+                    media_type: "application/octet-stream".to_owned(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: false,
+                blossom_server: None,
+                message_tags: Vec::new(),
+            },
+            control,
+        )
+    })
+    .await
+    .expect_err("pre-cancelled upload_media_files must fail with cancellation");
+    assert!(
+        matches!(&err, AppError::InvalidEncryptedMedia(msg) if msg.contains("cancelled")),
+        "unexpected error: {err:?}"
+    );
+    let unknown_public_group = GroupId::new(vec![0xed; 32]);
+    let unknown_public_control = Arc::new(crate::MediaFileTransferControl::default());
+    unknown_public_control.cancel();
+    let _ = boxed(|| {
+        runtime.upload_media_files(
+            "alice",
+            &unknown_public_group,
+            crate::MediaFileUploadRequest {
+                attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                    source_path: path.to_string_lossy().into_owned(),
+                    expected_size: None,
+                    file_name: "pre-cancelled-unknown.bin".to_owned(),
+                    media_type: "application/octet-stream".to_owned(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: true,
+                blossom_server: None,
+                message_tags: Vec::new(),
+            },
+            unknown_public_control,
+        )
+    })
+    .await
+    .expect_err("pre-cancelled unknown group public upload must fail");
+    runtime.shutdown_and_close().await.unwrap();
+
+    let audit_files = app.audit_log_files().unwrap();
+    assert_eq!(audit_files.len(), 1);
+    let (_raw, rows) = read_attachment_v5_rows(std::path::Path::new(&audit_files[0].path));
+    let upload_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r["event"]["type"] == "attachment_upload_outcome")
+        .collect();
+    assert_eq!(
+        upload_rows.len(),
+        1,
+        "pre-cancelled public file upload must emit 1 cancelled audit row: {upload_rows:#?}"
+    );
+    assert_eq!(upload_rows[0]["event"]["outcome"], "failed");
+    assert_eq!(upload_rows[0]["event"]["failure_category"], "cancelled");
+    assert_eq!(upload_rows[0]["event"]["duration_ms"], 0);
+    assert!(upload_rows[0]["event"].get("endpoint_ref").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_cancelled_upload_media_files_with_client_token_emits_cancelled_audit_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = crate::AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+    let app = crate::MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise().with_device_groups(false),
+    )
+    .with_test_relay_client(relay);
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+    let mut client = boxed(|| app.client("alice")).await.unwrap();
+    let group = boxed(|| client.create_group("pre-cancelled-token-upload", &[]))
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    drop(client);
+
+    let source_path = dir.path().join("pre-cancelled-token.bin");
+    std::fs::write(&source_path, b"pre-cancelled client-token upload payload").unwrap();
+
+    // Cold `MarmotAppRuntime::new(app)` without `reconcile_accounts()` first:
+    // pre-cancelled `upload_media_files_with_client_token` must still emit 1
+    // cancelled audit row, while an unknown group emits 0 rows.
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let unknown_control = Arc::new(crate::MediaFileTransferControl::default());
+    unknown_control.cancel();
+    let unknown_group = GroupId::new(vec![0xee; 32]);
+    let _ = boxed(|| {
+        runtime.upload_media_files_with_client_token(
+            "alice",
+            &unknown_group,
+            crate::MediaFileUploadRequest {
+                attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                    source_path: source_path.to_string_lossy().into_owned(),
+                    expected_size: None,
+                    file_name: "pre-cancelled-token.bin".to_owned(),
+                    media_type: "application/octet-stream".to_owned(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: true,
+                blossom_server: None,
+                message_tags: Vec::new(),
+            },
+            unknown_control,
+            "pre-cancelled-unknown-group".to_owned(),
+        )
+    })
+    .await
+    .expect_err("pre-cancelled unknown group must fail");
+
+    let control = Arc::new(crate::MediaFileTransferControl::default());
+    control.cancel();
+    let err = boxed(|| {
+        runtime.upload_media_files_with_client_token(
+            "alice",
+            &group,
+            crate::MediaFileUploadRequest {
+                attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                    source_path: source_path.to_string_lossy().into_owned(),
+                    expected_size: None,
+                    file_name: "pre-cancelled-token.bin".to_owned(),
+                    media_type: "application/octet-stream".to_owned(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: true,
+                blossom_server: None,
+                message_tags: Vec::new(),
+            },
+            control,
+            "pre-cancelled-token-1".to_owned(),
+        )
+    })
+    .await
+    .expect_err("pre-cancelled upload_media_files_with_client_token must fail with cancellation");
+    assert!(
+        matches!(&err, AppError::InvalidEncryptedMedia(msg) if msg.contains("cancelled")),
+        "unexpected error: {err:?}"
+    );
+    let unknown_public_group = GroupId::new(vec![0xed; 32]);
+    let unknown_public_control = Arc::new(crate::MediaFileTransferControl::default());
+    unknown_public_control.cancel();
+    let _ = boxed(|| {
+        runtime.upload_media_files(
+            "alice",
+            &unknown_public_group,
+            crate::MediaFileUploadRequest {
+                attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                    source_path: source_path.to_string_lossy().into_owned(),
+                    expected_size: None,
+                    file_name: "pre-cancelled-unknown.bin".to_owned(),
+                    media_type: "application/octet-stream".to_owned(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: true,
+                blossom_server: None,
+                message_tags: Vec::new(),
+            },
+            unknown_public_control,
+        )
+    })
+    .await
+    .expect_err("pre-cancelled unknown group public upload must fail");
+    runtime.shutdown_and_close().await.unwrap();
+
+    let audit_files = app.audit_log_files().unwrap();
+    assert_eq!(audit_files.len(), 1);
+    let (_raw, rows) = read_attachment_v5_rows(std::path::Path::new(&audit_files[0].path));
+    let upload_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r["event"]["type"] == "attachment_upload_outcome")
+        .collect();
+    assert_eq!(
+        upload_rows.len(),
+        1,
+        "pre-cancelled upload_media_files_with_client_token on cold runtime must emit 1 cancelled row (and 0 for unknown group): {upload_rows:#?}"
+    );
+    assert_eq!(upload_rows[0]["event"]["outcome"], "failed");
+    assert_eq!(upload_rows[0]["event"]["failure_category"], "cancelled");
+    assert_eq!(upload_rows[0]["event"]["duration_ms"], 0);
+    assert!(upload_rows[0]["event"].get("endpoint_ref").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_during_foreground_put_emits_cancelled_audit_row() {
+    use tokio::io::AsyncReadExt;
+
+    for use_files in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let put_entered = Arc::new(tokio::sync::Notify::new());
+        let put_entered_srv = put_entered.clone();
+        let put_release = Arc::new(tokio::sync::Notify::new());
+        let put_release_srv = put_release.clone();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                put_entered_srv.notify_one();
+                put_release_srv.notified().await;
+                drop(socket);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::AccountHome::open(dir.path());
+        home.create_account("alice").unwrap();
+        let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+        let app = crate::MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            crate::MarmotAppConfig::white_noise()
+                .with_deployment(crate::MarmotDeployment {
+                    new_group_media_endpoints: vec![server_url.clone()],
+                    ..crate::MarmotDeployment::neutral()
+                })
+                .with_allow_loopback_blob_endpoints(true)
+                .with_device_groups(false),
+        )
+        .with_test_relay_client(relay);
+        app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+            .unwrap();
+        let mut client = boxed(|| app.client("alice")).await.unwrap();
+        let group = boxed(|| client.create_group("shutdown-put-audit", &[]))
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        drop(client);
+
+        let runtime = crate::MarmotAppRuntime::new(app.clone());
+        boxed(|| runtime.reconcile_accounts()).await.unwrap();
+        boxed(|| crate::worker_fences::worker_startup_finished(&runtime, "alice"))
+            .await
+            .unwrap();
+
+        let source_path = dir.path().join("shutdown-put.bin");
+        std::fs::write(&source_path, vec![0x42u8; 2048]).unwrap();
+
+        let entered = put_entered.notified();
+        let upload_runtime = runtime.clone();
+        let upload_group = group.clone();
+        let upload_server = server_url.clone();
+        let upload_handle = tokio::spawn(async move {
+            if use_files {
+                let control = Arc::new(crate::MediaFileTransferControl::default());
+                boxed(|| {
+                    upload_runtime.upload_media_files(
+                        "alice",
+                        &upload_group,
+                        crate::MediaFileUploadRequest {
+                            attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                                source_path: source_path.to_string_lossy().into_owned(),
+                                expected_size: None,
+                                file_name: "shutdown-put.bin".to_owned(),
+                                media_type: "application/octet-stream".to_owned(),
+                                dim: None,
+                                thumbhash: None,
+                            }],
+                            caption: None,
+                            send: false,
+                            blossom_server: Some(upload_server),
+                            message_tags: Vec::new(),
+                        },
+                        control,
+                    )
+                })
+                .await
+            } else {
+                boxed(|| {
+                    upload_runtime.upload_media(
+                        "alice",
+                        &upload_group,
+                        crate::MediaUploadRequest {
+                            attachments: vec![crate::MediaUploadAttachmentRequest {
+                                file_name: "shutdown-put.bin".to_owned(),
+                                media_type: "application/octet-stream".to_owned(),
+                                plaintext: vec![0x42; 2048],
+                                dim: None,
+                                thumbhash: None,
+                            }],
+                            caption: None,
+                            send: false,
+                            blossom_server: Some(upload_server),
+                            message_tags: Vec::new(),
+                        },
+                    )
+                })
+                .await
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .expect("foreground PUT reached server");
+        tokio::time::timeout(Duration::from_secs(10), runtime.shutdown())
+            .await
+            .expect("shutdown completes promptly during held PUT");
+        put_release.notify_one();
+        let _ = upload_handle.await;
+        server_task.abort();
+
+        let audit_files = app.audit_log_files().unwrap();
+        assert_eq!(audit_files.len(), 1);
+        let (_raw, rows) = read_attachment_v5_rows(std::path::Path::new(&audit_files[0].path));
+        let upload_rows: Vec<_> = rows
+            .iter()
+            .filter(|r| r["event"]["type"] == "attachment_upload_outcome")
+            .collect();
+        assert_eq!(
+            upload_rows.len(),
+            1,
+            "shutdown during held foreground PUT (use_files={use_files}) must emit 1 cancelled audit row: {upload_rows:#?}"
+        );
+        assert_eq!(upload_rows[0]["event"]["outcome"], "failed");
+        assert_eq!(upload_rows[0]["event"]["failure_category"], "cancelled");
+        assert!(
+            upload_rows[0]["event"].get("endpoint_ref").is_some(),
+            "in-flight PUT shutdown (use_files={use_files}) must record endpoint_ref: {upload_rows:#?}"
+        );
+        assert_ne!(
+            upload_rows[0]["event"]["byte_size_bucket"], "unknown",
+            "in-flight PUT shutdown (use_files={use_files}) must record payload byte_size_bucket: {upload_rows:#?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_trusted_body_under_untrusted_host_audits_integrity_mismatch() {
+    use crate::{AutomaticFetchPolicy, RuntimeNetworkClass};
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trusted_server = format!("http://{}", listener.local_addr().unwrap());
+    let corrupt_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                let _ = crate::media::tests::read_headers(&mut reader).await;
+                let body = b"definitely-wrong-ciphertext-bytes";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig {
+            allow_loopback_blob_endpoints: true,
+            attachment_acquisition_mode: crate::AttachmentAcquisitionMode::NativeAutomatic,
+            deployment: crate::MarmotDeployment {
+                new_group_media_endpoints: vec![trusted_server.clone()],
+                ..crate::MarmotDeployment::neutral()
+            },
+            ..MarmotAppConfig::default()
+        },
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let runtime = app.runtime();
+    let mut client = app.client("alice").await.unwrap();
+    let recorder = app.build_audit_recorder("alice", true);
+    let audit_path = recorder.audit_log_path().expect("v5 audit path");
+    client.audit.swap(recorder);
+
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let now = crate::unix_now_seconds();
+    let (mut reference, _) =
+        crate::media::tests::attachment_worker_fixture(b"corrupt-trusted-audit-payload");
+    // Sender's locator is on another (untrusted) host, while the trusted
+    // server serves 200 with corrupt bytes -> `UntrustedHost { missing_on_trusted: false }`.
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://127.0.0.1:9/{}.bin", reference.ciphertext_sha256),
+    }];
+    seed(&storage, &reference, false);
+    let mut group_proj = projection(&reference);
+    group_proj.encrypted_media.default_blob_endpoints = vec![crate::AppBlobEndpoint {
+        locator_kind: "blossom-v1".into(),
+        base_url: trusted_server.clone(),
+    }];
+    client.state.groups.push(group_proj);
+    cache_epoch_secret(&storage);
+    let net_gen = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", net_gen, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+    runtime
+        .set_automatic_fetch_policy(
+            "alice",
+            AutomaticFetchPolicy {
+                files: storage_sqlite::AutoFetchNetworkRule::Always,
+                host_policy: storage_sqlite::AutoFetchHostPolicy::TrustedServersOnly,
+                ..AutomaticFetchPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    admit_demands(&app_storage, now, true).unwrap();
+
+    let (http, mut completions) = context();
+    let mut admission = Admission {
+        permit: Some(
+            runtime
+                .shared
+                .attachment_transfer
+                .clone()
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+        ..Admission::default()
+    };
+    run_transfer_pass(
+        TransferPass::Scheduled(&client),
+        &runtime.shared,
+        &http,
+        &mut admission,
+    )
+    .unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(10), completions.recv())
+        .await
+        .expect("background acquisition completes")
+        .unwrap();
+    let MediaHttpCompletion::Attachment {
+        job,
+        result,
+        started_at,
+        audit_observation,
+        ..
+    } = done.completion
+    else {
+        panic!("expected attachment completion");
+    };
+    assert!(matches!(
+        result,
+        Err(AttachmentDownloadFailure::UntrustedHost {
+            missing_on_trusted: false,
+            ..
+        })
+    ));
+    complete_acquired_with_audit(
+        &client,
+        &job,
+        result,
+        Some(AttachmentSettlementAudit {
+            sink: client.audit.clone().into(),
+            started_at,
+            observation: audit_observation.as_ref(),
+        }),
+    )
+    .unwrap();
+
+    corrupt_task.abort();
+    runtime.shutdown_and_close().await.unwrap();
+
+    let (_raw, rows) = read_attachment_v5_rows(&audit_path);
+    assert_eq!(rows.len(), 1, "expected 1 download audit row: {rows:#?}");
+    let expected_trusted_ref = marmot_forensics::v5::EndpointRef::from_normalized_url(
+        &crate::media::audit::normalized_blossom_endpoint_url(&trusted_server).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rows[0]["event"]["type"], "attachment_download_outcome");
+    assert_eq!(rows[0]["event"]["outcome"], "blocked");
+    assert_eq!(rows[0]["event"]["failure_category"], "integrity_mismatch");
+    assert_eq!(rows[0]["event"]["http_status_class"], "2xx");
+    assert_eq!(
+        rows[0]["event"]["endpoint_ref"],
+        expected_trusted_ref.as_str()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_put_upload_across_reconnect_emits_failed_audit_row() {
+    use marmot_forensics::ForensicRecorder as _;
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let server_for_task = server.clone();
+    let (put_arrived_tx, put_arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_put_tx, release_put_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        // Attempt 1: read the PUT, hold until reconnect finishes, then return 500.
+        let (mut stream1, _) = listener.accept().await.unwrap();
+        let mut reader1 = tokio::io::BufReader::new(&mut stream1);
+        let headers1 = crate::media::tests::read_headers(&mut reader1).await;
+        let _body1 = crate::media::tests::read_upload_body(&mut reader1, &headers1).await;
+        let _ = put_arrived_tx.send(());
+        let _ = release_put_rx.await;
+        let _ = stream1
+            .write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom",
+            )
+            .await;
+        drop(stream1);
+
+        // Attempt 2 (retry after 500): return 200 with a valid descriptor so the
+        // test completes promptly without burning all retry windows.
+        if let Ok((mut stream2, _)) = listener.accept().await {
+            let mut reader2 = tokio::io::BufReader::new(&mut stream2);
+            let headers2 = crate::media::tests::read_headers(&mut reader2).await;
+            let body2 = crate::media::tests::read_upload_body(&mut reader2, &headers2).await;
+            let sha256 = hex::encode(Sha256::digest(&body2));
+            let descriptor = format!(
+                r#"{{"url":"{server_for_task}/{sha256}","sha256":"{sha256}","size":{}}}"#,
+                body2.len()
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{descriptor}",
+                descriptor.len()
+            );
+            let _ = stream2.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig {
+            allow_loopback_blob_endpoints: true,
+            deployment: crate::MarmotDeployment {
+                new_group_media_endpoints: vec![server.clone()],
+                ..crate::MarmotDeployment::neutral()
+            },
+            ..MarmotAppConfig::default()
+        },
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+
+    let mut client1 = app.client("alice").await.unwrap();
+    let audit_path = client1
+        .audit
+        .audit_log_path()
+        .expect("initial client opens v5 audit log");
+    let group = client1
+        .create_group("held-put-reconnect-4093", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+
+    let (http, _completions) = context_with_audit(&app, client1.audit.clone());
+    let (upload_http, _finish) = client1
+        .prepare_encrypted_media_upload(
+            &group,
+            crate::MediaUploadRequest {
+                attachments: vec![crate::MediaUploadAttachmentRequest {
+                    file_name: "held-reconnect.bin".into(),
+                    media_type: "application/octet-stream".into(),
+                    plaintext: b"held-put-reconnect-audit-payload".to_vec(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: false,
+                blossom_server: Some(server.clone()),
+                message_tags: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let upload_handle = tokio::spawn(
+        upload_http
+            .with_tasks(http.tasks.clone())
+            .with_audit(http.audit.clone())
+            .run(),
+    );
+
+    // Wait until the PUT is actively held on the Blossom server.
+    tokio::time::timeout(Duration::from_secs(10), put_arrived_rx)
+        .await
+        .expect("held PUT must reach the Blossom server")
+        .unwrap();
+
+    // Perform the worker's reconnect swap while the PUT is in flight.
+    http.audit
+        .begin_reconnect(|| client1.close_audit_recording());
+    drop(client1);
+    let client2 = app.client("alice").await.unwrap();
+    assert!(client2.audit.is_enabled());
+    http.audit.finish_reconnect(client2.audit.clone());
+
+    // Release the held PUT with 500; the running upload must still emit its
+    // failed audit row through the worker-owned sink onto `client2`'s log.
+    release_put_tx.send(()).unwrap();
+    let (_uploaded, uploads) = tokio::time::timeout(Duration::from_secs(10), upload_handle)
+        .await
+        .expect("upload completes after reconnect")
+        .unwrap()
+        .unwrap();
+    uploads.release().await;
+    http.tasks.end().await;
+    server_task.abort();
+    drop(client2);
+
+    let (_raw, rows) = read_attachment_v5_rows(&audit_path);
+    let failed_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| {
+            r["event"]["type"] == "attachment_upload_outcome" && r["event"]["outcome"] == "failed"
+        })
+        .collect();
+    assert_eq!(
+        failed_rows.len(),
+        1,
+        "held PUT returning 500 across reconnect must emit exactly 1 failed upload audit row: {rows:#?}"
+    );
+    let expected_ref = marmot_forensics::v5::EndpointRef::from_normalized_url(
+        &crate::media::audit::normalized_blossom_endpoint_url(&server).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(failed_rows[0]["event"]["failure_category"], "server_error");
+    assert_eq!(failed_rows[0]["event"]["http_status_class"], "5xx");
+    assert_eq!(
+        failed_rows[0]["event"]["endpoint_ref"],
+        expected_ref.as_str()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_cancelled_client_token_upload_during_worker_startup_emits_cancelled_audit_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = crate::AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+    let app = crate::MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise().with_device_groups(false),
+    )
+    .with_test_relay_client(relay);
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+    let mut client = boxed(|| app.client("alice")).await.unwrap();
+    let group = boxed(|| client.create_group("startup-gated-cancelled-upload", &[]))
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    drop(client);
+
+    let source_path = dir.path().join("startup-gated.bin");
+    std::fs::write(&source_path, b"startup-gated pre-cancelled upload payload").unwrap();
+
+    // Hold worker startup while the worker is registered in `workers` with
+    // `ready == false` so `media_audit_sink()` must wait for readiness rather
+    // than returning a pre-activation `Disabled` sink.
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+    app.install_local_open_gate(
+        "alice",
+        crate::AccountStartupStage::SessionOpen,
+        reached_tx,
+        proceed_rx,
+    )
+    .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let reconcile_runtime = runtime.clone();
+    let reconcile_task = tokio::spawn(async move { reconcile_runtime.reconcile_accounts().await });
+    tokio::task::spawn_blocking(move || {
+        reached_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("worker startup must reach SessionOpen gate");
+    })
+    .await
+    .unwrap();
+
+    let upload_runtime = runtime.clone();
+    let upload_group = group.clone();
+    let upload_path = source_path.to_string_lossy().into_owned();
+    let upload_task = tokio::spawn(async move {
+        let control = Arc::new(crate::MediaFileTransferControl::default());
+        control.cancel();
+        upload_runtime
+            .upload_media_files_with_client_token(
+                "alice",
+                &upload_group,
+                crate::MediaFileUploadRequest {
+                    attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                        source_path: upload_path,
+                        expected_size: None,
+                        file_name: "startup-gated.bin".to_owned(),
+                        media_type: "application/octet-stream".to_owned(),
+                        dim: None,
+                        thumbhash: None,
+                    }],
+                    caption: None,
+                    send: true,
+                    blossom_server: None,
+                    message_tags: Vec::new(),
+                },
+                control,
+                "startup-gated-token-1".to_owned(),
+            )
+            .await
+    });
+
+    // Release startup; both reconcile and the pre-cancelled upload complete.
+    proceed_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), reconcile_task)
+        .await
+        .expect("reconcile finishes after gate release")
+        .unwrap()
+        .unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(30), upload_task)
+        .await
+        .expect("pre-cancelled upload finishes after startup readiness")
+        .unwrap()
+        .expect_err("pre-cancelled upload must fail");
+    assert!(matches!(&err, AppError::InvalidEncryptedMedia(msg) if msg.contains("cancelled")));
+
+    runtime.shutdown_and_close().await.unwrap();
+
+    let audit_files = app.audit_log_files().unwrap();
+    assert_eq!(audit_files.len(), 1);
+    let (_raw, rows) = read_attachment_v5_rows(std::path::Path::new(&audit_files[0].path));
+    let upload_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r["event"]["type"] == "attachment_upload_outcome")
+        .collect();
+    assert_eq!(
+        upload_rows.len(),
+        1,
+        "pre-cancelled upload during worker startup must emit exactly 1 cancelled row: {rows:#?}"
+    );
+    assert_eq!(upload_rows[0]["event"]["outcome"], "failed");
+    assert_eq!(upload_rows[0]["event"]["failure_category"], "cancelled");
+    assert_eq!(upload_rows[0]["event"]["duration_ms"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_media_http_context_and_client_releases_recorder_despite_held_sink_clone() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = attachment_app(dir.path(), MarmotAppConfig::default());
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+
+    let client = boxed(|| app.client("alice")).await.unwrap();
+    let slot = app.audit_recorder_slot("alice");
+    assert!(
+        slot.lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .is_some(),
+        "live client registers active recorder in audit slot"
+    );
+
+    let (http, _completions) = context_with_audit(&app, client.audit.clone());
+    let held_sink = http.audit.clone();
+    assert!(held_sink.is_accepting_v5());
+
+    // Dropping `MediaHttpContext` calls `self.audit.disable()`, so dropping
+    // `client` releases the last `SharedRecorder` ref even though `held_sink`
+    // is still alive.
+    drop(http);
+    drop(client);
+
+    assert!(
+        !held_sink.is_accepting_v5(),
+        "held sink clone must be disabled once MediaHttpContext drops"
+    );
+    assert!(
+        slot.lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .is_none(),
+        "dropping MediaHttpContext and client must release the underlying recorder even with a held sink clone"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_download_through_pre_reinit_group_id_records_lineage_head() {
+    use cgka_traits::GroupStorage as _;
+    use cgka_traits::{EpochId, GroupReInitLineageEdge, Timestamp};
+    use marmot_forensics::v5::GroupRef;
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            let _ = crate::media::tests::read_headers(&mut reader).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_allow_loopback_blob_endpoints(true)
+            .with_device_groups(false)
+            .with_deployment(crate::MarmotDeployment {
+                new_group_media_endpoints: vec![server.clone()],
+                ..crate::MarmotDeployment::neutral()
+            }),
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+
+    let mut client = boxed(|| app.client("alice")).await.unwrap();
+    let old_group = boxed(|| client.create_group("reinit-predecessor", &[]))
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let head_group = boxed(|| client.create_group("reinit-lineage-head", &[]))
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    app.account_storage("alice")
+        .unwrap()
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: old_group.clone(),
+            successor_group_id: head_group.clone(),
+            old_group_epoch: EpochId(0),
+            new_ciphersuite: 0x0001,
+            authenticated_at: Timestamp(crate::unix_now_seconds()),
+        })
+        .unwrap();
+    client.stitch_reinit_continuity_and_sync().unwrap();
+    assert_eq!(client.resolve_group_id(&old_group).unwrap(), head_group);
+
+    let (mut reference, _) = crate::media::tests::attachment_worker_fixture(b"reinit-dl");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("{server}/{}", reference.ciphertext_sha256),
+    }];
+    drop(client);
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    boxed(|| runtime.reconcile_accounts()).await.unwrap();
+    let _ = boxed(|| runtime.download_media("alice", &old_group, None, reference))
+        .await
+        .expect_err("404 Blossom response must fail interactive download");
+    server_task.abort();
+    runtime.shutdown_and_close().await.unwrap();
+
+    let audit_files = app.audit_log_files().unwrap();
+    assert_eq!(audit_files.len(), 1);
+    let (_raw, rows) = read_attachment_v5_rows(std::path::Path::new(&audit_files[0].path));
+    let dl_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r["event"]["type"] == "attachment_download_outcome")
+        .collect();
+    assert_eq!(
+        dl_rows.len(),
+        1,
+        "download through pre-ReInit group id must emit 1 download outcome row: {rows:#?}"
+    );
+    let expected_head_ref = GroupRef::from_group_id(head_group.as_slice()).unwrap();
+    let old_ref = GroupRef::from_group_id(old_group.as_slice()).unwrap();
+    assert_eq!(
+        dl_rows[0]["group_ref"].as_str(),
+        Some(expected_head_ref.as_str()),
+        "download through pre-ReInit group id must attribute to lineage head, not predecessor"
+    );
+    assert_ne!(dl_rows[0]["group_ref"].as_str(), Some(old_ref.as_str()));
 }

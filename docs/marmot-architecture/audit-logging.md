@@ -31,12 +31,14 @@ their Add built it, with that KeyPackage's lifetime end. The account-scoped `gro
 eligible, selected, omitted by that cap, and unreadable; these are read counts, not durable-write
 claims. A failed group enumeration leaves all four counts unknown.
 
-Account recovery, transport-cursor, subscription-refusal, recovery-runner and pending-commit rows exist only in v5
+Account recovery, transport-cursor, subscription-refusal, recovery-runner, pending-commit, and encrypted-media
+attachment transfer rows exist only in v5
 (see [Account recovery owner rows](#account-recovery-owner-rows-v5-only),
 [`subscription_refused`](#subscription_refused-v5-only),
 [`recovery_runner_paused`](#recovery_runner_paused-v5-only),
-[Recovery runner rows](#recovery-runner-rows-v5-only) and
-[`pending_commit_changed`](#pending_commit_changed-v5-only)); the v4 recorder has been removed.
+[Recovery runner rows](#recovery-runner-rows-v5-only),
+[`pending_commit_changed`](#pending_commit_changed-v5-only), and
+[Attachment transfer rows](#attachment-transfer-rows-v5-only)); the v4 recorder has been removed.
 
 The host can configure a dedicated v5 OTLP `/v1/logs` sender in memory through
 `MarmotAppRuntime::set_audit_otlp_sender(Some(sender))`, or through the additive
@@ -304,8 +306,9 @@ owner (#2660 phase 4). The v5-only recovery kinds are written up under
 [Account recovery owner rows](#account-recovery-owner-rows-v5-only), the v5-only refusal row under
 [`subscription_refused`](#subscription_refused-v5-only), the runner's pause row under
 [`recovery_runner_paused`](#recovery_runner_paused-v5-only), its fetch, race, hold and state-change rows under
-[Recovery runner rows](#recovery-runner-rows-v5-only), and the pending-commit row under
-[`pending_commit_changed`](#pending_commit_changed-v5-only).
+[Recovery runner rows](#recovery-runner-rows-v5-only), the pending-commit row under
+[`pending_commit_changed`](#pending_commit_changed-v5-only), and the Blossom attachment transfer rows under
+[Attachment transfer rows](#attachment-transfer-rows-v5-only).
 
 The authoritative catalogue is the `AuditEventKind` enum together with
 [`audit-log-event.v5.schema.json`](../../crates/marmot-forensics/schema/audit-log-event.v5.schema.json);
@@ -1456,6 +1459,54 @@ A unit or route changed state. Transition-driven: each appears once per change.
 pause stays [`recovery_runner_paused`](#recovery_runner_paused-v5-only); notice rows stay `recovery_need_changed`, and
 the coverage ledger no longer raises any.
 
+### Attachment transfer rows (v5 only)
+
+Privacy-safe forensic outcomes for encrypted-media uploads and downloads against Blossom servers (`marmot-protocol/mdk#4093`).
+All fields are closed enums, coarse byte-size buckets, counts, millisecond durations, or one-way `endpoint_ref` digests
+derived from the normalized Blossom server origin (`scheme://host[:port]`). No raw URLs, blob digests, path shards,
+query tokens, filenames, MIME types, keys, or plaintext cross the v5 seam.
+
+Reconnect and shutdown behavior:
+
+- Up to 1,024 attachment audit rows finishing during an account-worker reconnect are buffered in memory, then written
+  once by the replacement recorder unless audit logging was turned off meanwhile (any opt-out invalidates the reconnect
+  buffer even if logging is later re-enabled).
+- Graceful `shutdown` also flushes any buffered rows while storage and root ownership remain open.
+- Terminal `shutdown_and_close` never waits for them (close-first), so rows still buffered when storage closes are
+  dropped.
+
+#### `attachment_upload_outcome` (v5 only)
+
+Emitted **one row per Blossom server attempt** (so server failover, bounded retry passes, and best-effort foreground or
+detached deployment mirror PUTs each record their own per-server outcome), plus one row for any pre-upload
+staging/encryption/auth/cancellation failure or post-upload verification/binding failure. Pre-start cancellations carry
+no `endpoint_ref` and `duration_ms = 0`.
+
+| Field | Meaning |
+| --- | --- |
+| `endpoint_ref` | Optional one-way `EndpointRef` of the selected Blossom server origin (`scheme://host[:port]`, no path). Always absent at `stage = "encrypt"` and for pre-start cancellations. |
+| `stage` | `encrypt`, `auth`, `http`, or `verify`. |
+| `outcome` | `succeeded` or `failed`. |
+| `failure_category` | Present if and only if `outcome = "failed"`. Closed vocabulary (`validation`, `crypto`, `staging`, `storage_full`, `local_io`, `policy_blocked`, `auth_signing`, `dns`, `connect`, `timeout`, `rate_limited`, `client_rejected`, `server_error`, `redirect`, `invalid_response`, `integrity_mismatch`, `stale_epoch`, `cancelled`, `other`). `storage_full` indicates measured disk/capacity exhaustion, `local_io` indicates a failed capacity probe or local file read/seek I/O error, and `integrity_mismatch` indicates a verified digest/AEAD mismatch. |
+| `http_status_class` | Optional coarse HTTP status class (`1xx`..=`5xx`). Only permitted at `http` or `verify`; `succeeded` permits only `2xx` when present. |
+| `byte_size_bucket` | Coarse payload size bucket (`unknown`, `under_64_kib`, `from_64_to_256_kib`, `from_256_kib_to_1_mib`, `from_1_to_4_mib`, `from_4_to_16_mib`, `from_16_to_64_mib`, `over_64_mib`). |
+| `duration_ms` | Milliseconds elapsed for the attempt or failed stage. |
+
+#### `attachment_download_outcome` (v5 only)
+
+Emitted **one row per settled download or background acquisition attempt** (not per candidate locator hop or redirect),
+once the worker commits the attempt's durable disposition (or returns an interactive download result). Lost-lease or
+superseded background attempts emit no row.
+
+| Field | Meaning |
+| --- | --- |
+| `endpoint_ref` | Optional one-way `EndpointRef` of the selected Blossom server origin (`scheme://host[:port]`, no path). Redirects do not overwrite the selected server origin, so uploads and downloads against the same Blossom server hash to the identical `endpoint_ref` without leaking blob digests or CDN path shards. Omitted when an aggregate failure spans multiple distinct endpoints without a single deciding server. |
+| `outcome` | `completed`, `retryable_failure` (scheduled/requeued for automatic retry, waiting on a trusted-copy check, or a retry-eligible interactive failure), `terminal_failure`, or `blocked` (parked by capacity, size policy, trusted-host policy, or permission pause, or refused by policy interactively). |
+| `failure_category` | Absent when `outcome = "completed"`; required for all other outcomes (same closed vocabulary as `attachment_upload_outcome`). |
+| `http_status_class` | Optional coarse HTTP status class (`1xx`..=`5xx`) paired with the selected attempt's deciding cause (cleared before in-place retries and redirect hops, and omitted when an aggregate failure spans incompatible status classes). `completed` permits only `2xx` when present. |
+| `retry_count` | Prior persisted `attempts` before this claim (`claimed_attempt - 1`, captured before settlement can refund the current attempt; `storage_blocked` parks and delayed trusted-copy `untrusted_host_blocked` waits refund `attempts`, whereas ordinary in-flight `permission_paused` interruptions intentionally retain `attempts` for retry backoff while refunding `acquisition_attempts`; `0` for interactive downloads and pre-claim admission/validation/permission-park rows). |
+| `duration_ms` | Milliseconds elapsed for the settled attempt. |
+
 ### `auto_commit_decision`
 
 Emitted after `LowestIndexAutoCommitter::decide` returns a decision for a queued proposal.
@@ -1638,6 +1689,12 @@ metadata keys for indexing.
 | `SubscriptionRefusalCategory` | `duplicate`, `pow`, `blocked`, `rate_limited`, `invalid`, `error`, `unsupported`, `auth_required`, `restricted`, `unclassified` |
 | `SubscriptionRefusalOutcome` | `pending`, `dropped` |
 | `PendingCommitChange` | `stuck`, `read_back_confirmed`, `echo_confirmed`, `given_up` |
+| `AttachmentUploadStage` | `encrypt`, `auth`, `http`, `verify` |
+| `AttachmentUploadStatus` | `succeeded`, `failed` |
+| `AttachmentDownloadStatus` | `completed`, `retryable_failure`, `terminal_failure`, `blocked` |
+| `AttachmentFailureCategory` | `validation`, `crypto`, `staging`, `storage_full`, `local_io`, `policy_blocked`, `auth_signing`, `dns`, `connect`, `timeout`, `rate_limited`, `client_rejected`, `server_error`, `redirect`, `invalid_response`, `integrity_mismatch`, `stale_epoch`, `cancelled`, `other` |
+| `HttpStatusClass` | `1xx`, `2xx`, `3xx`, `4xx`, `5xx` |
+| `AttachmentByteSizeBucket` | `unknown`, `under_64_kib`, `from_64_to_256_kib`, `from_256_kib_to_1_mib`, `from_1_to_4_mib`, `from_4_to_16_mib`, `from_16_to_64_mib`, `over_64_mib` |
 
 ## Delivery and tracker path
 
@@ -1886,6 +1943,7 @@ let server-side tooling collate multiple devices into group-level analytics.
 | Did a relay refuse this account's inbox or group subscriptions, and why? | `subscription_refused`: per relay and route kind, the refusal category, whether the relay client kept or dropped the REQ, and how often. |
 | Why did messages arrive late although the device was online? | `recovery_runner_held`: when a group's live frames were held back, how many, how old, and which relays still owed the group history and how long each was cooling. |
 | Did the recovery runner hit the account's hourly cap? | `recovery_runner_paused`: the cap, the hour's usage, how long the pause lasts, and process totals of pauses and late findings. |
+| Why did encrypted-media attachment uploads or downloads fail, retry, or park against Blossom servers? | `attachment_upload_outcome` (one row per server attempt plus pre/post-upload stage failures: hashed Blossom origin `endpoint_ref`, `stage`, `outcome`, `failure_category`, coarse `http_status_class`, `byte_size_bucket`, `duration_ms`) and `attachment_download_outcome` (one row per settled acquisition or interactive download: `endpoint_ref`, `outcome`, `failure_category`, `http_status_class`, `retry_count`, `duration_ms`). |
 | Can a dashboard correlate the same member across client files? | `group_state_changed.actor_member_ref` and `subject_member_ref` are stable 16-byte hashes of member identity bytes. A producing engine's optional `source_context.local_member_ref` uses that same member-ref domain so a removal/leave subject can be joined to the producer. Absence is not a removal. This is not a membership interval or a receiver-side classification. |
 
 Intentional non-goals / limits:

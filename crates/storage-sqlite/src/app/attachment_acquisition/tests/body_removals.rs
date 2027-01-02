@@ -301,7 +301,11 @@ fn removal_waits_for_settlement() {
         if retain {
             assert_completion(&app, &job, 12, 10000, AttachmentPublishResult::Published);
         } else {
-            assert!(app.fail_attachment_acquisition(&job, None).unwrap());
+            assert!(
+                app.fail_attachment_acquisition(&job, None)
+                    .unwrap()
+                    .applied()
+            );
         }
     }
     let page = app.attachment_removals(Some(&cursor), 256).unwrap();

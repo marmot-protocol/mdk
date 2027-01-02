@@ -931,3 +931,137 @@ fn sibling_recovery_phase2_trigger_and_reasons_round_trip() {
         assert_round_trip(&row);
     }
 }
+
+#[test]
+fn attachment_upload_and_download_outcomes_round_trip_and_enforce_contract() {
+    let schema = validator();
+    let endpoint_ref =
+        marmot_forensics::v5::EndpointRef::from_normalized_url("https://blossom.example/").unwrap();
+    let group_ref = json!("1e50a718a6a13c6bac32359e1bdadfacb0a3e41845081b0dfdeb197bfb648b10");
+
+    let valid_upload_success = json!({
+        "type": "attachment_upload_outcome",
+        "endpoint_ref": endpoint_ref.as_str(),
+        "stage": "verify",
+        "outcome": "succeeded",
+        "http_status_class": "2xx",
+        "byte_size_bucket": "from_64_to_256_kib",
+        "duration_ms": 120
+    });
+    let valid_upload_encrypt_fail = json!({
+        "type": "attachment_upload_outcome",
+        "stage": "encrypt",
+        "outcome": "failed",
+        "failure_category": "crypto",
+        "byte_size_bucket": "under_64_kib",
+        "duration_ms": 4
+    });
+    let valid_download_complete = json!({
+        "type": "attachment_download_outcome",
+        "endpoint_ref": endpoint_ref.as_str(),
+        "outcome": "completed",
+        "http_status_class": "2xx",
+        "retry_count": 0,
+        "duration_ms": 88
+    });
+    let valid_download_retained = json!({
+        "type": "attachment_download_outcome",
+        "outcome": "completed",
+        "retry_count": 0,
+        "duration_ms": 2
+    });
+    let valid_download_fail = json!({
+        "type": "attachment_download_outcome",
+        "endpoint_ref": endpoint_ref.as_str(),
+        "outcome": "terminal_failure",
+        "failure_category": "integrity_mismatch",
+        "http_status_class": "2xx",
+        "retry_count": 1,
+        "duration_ms": 310
+    });
+
+    for event in [
+        valid_upload_success,
+        valid_upload_encrypt_fail,
+        valid_download_complete,
+        valid_download_retained,
+        valid_download_fail,
+    ] {
+        let mut row = fixture("recording_started");
+        row["group_ref"] = group_ref.clone();
+        row["event"] = event;
+        assert!(schema.is_valid(&row), "schema rejected valid row: {row}");
+        assert_round_trip(&row);
+    }
+
+    // Raw URLs, unprotected endpoint_url aliases, and inconsistent combinations
+    // must be rejected.
+    let invalid_cases = [
+        json!({
+            "type": "attachment_upload_outcome",
+            "endpoint_url": "https://blossom.example/",
+            "stage": "http",
+            "outcome": "failed",
+            "failure_category": "server_error",
+            "http_status_class": "5xx",
+            "byte_size_bucket": "under_64_kib",
+            "duration_ms": 10
+        }),
+        json!({
+            "type": "attachment_upload_outcome",
+            "endpoint_ref": "https://blossom.example/",
+            "stage": "http",
+            "outcome": "failed",
+            "failure_category": "server_error",
+            "http_status_class": "5xx",
+            "byte_size_bucket": "under_64_kib",
+            "duration_ms": 10
+        }),
+        json!({
+            "type": "attachment_upload_outcome",
+            "endpoint_ref": endpoint_ref.as_str(),
+            "stage": "verify",
+            "outcome": "succeeded",
+            "failure_category": "other",
+            "http_status_class": "2xx",
+            "byte_size_bucket": "under_64_kib",
+            "duration_ms": 10
+        }),
+        json!({
+            "type": "attachment_upload_outcome",
+            "endpoint_ref": endpoint_ref.as_str(),
+            "stage": "auth",
+            "outcome": "failed",
+            "failure_category": "auth_signing",
+            "http_status_class": "4xx",
+            "byte_size_bucket": "under_64_kib",
+            "duration_ms": 10
+        }),
+        json!({
+            "type": "attachment_download_outcome",
+            "endpoint_ref": endpoint_ref.as_str(),
+            "outcome": "completed",
+            "failure_category": "timeout",
+            "retry_count": 0,
+            "duration_ms": 10
+        }),
+        json!({
+            "type": "attachment_download_outcome",
+            "endpoint_ref": endpoint_ref.as_str(),
+            "outcome": "completed",
+            "http_status_class": "5xx",
+            "retry_count": 0,
+            "duration_ms": 10
+        }),
+    ];
+
+    for event in invalid_cases {
+        let mut row = fixture("recording_started");
+        row["group_ref"] = group_ref.clone();
+        row["event"] = event;
+        assert!(
+            decode(&row).is_err(),
+            "decoder must reject invalid row: {row}"
+        );
+    }
+}

@@ -357,7 +357,11 @@ fn attachment_jobs_and_bytes_survive_encrypted_reopen_and_fence_old_leases() {
     );
     let new = claim(&app, &r, 20, 30);
     assert_completion(&app, &old, 21, 10000, AttachmentPublishResult::Superseded);
-    assert!(!app.fail_attachment_acquisition(&old, Some(99)).unwrap());
+    assert!(
+        !app.fail_attachment_acquisition(&old, Some(99))
+            .unwrap()
+            .applied()
+    );
     assert_completion(&app, &new, 21, 10000, AttachmentPublishResult::Published);
     store.close().unwrap();
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
@@ -546,7 +550,11 @@ fn attachment_retry_deadlines_capacity_integrity_and_transaction_rollback() {
         app.retained_attachment_byte_count().unwrap(),
         BODY.len() as u64
     );
-    assert!(app.fail_attachment_acquisition(&job, Some(50)).unwrap());
+    assert!(
+        app.fail_attachment_acquisition(&job, Some(50))
+            .unwrap()
+            .applied()
+    );
     assert_eq!(request(&app, "two"), two);
     assert!(app.due_attachment_acquisitions(49, 64).unwrap().is_empty());
     assert_eq!(
@@ -1008,7 +1016,11 @@ fn attachment_policy_park_resumes_on_readmission_but_terminal_failure_does_not()
         vec![reference.clone()]
     );
     let job = claim(&app, &reference, 11, 20);
-    assert!(app.fail_attachment_acquisition(&job, None).unwrap());
+    assert!(
+        app.fail_attachment_acquisition(&job, None)
+            .unwrap()
+            .applied()
+    );
     assert_eq!(request(&app, "one"), reference);
     assert!(app.due_attachment_acquisitions(11, 64).unwrap().is_empty());
     assert_eq!(
@@ -1634,7 +1646,9 @@ fn cap_increase_readmits_size_failures_but_not_integrity_or_cancelled_work() {
         let asset = request(&app, m);
         let job = claim(&app, &asset, 12, 100);
         match m {
-            "size" => app.block_attachment_size_policy(&job, 64, 13).unwrap(),
+            "size" => {
+                app.block_attachment_size_policy(&job, 64, 13).unwrap();
+            }
             "integrity" => {
                 app.fail_attachment_acquisition(&job, None).unwrap();
             }
@@ -2194,6 +2208,7 @@ fn automatic_retry_budget_also_bounds_failures_before_networking() {
         assert!(
             app.fail_attachment_acquisition(&job, Some(now + 1))
                 .unwrap()
+                .applied()
         );
         assert_eq!(request(&app, "one"), asset);
     }
@@ -2218,6 +2233,7 @@ fn automatic_permission_flaps_preserve_partial_and_do_not_spend_claim_budget() {
         assert!(
             app.fail_attachment_acquisition(&job, Some(now + 20))
                 .unwrap()
+                .applied()
         );
         assert_eq!(partial_usage(&store), 6);
         assert_eq!(
@@ -2312,6 +2328,7 @@ fn native_attachment_retry_and_retention_failures_do_not_acquire_host_limits() {
         assert!(
             app.fail_attachment_acquisition(&job, Some(now + 1))
                 .unwrap()
+                .applied()
         );
         assert_transfer(&app, "one", true, AttachmentTransferState::RetryScheduled);
     }
@@ -2354,7 +2371,11 @@ fn attachment_preparation_deferral_backs_off_then_fails_until_explicit_retry() {
         now = status().due.unwrap();
     }
     let job = claim(&app, &asset, now, now + 100);
-    assert!(app.fail_attachment_acquisition(&job, Some(now)).unwrap());
+    assert!(
+        app.fail_attachment_acquisition(&job, Some(now))
+            .unwrap()
+            .applied()
+    );
     assert!(!app.defer_attachment_preparation(&asset, now).unwrap());
     assert_eq!(status().due, Some(now + 15));
 }
@@ -2452,7 +2473,11 @@ fn attachment_terminal_failure_clears_permission_pause() {
             app.pause_automatic_attachments(13).unwrap();
             // Cover hard failure and the exhausted-budget terminal arm.
             let retry = (opted_in && exhausted).then_some(30);
-            assert!(app.fail_attachment_acquisition(&job, retry).unwrap());
+            assert!(
+                app.fail_attachment_acquisition(&job, retry)
+                    .unwrap()
+                    .applied()
+            );
             let paused: bool = scalar(
                 &store,
                 "SELECT permission_paused FROM attachment_acquisition",
@@ -2513,7 +2538,12 @@ fn column(store: &SqliteAccountStorage, asset: &AttachmentAssetRef, name: &str) 
     )
 }
 fn park(store: &SqliteAppStorage, job: &AttachmentAcquisition, headroom: u64, now: u64) {
-    assert!(store.block_attachment_storage(job, headroom, now).unwrap());
+    assert!(
+        store
+            .block_attachment_storage(job, headroom, now)
+            .unwrap()
+            .applied()
+    );
 }
 fn due(store: &SqliteAppStorage, asset: &AttachmentAssetRef) -> Option<u64> {
     acquisition_status(store, asset).due
@@ -2557,7 +2587,9 @@ fn storage_block_parks_until_space_or_retry_and_keeps_checkpoints() {
     checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap();
     park(&app, &job, 8192, 12);
     assert!(
-        !app.block_attachment_storage(&job, 8192, 12).unwrap(),
+        !app.block_attachment_storage(&job, 8192, 12)
+            .unwrap()
+            .applied(),
         "only the live attempt parks"
     );
     assert_transfer(&app, "disk", true, AttachmentTransferState::StorageBlocked);
@@ -2568,7 +2600,11 @@ fn storage_block_parks_until_space_or_retry_and_keeps_checkpoints() {
     let cancelled = request(&app, "cancel");
     let cancelled_job = claim(&app, &cancelled, 12, 100);
     app.cancel_attachment_acquisition(&cancelled).unwrap();
-    assert!(!app.block_attachment_storage(&cancelled_job, 1, 12).unwrap());
+    assert!(
+        !app.block_attachment_storage(&cancelled_job, 1, 12)
+            .unwrap()
+            .applied()
+    );
     let sized = request(&app, "size");
     let sized_job = claim(&app, &sized, 12, 100);
     app.block_attachment_size_policy(&sized_job, 64, 13)
@@ -2855,6 +2891,7 @@ fn repeated_parks_record_their_own_need_and_back_off() {
         assert!(
             app.block_attachment_storage(&job, target * mib, now)
                 .unwrap()
+                .applied()
         );
         assert_eq!(parked_headroom(&store, &asset), Some((target * mib) as i64));
         assert_eq!(readmit(&app, now, 0, fits(target * mib) - 1, true), 0);
@@ -2869,7 +2906,11 @@ fn repeated_parks_record_their_own_need_and_back_off() {
         "readmissions are spaced by the park streak, at most one an hour once it saturates"
     );
     let job = claim(&app, &asset, now, now + 100);
-    assert!(app.block_attachment_storage(&job, 7 * mib, now).unwrap());
+    assert!(
+        app.block_attachment_storage(&job, 7 * mib, now)
+            .unwrap()
+            .applied()
+    );
     assert!(app.retry_attachment_acquisition(&asset, now + 1).unwrap());
     assert_eq!(column(&store, &asset, "storage_park_count"), Some(0));
 }
@@ -2947,7 +2988,11 @@ fn storage_park_streak_counts_only_storage_owned_parks() {
     for now in [12, 13] {
         let job = claim(&app, &asset, now, now + 100);
         assert_eq!(column(&store, &asset, "attempts"), Some(1));
-        assert!(app.block_attachment_storage(&job, 8192, now).unwrap());
+        assert!(
+            app.block_attachment_storage(&job, 8192, now)
+                .unwrap()
+                .applied()
+        );
         assert_eq!(
             column(&store, &asset, "attempts"),
             Some(0),
@@ -2959,7 +3004,11 @@ fn storage_park_streak_counts_only_storage_owned_parks() {
     assert_eq!(column(&store, &asset, "storage_park_count"), Some(2));
     let job = claim(&app, &asset, 14, 100);
     app.pause_automatic_attachments(14).unwrap();
-    assert!(app.block_attachment_storage(&job, 1 << 20, 14).unwrap());
+    assert!(
+        app.block_attachment_storage(&job, 1 << 20, 14)
+            .unwrap()
+            .applied()
+    );
     assert_eq!(column(&store, &asset, "storage_park_count"), Some(2));
     assert_eq!(column(&store, &asset, "attempts"), Some(0));
     assert_eq!(app.resume_permitted_attachments(15, [true; 4]).unwrap(), 1);
@@ -3140,7 +3189,8 @@ fn storage_park_needs_no_new_page_after_a_full_publication() {
     ));
     assert!(
         app.block_attachment_storage(&job, 4 * body.len() as u64, 13)
-            .unwrap(),
+            .unwrap()
+            .applied(),
         "the park write fits without a new page"
     );
     assert_transfer(&app, "full", true, AttachmentTransferState::StorageBlocked);
@@ -3691,17 +3741,29 @@ fn attachment_work_schedule_names_the_earliest_timed_candidate() {
     );
     let job = claim(&app, &one, 11, 100);
     assert_eq!(next(true), Some(100), "the lease end");
-    assert!(app.fail_attachment_acquisition(&job, Some(50)).unwrap());
+    assert!(
+        app.fail_attachment_acquisition(&job, Some(50))
+            .unwrap()
+            .applied()
+    );
     assert_eq!(next(true), Some(50), "the retry");
     seed(&store, "two");
     let two = request(&app, "two");
     assert_eq!(next(true), Some(11), "new request before retry");
     let other = claim(&app, &two, 12, 100);
     assert_eq!(next(true), Some(50), "retry before later lease");
-    assert!(app.fail_attachment_acquisition(&other, Some(40)).unwrap());
+    assert!(
+        app.fail_attachment_acquisition(&other, Some(40))
+            .unwrap()
+            .applied()
+    );
     assert_eq!(next(true), Some(40), "second job retries first");
     let other = claim(&app, &two, 40, 100);
-    assert!(app.fail_attachment_acquisition(&other, Some(75)).unwrap());
+    assert!(
+        app.fail_attachment_acquisition(&other, Some(75))
+            .unwrap()
+            .applied()
+    );
     assert_eq!(next(true), Some(50), "first job retries first");
     let job = claim(&app, &one, 50, 100);
     app.complete_attachment_acquisition(&job, BODY, 50, 10000)
@@ -3712,4 +3774,41 @@ fn attachment_work_schedule_names_the_earliest_timed_candidate() {
         .unwrap();
     assert_eq!(next(true), None, "published");
     assert!(!app.attachment_work_schedule(true).unwrap().polling);
+}
+
+/// `fail_attachment_acquisition` runs its `UPDATE ... RETURNING state` inside
+/// an explicit transaction so a commit-time failure (such as a deferred
+/// constraint or I/O failure) surfaces as `Err` instead of being swallowed by
+/// `rusqlite::Rows::drop` while the update silently rolls back.
+#[test]
+fn fail_attachment_acquisition_surfaces_commit_failure() {
+    let (store, app, asset) = requested("commit-fail");
+    let job = claim(&app, &asset, 12, 100);
+    sql(
+        &store,
+        "CREATE TABLE fail_commit_parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE fail_commit_child (
+             parent_id INTEGER NOT NULL REFERENCES fail_commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+         );
+         CREATE TRIGGER fail_attachment_commit AFTER UPDATE ON attachment_acquisition
+         BEGIN
+             INSERT INTO fail_commit_child (parent_id) VALUES (7);
+         END;",
+    );
+    let err = app
+        .fail_attachment_acquisition(&job, Some(50))
+        .expect_err("commit-time failure must not silently return Ok(settlement)");
+    assert!(
+        matches!(err, StorageError::Backend(_)),
+        "expected fatal backend error on commit failure, got {err:?}",
+    );
+    let state: u8 = scalar(
+        &store,
+        "SELECT state FROM attachment_acquisition WHERE token=?1",
+        [&asset.token],
+    );
+    assert_eq!(
+        state, 1,
+        "rolled-back failure must leave the lease in flight"
+    );
 }

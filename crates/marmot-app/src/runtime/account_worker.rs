@@ -102,6 +102,11 @@ pub(crate) struct ManagedAccountWorker {
     /// shutdown cancels and drains them even if the worker panics or is
     /// aborted at the shutdown timeout (mdk#3801).
     pub(crate) tasks: WorkerTaskScope,
+    /// Worker-owned v5 media audit sink shared with the worker's
+    /// `MediaHttpContext` so pre-start cancelled runtime calls can record
+    /// without blocking across reconnects, while tying sink lifetime 1:1 to
+    /// the worker entry.
+    pub(crate) media_audit: crate::media::audit::MediaAuditSink,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -417,6 +422,8 @@ pub(crate) struct AccountWorkerRuntime {
     /// Shared task scope owned alongside the managed handle so forced shutdown
     /// can still cancel and drain detached worker tasks (mdk#3801).
     pub(crate) tasks: WorkerTaskScope,
+    /// Worker-owned media audit sink shared with [`ManagedAccountWorker`].
+    pub(crate) media_audit: crate::media::audit::MediaAuditSink,
 }
 
 const _: () = assert!(std::mem::size_of::<QueuedCommand>() <= 40);
@@ -634,9 +641,124 @@ enum WorkerStop<'a> {
     Alone(Result<(), oneshot::error::RecvError>),
 }
 
+/// Flush or discard buffered reconnect media audit rows when shutdown interrupts
+/// a worker reopen, keeping `storage_lifecycle` admission strictly outside
+/// `close_audit_recording()`'s recorder-slot lock.
+fn finish_interrupted_reconnect_audit(
+    app: &MarmotApp,
+    reopened: &mut AppClient,
+    media_audit: &crate::media::audit::MediaAuditSink,
+    reopen_opt_out_gen: u64,
+    graceful_finish: bool,
+) {
+    let flush_lease = app.begin_storage_open_for_audit_flush();
+    if flush_lease.is_ok() && app.audit_consent_valid_for_generation(reopen_opt_out_gen) {
+        media_audit.finish_reconnect(reopened.audit.clone());
+        if graceful_finish {
+            reopened.finish_audit_recording();
+            drop(flush_lease);
+        } else {
+            // Close the underlying JSONL handle while holding `flush_lease`,
+            // then drop the lease before taking `audit_recorder_slot` inside
+            // `close_audit_recording()`.
+            reopened
+                .audit
+                .swap(Box::new(marmot_forensics::NoopRecorder));
+            drop(flush_lease);
+            reopened.close_audit_recording();
+            media_audit.disable();
+        }
+    } else {
+        drop(flush_lease);
+        reopened.close_audit_recording();
+        media_audit.disable();
+    }
+}
+
+/// Flush media audit rows buffered while the worker was reconnecting when
+/// shutdown interrupts reconnect before a replacement client opens.
+///
+/// Acquires the account's recorder slot BEFORE storage admission (matching
+/// `open_account`'s lock order), verifies persisted audit settings and the
+/// captured consent generation, and holds `storage_lifecycle` admission across
+/// the file open/append/close so `close_storage` cannot release
+/// `root_runtime_lease` while this writer is open — failing closed immediately
+/// once storage closure has begun.
+fn flush_pending_media_audit_on_shutdown(
+    app: &MarmotApp,
+    account_label: &str,
+    account_id_hex: &str,
+    pending: crate::media::audit::PendingMediaAuditFlush,
+    explicit_shutdown: bool,
+) {
+    use marmot_forensics::ForensicRecorder as _;
+    if pending.records.is_empty()
+        || !app.audit_consent_valid_for_generation(pending.consent_generation)
+    {
+        return;
+    }
+    let slot = app.audit_recorder_slot(account_label);
+    let registration = slot.lock().unwrap_or_else(|p| p.into_inner());
+    // Re-check persisted settings before taking `storage_lifecycle.read()`: a
+    // cold `shared_storage()` open takes `storage_lifecycle.read()` itself and
+    // nested reads deadlock with a queued `close_storage` writer. Fails closed
+    // once storage has closed.
+    let persisted_enabled = match app.audit_log_settings() {
+        Ok(settings) => settings.enabled,
+        Err(_) => return,
+    };
+    if !persisted_enabled || !app.audit_consent_valid_for_generation(pending.consent_generation) {
+        return;
+    }
+    let Ok(_storage_admission) = app.begin_storage_open_for_audit_flush() else {
+        return;
+    };
+    if !app.audit_consent_valid_for_generation(pending.consent_generation) {
+        return;
+    }
+    if let Some(active) = registration.as_ref().and_then(|weak| weak.upgrade()) {
+        if active.records_v5() {
+            for record in pending.records {
+                active.record(record);
+            }
+        }
+        return;
+    }
+    if !app.account_dir(account_label).exists() {
+        return;
+    }
+    let Some(account_id) = hex::decode(account_id_hex)
+        .ok()
+        .filter(|bytes| !bytes.is_empty())
+        .map(cgka_traits::MemberId::new)
+        .or_else(|| app.member_id(account_label).ok())
+    else {
+        return;
+    };
+    let Some(recorder) = app.open_audit_recorder(account_label, &account_id) else {
+        return;
+    };
+    if !recorder.records_v5() {
+        return;
+    }
+    for record in pending.records {
+        recorder.record(record);
+    }
+    if explicit_shutdown {
+        recorder
+            .finish_v5_recording(marmot_forensics::v5::RecordingStopReason::CleanRuntimeShutdown);
+    }
+    drop(recorder);
+}
+
 /// Stop what runs beside the worker's writer. Push triggers are cancelled
-/// first, so none fires while the rest is waited for. What the Welcome waves
-/// and fanout tails settle is recorded before the audit closes.
+/// first, so none fires while the rest is waited for. What the Welcome waves,
+/// fanout tails, and already-started media storage settlements finish is
+/// recorded before the audit closes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker teardown coordinates stop reason, client, event publisher, and each background runner scope"
+)]
 async fn stop_worker(
     stop: WorkerStop<'_>,
     client: &mut AppClient,
@@ -645,6 +767,7 @@ async fn stop_worker(
     welcome_runs: &mut welcome_runs::WelcomeRuns,
     fanout_tail_runs: &mut fanout_tails::FanoutTailRuns,
     recovery_runner: &mut Option<SpawnedRunner>,
+    media_http_tasks: &WorkerTaskScope,
 ) {
     push_trigger_runs.cancel();
     match &stop {
@@ -665,6 +788,10 @@ async fn stop_worker(
         }
     }
     fanout_tail_runs.cancel_and_join(Some(client)).await;
+    // Keep the audit recorder open until any already-started attachment
+    // storage publication or retained-copy reuse task settles and records its
+    // durable outcome.
+    media_http_tasks.end().await;
     // Leaving the loop, announce what the stop settled.
     publish.welcome_deliveries(client);
     if let WorkerStop::Unlinked(unlinked) = stop {
@@ -699,6 +826,7 @@ async fn run_app_runtime_account_worker(
         read_state,
         relay_checks: relay_check_state,
         tasks: worker_tasks,
+        media_audit,
     } = runtime;
     let publish = WorkerEvents::new(&events, &account_id_hex, &account_label);
     let mut lifecycle_shutdown = lifecycle.subscribe_shutdown();
@@ -836,6 +964,25 @@ async fn run_app_runtime_account_worker(
     )
     .then(|| shared.setup_publications.take(&account_label))
     .flatten();
+    // Activate the worker-owned media audit sink and construct
+    // `MediaHttpContext` BEFORE publishing readiness so any caller waiting on
+    // worker readiness immediately observes the active sink, and any early
+    // exit (including during setup KeyPackage publish) drops `MediaHttpContext`
+    // and disables the sink.
+    media_audit.sync_active(client.audit.clone());
+    let (media_http_tx, mut media_http_rx) = mpsc::unbounded_channel();
+    let media_http = MediaHttpContext {
+        product: shared.observer.product().clone(),
+        tx: media_http_tx,
+        permits: Arc::new(Semaphore::new(MEDIA_HTTP_IN_FLIGHT_LIMIT)),
+        prepared_group_image_uploads,
+        history_blobs: HistoryBlobFlights::default(),
+        pending_confirm_rejoins: Mutex::new(VecDeque::new()),
+        pending_accept_external_tree_invites: Mutex::new(VecDeque::new()),
+        backup_background_conditions: shared.backup_background_conditions.clone(),
+        tasks: worker_tasks.clone(),
+        audit: media_audit,
+    };
     if let Some(ready) = ready.take() {
         shared.observer.performance().record(
             AppPerformanceOperation::AccountWorkerReadiness,
@@ -890,18 +1037,6 @@ async fn run_app_runtime_account_worker(
         Err(error) => Some(Err(error)),
     };
 
-    let (media_http_tx, mut media_http_rx) = mpsc::unbounded_channel();
-    let media_http = MediaHttpContext {
-        product: shared.observer.product().clone(),
-        tx: media_http_tx,
-        permits: Arc::new(Semaphore::new(MEDIA_HTTP_IN_FLIGHT_LIMIT)),
-        prepared_group_image_uploads,
-        history_blobs: HistoryBlobFlights::default(),
-        pending_confirm_rejoins: Mutex::new(VecDeque::new()),
-        pending_accept_external_tree_invites: Mutex::new(VecDeque::new()),
-        backup_background_conditions: shared.backup_background_conditions.clone(),
-        tasks: worker_tasks.clone(),
-    };
     // Keep recovery preparation behind the sweep. Interactive work needs
     // only account authority, live transport and its target chat.
     let mut startup_activation = None;
@@ -939,6 +1074,7 @@ async fn run_app_runtime_account_worker(
         StartupHydrationOutcome::Completed => {}
         StartupHydrationOutcome::DeviceUnlinked => {
             stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
+            media_http.tasks.end().await;
             stop_unlinked_worker(&mut client, unlinked).await;
             return;
         }
@@ -949,6 +1085,7 @@ async fn run_app_runtime_account_worker(
                 lifecycle.welcome_wave_deadline(),
             )
             .await;
+            media_http.tasks.end().await;
             if explicit {
                 client.finish_audit_recording();
             }
@@ -960,6 +1097,7 @@ async fn run_app_runtime_account_worker(
     client.follow_device_group_removal().await;
     if client.device_unlinked() {
         stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
+        media_http.tasks.end().await;
         stop_unlinked_worker(&mut client, unlinked).await;
         return;
     }
@@ -1084,6 +1222,7 @@ async fn run_app_runtime_account_worker(
             lifecycle.welcome_wave_deadline(),
         )
         .await;
+        media_http.tasks.end().await;
         if startup_explicit_shutdown {
             client.finish_audit_recording();
         }
@@ -1094,6 +1233,7 @@ async fn run_app_runtime_account_worker(
     // else goes out (mdk#2628 D67).
     if client.device_unlinked() {
         stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
+        media_http.tasks.end().await;
         stop_unlinked_worker(&mut client, unlinked).await;
         return;
     }
@@ -1141,6 +1281,7 @@ async fn run_app_runtime_account_worker(
     client.follow_device_group_removal().await;
     if client.device_unlinked() {
         stop_startup_fanout_tails(&mut client, &mut fanout_tail_runs, None).await;
+        media_http.tasks.end().await;
         stop_unlinked_worker(&mut client, unlinked).await;
         return;
     }
@@ -1319,6 +1460,7 @@ async fn run_app_runtime_account_worker(
     };
     // The stop that a wait below took up.
     let mut stopped = None;
+    let mut reconnect_explicit_shutdown = false;
     'worker: loop {
         if let Some(stop) = stopped {
             client.open_read_state_unit();
@@ -1331,6 +1473,7 @@ async fn run_app_runtime_account_worker(
                     &mut welcome_runs,
                     &mut fanout_tail_runs,
                     &mut recovery_runner,
+                    &media_http.tasks,
                 )
             })
             .await;
@@ -1383,6 +1526,7 @@ async fn run_app_runtime_account_worker(
                     &mut welcome_runs,
                     &mut fanout_tail_runs,
                     &mut recovery_runner,
+                    &media_http.tasks,
                 )
             })
             .await;
@@ -3174,6 +3318,14 @@ async fn run_app_runtime_account_worker(
                         let preserved_upload_holds = client.upload_holds.clone();
                         let preserved_requested_rotations =
                             std::mem::take(&mut client.requested_rotations);
+                        // `media_http.tasks` outlives `client` across reconnect,
+                        // so atomically close and silence this client's
+                        // `SharedRecorder` and switch the worker-owned media
+                        // audit sink into its reconnect buffer only while v5
+                        // consent was active.
+                        media_http
+                            .audit
+                            .begin_reconnect(|| client.close_audit_recording());
                         drop(client);
                         client = loop {
                             let reconnect_wait = shared.observer.performance().observe(RuntimeOp::WorkerReconnectWait);
@@ -3182,8 +3334,14 @@ async fn run_app_runtime_account_worker(
                                 std::pin::pin!(sleep(reconnect_backoff.next_delay()));
                             loop {
                                 tokio::select! {
-                                    _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => break 'worker,
-                                    _ = &mut shutdown => break 'worker,
+                                    _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
+                                        reconnect_explicit_shutdown = true;
+                                        break 'worker;
+                                    }
+                                    stop = &mut shutdown => {
+                                        reconnect_explicit_shutdown = stop.is_ok();
+                                        break 'worker;
+                                    }
                                     _ = &mut retry_delay => break,
                                     command = commands.recv() => {
                                         match command.map(QueuedCommand::into_parts) {
@@ -3280,9 +3438,16 @@ async fn run_app_runtime_account_worker(
                             }
                             reconnect_wait.finish(TelemetryOutcome::Success);
                             let reopen = shared.observer.performance().observe(RuntimeOp::WorkerReopen);
+                            let reopen_opt_out_gen = app.audit_consent_tracker().snapshot().0;
                             let reopened_result = tokio::select! {
-                                _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => break 'worker,
-                                _ = &mut shutdown => break 'worker,
+                                _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
+                                    reconnect_explicit_shutdown = true;
+                                    break 'worker;
+                                }
+                                stop = &mut shutdown => {
+                                    reconnect_explicit_shutdown = stop.is_ok();
+                                    break 'worker;
+                                }
                                 result = crate::client::boxed(|| async {
                                     // The reopened session registers a new signer,
                                     // so retire the previous session's SDK context.
@@ -3333,13 +3498,25 @@ async fn run_app_runtime_account_worker(
                                         tokio::select! {
                                             biased;
                                             _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
-                                                reopened.finish_audit_recording();
+                                                media_http.tasks.end().await;
+                                                finish_interrupted_reconnect_audit(
+                                                    &app,
+                                                    &mut reopened,
+                                                    &media_http.audit,
+                                                    reopen_opt_out_gen,
+                                                    true,
+                                                );
                                                 break 'worker;
                                             }
                                             stop = &mut shutdown => {
-                                                if stop.is_ok() {
-                                                    reopened.finish_audit_recording();
-                                                }
+                                                media_http.tasks.end().await;
+                                                finish_interrupted_reconnect_audit(
+                                                    &app,
+                                                    &mut reopened,
+                                                    &media_http.audit,
+                                                    reopen_opt_out_gen,
+                                                    stop.is_ok(),
+                                                );
                                                 break 'worker;
                                             }
                                             result = crate::client::boxed(|| drain_deferred_hydration(&mut reopened)) => result,
@@ -3353,6 +3530,9 @@ async fn run_app_runtime_account_worker(
                                                 &err,
                                             ),
                                         );
+                                        if !reopened.close_audit_recording() {
+                                            media_http.audit.disable();
+                                        }
                                         drop(reopened);
                                         continue;
                                     }
@@ -3366,13 +3546,25 @@ async fn run_app_runtime_account_worker(
                                     let telemetry = shared.observer.performance().clone();
                                     let prepare_transport = tokio::select! {
                                         _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
-                                            reopened.finish_audit_recording();
+                                            media_http.tasks.end().await;
+                                            finish_interrupted_reconnect_audit(
+                                                &app,
+                                                &mut reopened,
+                                                &media_http.audit,
+                                                reopen_opt_out_gen,
+                                                true,
+                                            );
                                             break 'worker;
                                         }
                                         stop = &mut shutdown => {
-                                            if stop.is_ok() {
-                                                reopened.finish_audit_recording();
-                                            }
+                                            media_http.tasks.end().await;
+                                            finish_interrupted_reconnect_audit(
+                                                &app,
+                                                &mut reopened,
+                                                &media_http.audit,
+                                                reopen_opt_out_gen,
+                                                stop.is_ok(),
+                                            );
                                             break 'worker;
                                         }
                                         result = crate::client::boxed(|| {
@@ -3388,6 +3580,9 @@ async fn run_app_runtime_account_worker(
                                         read_state = take_read_state_of_dropped_client(
                                             &mut reopened, &events, &account_id_hex, &account_label,
                                         );
+                                        if !reopened.close_audit_recording() {
+                                            media_http.audit.disable();
+                                        }
                                         drop(reopened);
                                         continue;
                                     }
@@ -3420,6 +3615,18 @@ async fn run_app_runtime_account_worker(
                                     // maintenance's fanout retry sends them.
                                     reopened.detach_welcome_waves();
                                     reopened.detach_push_triggers();
+                                    if app.audit_consent_tracker().snapshot().0 != reopen_opt_out_gen {
+                                        let enabled_now = app
+                                            .audit_log_settings()
+                                            .map(|settings| settings.enabled)
+                                            .unwrap_or(false);
+                                        if marmot_forensics::ForensicRecorder::is_enabled(
+                                            &reopened.audit,
+                                        ) != enabled_now
+                                        {
+                                            reopened.set_audit_recording(enabled_now);
+                                        }
+                                    }
                                     break reopened;
                                 }
                                 Err(setup_err) => {
@@ -3430,6 +3637,7 @@ async fn run_app_runtime_account_worker(
                                 }
                             }
                         };
+                        media_http.audit.finish_reconnect(client.audit.clone());
                         relay_config_work = RelayConfigWork::Ready;
                         replay_changes = client.adapter.replay_changes().await;
                         client.detach_sign_in_reads();
@@ -4220,6 +4428,25 @@ async fn run_app_runtime_account_worker(
     media_http_rx.close();
     while media_http_rx.try_recv().is_ok() {}
     media_http.tasks.end().await;
+    // If shutdown interrupted a reconnect before a replacement client opened,
+    // flush any media audit rows buffered under uninterrupted consent while
+    // re-checking persistent audit settings and storage admission.
+    if let Some(pending_media_audit) = media_http.audit.take_pending_on_shutdown() {
+        let app = app.clone();
+        let account_label = account_label.clone();
+        let account_id_hex = account_id_hex.clone();
+        let explicit_shutdown = reconnect_explicit_shutdown;
+        let _ = tokio::task::spawn_blocking(move || {
+            flush_pending_media_audit_on_shutdown(
+                &app,
+                &account_label,
+                &account_id_hex,
+                pending_media_audit,
+                explicit_shutdown,
+            );
+        })
+        .await;
+    }
     // Each exit that still held the client stopped the runner on it; any
     // other exit's drop aborts the task and refunds the attempts it left
     // open. What a quantum staged stays durable.
@@ -7050,11 +7277,16 @@ struct MediaHttpContext {
     /// Tracks every detached async/blocking task for this worker and cancels
     /// them on drop (abort/panic) or graceful `end().await` (mdk#3801).
     tasks: WorkerTaskScope,
+    /// Worker-owned bridge to the active client's v5 audit recorder, preserving
+    /// off-worker media audit rows across reconnect only under uninterrupted
+    /// consent.
+    pub(super) audit: crate::media::audit::MediaAuditSink,
 }
 
 impl Drop for MediaHttpContext {
     fn drop(&mut self) {
         self.tasks.cancel.cancel();
+        self.audit.disable();
     }
 }
 
@@ -7418,9 +7650,12 @@ enum MediaHttpCompletion {
         background_permit: OwnedSemaphorePermit,
     },
     Attachment {
-        job: storage_sqlite::AttachmentAcquisition,
+        job: Box<storage_sqlite::AttachmentAcquisition>,
         result: Result<crate::client::AcquiredMediaBody, crate::media::AttachmentDownloadFailure>,
         background_permit: OwnedSemaphorePermit,
+        started_at: Instant,
+        audit_observation: Option<crate::media::audit::DownloadObservationHandle>,
+        audit_recorded: bool,
     },
     Avatar {
         job: storage_sqlite::AvatarAcquisition,
@@ -7449,7 +7684,7 @@ enum MediaHttpCompletion {
         started_at: Instant,
     },
     Download {
-        result: Result<MediaDownloadResult, AppError>,
+        result: Result<MediaDownloadResult, crate::media::AttachmentDownloadFailure>,
         respond: oneshot::Sender<Result<MediaDownloadResult, AppError>>,
         started_at: Instant,
     },
@@ -7728,6 +7963,35 @@ fn spawn_media_http<T>(
     });
 }
 
+/// Like [`spawn_media_http`], but lets `work` observe `media_http.tasks.token()`
+/// cooperatively and settle its `cancelled` audit row and staging cleanup
+/// before exiting instead of dropping the future immediately on worker stop.
+fn spawn_media_http_cooperative<T>(
+    media_http: &MediaHttpContext,
+    permit: OwnedSemaphorePermit,
+    work: impl std::future::Future<Output = T> + Send + 'static,
+    into_done: impl FnOnce(T) -> MediaHttpCompletion + Send + 'static,
+) {
+    let cancellation = media_http.product.operation(
+        crate::ProductFamily::Media,
+        "cancel",
+        crate::ProductUnit::Attempt,
+    );
+    let tx = media_http.tx.clone();
+    let cancel = media_http.tasks.token();
+    media_http.tasks.spawn(async move {
+        let output = work.await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = tx.send(MediaHttpDone {
+            permit,
+            completion: into_done(output),
+            cancellation,
+        });
+    });
+}
+
 /// The first pending command that may run: media wait for capacity, and
 /// while a host sign-in check waits (`sign_in_held`), commands that name no
 /// group wait behind it.
@@ -7936,7 +8200,11 @@ async fn complete_media_http(
             job,
             result,
             background_permit,
+            started_at,
+            audit_observation,
+            audit_recorded,
         } => {
+            let should_audit_settlement = !audit_recorded;
             // A body is published into the media store on the blocking pool
             // (file I/O, hashing, AEAD); a failure is a database update.
             if result.is_ok() {
@@ -7950,11 +8218,12 @@ async fn complete_media_http(
                 let tx = media_http.tx.clone();
                 let cancel = media_http.tasks.token();
                 let lifecycle = shared.lifecycle();
+                let audit_sink = media_http.audit.clone();
                 // Keep both permits until storage completion, but return to the
                 // worker immediately. Shutdown is checked between stream chunks.
                 media_http.tasks.spawn_blocking(move || {
                     let result = handles.and_then(|(storage, media)| {
-                        attachments::complete_acquired_stored(
+                        attachments::complete_acquired_stored_with_audit(
                             &storage,
                             &media,
                             &fallback,
@@ -7962,6 +8231,13 @@ async fn complete_media_http(
                             &job,
                             result,
                             &|| lifecycle.is_stopping() || cancel.is_cancelled(),
+                            should_audit_settlement.then_some(
+                                attachments::AttachmentSettlementAudit {
+                                    sink: audit_sink,
+                                    started_at,
+                                    observation: audit_observation.as_ref(),
+                                },
+                            ),
                         )
                     });
                     let _ = tx.send(MediaHttpDone {
@@ -7975,7 +8251,18 @@ async fn complete_media_http(
                 });
                 return MediaHttpSettled::default();
             }
-            if attachments::complete_acquired(client, &job, result).is_err() {
+            if attachments::complete_acquired_with_audit(
+                client,
+                &job,
+                result,
+                should_audit_settlement.then_some(attachments::AttachmentSettlementAudit {
+                    sink: media_http.audit.clone(),
+                    started_at,
+                    observation: audit_observation.as_ref(),
+                }),
+            )
+            .is_err()
+            {
                 tracing::warn!(target: "marmot_app::runtime", method = "attachment_acquisition",
                     "attachment completion failed; durable lease permits recovery");
             }
@@ -8072,10 +8359,11 @@ async fn complete_media_http(
                     &mut finish,
                     &uploaded,
                     caller_waiting,
+                    media_http.audit.clone(),
                 ) {
                     Ok(Some(reupload)) => {
                         let tasks = media_http.tasks.clone();
-                        spawn_media_http(
+                        spawn_media_http_cooperative(
                             media_http,
                             permit,
                             reupload.run(uploaded, *uploads, tasks),
@@ -8090,6 +8378,18 @@ async fn complete_media_http(
                     }
                     Ok(None) => Ok((uploaded, uploads)),
                     Err(error) => {
+                        if let Some(audit) = crate::media::audit::AttachmentAuditRecorder::new(
+                            media_http.audit.clone(),
+                            hex::encode(finish.group_id().as_slice()),
+                        ) {
+                            audit.record_upload_error(
+                                None,
+                                None,
+                                &error,
+                                uploaded.attachments.first().map(|a| a.encrypted_size_bytes),
+                                started_at,
+                            );
+                        }
                         (*uploads).release().await;
                         Err(error)
                     }
@@ -8097,13 +8397,40 @@ async fn complete_media_http(
                 Err(error) => Err(error),
             };
             let (result, mut handoff) = match result {
-                Ok((result, uploads)) => match client
-                    .finish_encrypted_media_upload(finish, result, *uploads)
-                    .await
-                {
-                    Ok((result, handoff)) => (Ok(result), handoff),
-                    Err(err) => (Err(err), None),
-                },
+                Ok((result, uploads)) => {
+                    let group_id_hex = hex::encode(finish.group_id().as_slice());
+                    let payload_bytes = result.attachments.first().map(|a| a.encrypted_size_bytes);
+                    match client
+                        .finish_encrypted_media_upload(finish, result, *uploads)
+                        .await
+                    {
+                        Ok((result, handoff)) => (Ok(result), handoff),
+                        Err(err) => {
+                            let is_upload_verify_failure = matches!(
+                                &err,
+                                AppError::MediaReferenceStaleEpoch { .. }
+                                    | AppError::MediaAttachmentRejected(_)
+                                    | AppError::InvalidEncryptedMedia(_)
+                            );
+                            if is_upload_verify_failure
+                                && let Some(audit) =
+                                    crate::media::audit::AttachmentAuditRecorder::new(
+                                        media_http.audit.clone(),
+                                        group_id_hex,
+                                    )
+                            {
+                                audit.record_upload_error(
+                                    None,
+                                    Some(marmot_forensics::AttachmentUploadStage::Verify),
+                                    &err,
+                                    payload_bytes,
+                                    started_at,
+                                );
+                            }
+                            (Err(err), None)
+                        }
+                    }
+                }
                 Err(err) => (Err(err), None),
             };
             // Mixed uploads are one batch attempt, classified as other.
@@ -8146,6 +8473,7 @@ async fn complete_media_http(
             respond,
             started_at,
         } => {
+            let result = result.map_err(crate::media::AttachmentDownloadFailure::into_error);
             shared.observer.performance().record_media(
                 AppPerformanceOperation::MediaDownload,
                 started_at.elapsed(),
@@ -12539,6 +12867,7 @@ mod tests {
                 )
                 .0,
                 tasks: WorkerTaskScope::new(),
+                audit: crate::media::audit::MediaAuditSink::disabled(),
             },
             rx,
         )
@@ -13006,6 +13335,7 @@ mod tests {
                 read_state: read_state_tx,
                 relay_checks: tokio::sync::watch::channel(Default::default()).0,
                 tasks: tasks.clone(),
+                media_audit: crate::media::audit::MediaAuditSink::disabled(),
             },
             receiver,
             ready,
@@ -13026,6 +13356,7 @@ mod tests {
                 read_state,
                 relay_checks: tokio::sync::watch::channel(Default::default()).1,
                 tasks,
+                media_audit: crate::media::audit::MediaAuditSink::disabled(),
             },
         );
         timeout(Duration::from_secs(5), readiness)

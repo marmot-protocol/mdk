@@ -474,6 +474,7 @@ mod tests {
             let mut welcome_runs = Default::default();
             let mut fanout_tail_runs = Default::default();
             let mut recovery_runner = None;
+            let media_http_tasks = crate::runtime::account_worker::WorkerTaskScope::new();
             {
                 let mut stop = std::pin::pin!(stop_worker(
                     stop,
@@ -483,6 +484,7 @@ mod tests {
                     &mut welcome_runs,
                     &mut fanout_tail_runs,
                     &mut recovery_runner,
+                    &media_http_tasks,
                 ));
                 assert!(futures::poll!(stop.as_mut()).is_pending());
                 pass_all_retry_times().await;

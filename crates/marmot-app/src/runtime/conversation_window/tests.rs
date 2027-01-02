@@ -152,6 +152,7 @@ impl Fixture {
                 read_state: Default::default(),
                 relay_checks: tokio::sync::watch::channel(Default::default()).1,
                 tasks: Default::default(),
+                media_audit: crate::media::audit::MediaAuditSink::disabled(),
             },
         );
         let f = Self {
@@ -2609,6 +2610,7 @@ async fn closing_window_cannot_abandon_reconcile_worker_teardown() {
             read_state: Default::default(),
             relay_checks: tokio::sync::watch::channel(Default::default()).1,
             tasks: Default::default(),
+            media_audit: crate::media::audit::MediaAuditSink::disabled(),
         },
     );
     let mut sub = timeout(

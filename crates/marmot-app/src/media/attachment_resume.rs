@@ -98,7 +98,7 @@ fn storage_blocked(headroom: u64) -> AttachmentDownloadFailure {
 pub(crate) fn available_space(path: &std::path::Path) -> std::io::Result<u64> {
     #[cfg(test)]
     if let Some(free) = test_free_space::lookup(path) {
-        return Ok(free);
+        return free;
     }
     media_store::free_space(path)
 }
@@ -729,6 +729,7 @@ pub(super) async fn read_body(
     first_byte_deadline: tokio::time::Instant,
     context: &Arc<AttachmentResume>,
     prefix: Option<RestoredPartial>,
+    audit_observation: Option<&super::audit::DownloadObservationHandle>,
 ) -> Result<Vec<u8>, AttachmentDownloadFailure> {
     if response
         .headers()
@@ -788,20 +789,54 @@ pub(super) async fn read_body(
         let next = if first {
             tokio::time::timeout_at(first_byte_deadline, response.chunk())
                 .await
-                .map_err(|_| retry("request timed out"))?
-                .map_err(|_| retry("body transfer failed"))
+                .map_err(|_| {
+                    super::audit::record_download_failure_category(
+                        audit_observation,
+                        marmot_forensics::AttachmentFailureCategory::Timeout,
+                    );
+                    retry("request timed out")
+                })?
+                .map_err(|err| {
+                    super::audit::record_download_failure_category(
+                        audit_observation,
+                        super::audit::classify_reqwest_error(&err),
+                    );
+                    retry("body transfer failed")
+                })
         } else {
             tokio::time::timeout(BODY_IDLE_TIMEOUT, response.chunk())
                 .await
-                .map_err(|_| retry("body idle timeout"))
-                .and_then(|r| r.map_err(|_| retry("body transfer failed")))
+                .map_err(|_| {
+                    super::audit::record_download_failure_category(
+                        audit_observation,
+                        marmot_forensics::AttachmentFailureCategory::Timeout,
+                    );
+                    retry("body idle timeout")
+                })
+                .and_then(|r| {
+                    r.map_err(|err| {
+                        super::audit::record_download_failure_category(
+                            audit_observation,
+                            super::audit::classify_reqwest_error(&err),
+                        );
+                        retry("body transfer failed")
+                    })
+                })
         };
         let chunk = match next {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(err) => {
                 if let Some(identity) = &identity {
-                    checkpoint_tail(context, identity, &bytes, &mut saved).await?;
+                    checkpoint_tail(context, identity, &bytes, &mut saved)
+                        .await
+                        .inspect_err(|save_err| {
+                            super::audit::clear_download_attempt_outcome(audit_observation);
+                            super::audit::record_download_failure_category(
+                                audit_observation,
+                                super::audit::classify_download_failure(save_err, None),
+                            );
+                        })?;
                 }
                 return Err(err);
             }
@@ -815,6 +850,10 @@ pub(super) async fn read_body(
             ));
         }
         if expected_total.is_some_and(|n| size > n) {
+            super::audit::record_download_failure_category(
+                audit_observation,
+                marmot_forensics::AttachmentFailureCategory::InvalidResponse,
+            );
             return Err(stop("download exceeds response size bound"));
         }
         if bytes.capacity() < bytes.len() + chunk.len() {
@@ -837,15 +876,24 @@ pub(super) async fn read_body(
                 let end = saved + ATTACHMENT_CHECKPOINT_BYTES;
                 context
                     .save(identity.clone(), saved, bytes[saved..end].to_vec())
-                    .await?;
+                    .await
+                    .inspect_err(|_| {
+                        super::audit::clear_download_attempt_outcome(audit_observation)
+                    })?;
                 saved = end;
             }
         }
     }
     if expected_total.is_some_and(|n| bytes.len() as u64 != n) {
         if let Some(identity) = &identity {
-            checkpoint_tail(context, identity, &bytes, &mut saved).await?;
+            checkpoint_tail(context, identity, &bytes, &mut saved)
+                .await
+                .inspect_err(|_| super::audit::clear_download_attempt_outcome(audit_observation))?;
         }
+        super::audit::record_download_failure_category(
+            audit_observation,
+            marmot_forensics::AttachmentFailureCategory::InvalidResponse,
+        );
         return Err(retry("incomplete media body"));
     }
     // Space may have shrunk during the transfer. Keep the complete ciphertext
@@ -921,9 +969,12 @@ pub(crate) mod test_free_space {
     }
 
     #[derive(Clone)]
-    struct Pin {
-        free: u64,
-        model: Option<Model>,
+    enum Pin {
+        Available {
+            free: u64,
+            model: Option<Box<Model>>,
+        },
+        Unavailable,
     }
 
     static PINS: Mutex<BTreeMap<PathBuf, Pin>> = Mutex::new(BTreeMap::new());
@@ -932,7 +983,14 @@ pub(crate) mod test_free_space {
     pub(crate) fn set(root: &Path, free: u64) {
         PINS.lock()
             .unwrap()
-            .insert(root.to_path_buf(), Pin { free, model: None });
+            .insert(root.to_path_buf(), Pin::Available { free, model: None });
+    }
+
+    /// Pin an I/O failure for free-space probes under `root`.
+    pub(crate) fn set_unavailable(root: &Path) {
+        PINS.lock()
+            .unwrap()
+            .insert(root.to_path_buf(), Pin::Unavailable);
     }
 
     /// Pin `free` in the worker's frame for `root`, charging live staging
@@ -949,13 +1007,13 @@ pub(crate) mod test_free_space {
             .unwrap();
         PINS.lock().unwrap().insert(
             root.to_path_buf(),
-            Pin {
+            Pin::Available {
                 free,
-                model: Some(Model {
+                model: Some(Box::new(Model {
                     staging: staging.to_path_buf(),
                     storage: storage.clone(),
                     checkpoint_base,
-                }),
+                })),
             },
         );
     }
@@ -966,7 +1024,7 @@ pub(crate) mod test_free_space {
     }
 
     /// The modeled free space of the pinned root that contains `path`, if any.
-    pub(crate) fn lookup(path: &Path) -> Option<u64> {
+    pub(crate) fn lookup(path: &Path) -> Option<std::io::Result<u64>> {
         // Copy the pin out first: the model queries storage and the file
         // system, and must not do so under this lock.
         let pin = PINS
@@ -975,8 +1033,16 @@ pub(crate) mod test_free_space {
             .iter()
             .find(|(root, _)| path.starts_with(root))
             .map(|(_, pin)| pin.clone())?;
-        let Some(model) = pin.model else {
-            return Some(pin.free);
+        let (free, model) = match pin {
+            Pin::Unavailable => {
+                return Some(Err(std::io::Error::other(
+                    "injected free-space probe failure",
+                )));
+            }
+            Pin::Available { free, model } => (free, model),
+        };
+        let Some(model) = model else {
+            return Some(Ok(free));
         };
         let staged: u64 = std::fs::read_dir(&model.staging)
             .into_iter()
@@ -992,6 +1058,6 @@ pub(crate) mod test_free_space {
             .attachment_partial_bytes_for_test()
             .unwrap_or(model.checkpoint_base)
             .saturating_sub(model.checkpoint_base);
-        Some(pin.free.saturating_sub(staged).saturating_sub(grown))
+        Some(Ok(free.saturating_sub(staged).saturating_sub(grown)))
     }
 }

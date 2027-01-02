@@ -656,9 +656,9 @@ impl Read for DecryptingReader<'_> {
 /// store, decrypting it again as it writes.
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared media policy, protected sink and operation controls"
+    reason = "shared media policy, protected sink, operation controls, and optional audit observation"
 )]
-pub(crate) async fn download_file(
+pub(crate) async fn download_file_with_observation(
     reference: super::MediaAttachmentReference,
     media_key: super::MediaKey<'_>,
     trusted_endpoints: &[crate::AppBlobEndpoint],
@@ -670,10 +670,17 @@ pub(crate) async fn download_file(
     max_bytes: u64,
     control: Arc<MediaFileTransferControl>,
     observation: Arc<super::attachment_resume::AttachmentResume>,
+    audit_observation: Option<&super::audit::DownloadObservationHandle>,
 ) -> Result<DownloadedFileBody, super::AttachmentDownloadFailure> {
     reference
         .validate(transport.allow_loopback_http)
-        .map_err(|error| super::AttachmentDownloadFailure::Stop(AppError::from(error)))?;
+        .map_err(|error| {
+            super::audit::record_download_failure_category(
+                audit_observation,
+                marmot_forensics::AttachmentFailureCategory::Validation,
+            );
+            super::AttachmentDownloadFailure::Stop(AppError::from(error))
+        })?;
     let cipher_hash: [u8; 32] = hex::decode(&reference.ciphertext_sha256)
         .map_err(AppError::from)?
         .try_into()
@@ -689,14 +696,22 @@ pub(crate) async fn download_file(
             super::crypto::canonical_media_type_v2(&reference.media_type)?
         }
     };
-    let key = Zeroizing::new(media_key.file_key(
-        version,
-        &plaintext_hash,
-        &media_type,
-        &reference.file_name,
-    )?);
+    let key = Zeroizing::new(
+        media_key
+            .file_key(version, &plaintext_hash, &media_type, &reference.file_name)
+            .inspect_err(|_| {
+                super::audit::record_download_failure_category(
+                    audit_observation,
+                    marmot_forensics::AttachmentFailureCategory::Crypto,
+                );
+            })?,
+    );
     let aad = super::crypto::media_aad(version, &plaintext_hash, &media_type, &reference.file_name);
     if !super::locator_kind_allowed("blossom-v1", allowed_kinds) {
+        super::audit::record_download_failure_category(
+            audit_observation,
+            marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+        );
         return Err(super::AttachmentDownloadFailure::Stop(
             AppError::MediaUnfetchable("no usable file media locator".into()),
         ));
@@ -708,6 +723,10 @@ pub(crate) async fn download_file(
         allow_untrusted_locators,
     );
     if urls.is_empty() {
+        super::audit::record_download_failure_category(
+            audit_observation,
+            marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+        );
         return Err(super::AttachmentDownloadFailure::Stop(
             AppError::MediaUnfetchable("no usable file media locator".into()),
         ));
@@ -715,15 +734,27 @@ pub(crate) async fn download_file(
     let mut failures = Vec::new();
     let mut retryable = false;
     let mut size_failure = None;
+    let mut integrity_failure = false;
     let mut saw_not_found = false;
     let mut saw_other_terminal = false;
+    let mut candidate_observations = Vec::new();
     let deadline = tokio::time::Instant::now() + transport.transfer_timeout();
     let expected_locator_hash = hex::encode(cipher_hash);
     for (index, url) in urls.iter().enumerate() {
         control.check()?;
+        let candidate_obs = super::audit::new_candidate_download_observation(audit_observation);
+        super::audit::record_download_endpoint(candidate_obs.as_ref(), url);
         if super::blossom::blossom_content_hash_from_url(url).as_deref()
             != Some(expected_locator_hash.as_str())
         {
+            super::audit::record_download_failure_category(
+                candidate_obs.as_ref(),
+                marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+            );
+            candidate_observations.push(super::audit::CandidateDownloadObservation {
+                kind: super::audit::CandidateFailureKind::PolicyRefusal,
+                outcome: super::audit::snapshot_download_observation(candidate_obs.as_ref()),
+            });
             failures.push(format!(
                 "locator {}: media locator hash mismatch",
                 index + 1
@@ -738,6 +769,18 @@ pub(crate) async fn download_file(
         );
         let remaining = candidate_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
+            if candidate_observations.is_empty() {
+                candidate_observations.push(super::audit::CandidateDownloadObservation {
+                    kind: super::audit::CandidateFailureKind::Retryable,
+                    outcome: super::audit::AttachmentEndpointOutcome {
+                        endpoint_url: None,
+                        http_status: None,
+                        failure_category: Some(
+                            marmot_forensics::AttachmentFailureCategory::Timeout,
+                        ),
+                    },
+                });
+            }
             break;
         }
         let candidate_transport = transport.clone().with_file_download_timeout(remaining);
@@ -747,44 +790,84 @@ pub(crate) async fn download_file(
                 .map(|endpoint| endpoint.base_url.clone())
                 .collect::<Vec<_>>()
         });
-        let encrypted = match super::blossom::fetch_blossom_file_with_transport_and_origins(
-            url,
-            &candidate_transport,
-            &directory,
-            cipher_hash,
-            max_bytes,
-            control.clone(),
-            observation.clone(),
-            redirect_origins.as_deref(),
-        )
-        .await
-        {
-            Ok(file) => file,
-            Err(error) => {
-                control.check()?;
-                match &error {
-                    super::AttachmentDownloadFailure::Retry(_) => retryable = true,
-                    super::AttachmentDownloadFailure::SizeLimit(_, size) => {
-                        size_failure = Some(*size)
-                    }
-                    // Disk pressure is not locator-specific; park with the checkpoint.
-                    super::AttachmentDownloadFailure::StorageBlocked { .. } => return Err(error),
-                    super::AttachmentDownloadFailure::MissingBlob(_) => {
-                        saw_not_found = true;
-                    }
-                    super::AttachmentDownloadFailure::Stop(_) => {
-                        saw_other_terminal = true;
-                    }
-                    _ => saw_other_terminal = true,
+        let encrypted =
+            match super::blossom::fetch_blossom_file_with_transport_and_origins_and_observation(
+                url,
+                &candidate_transport,
+                &directory,
+                cipher_hash,
+                max_bytes,
+                control.clone(),
+                observation.clone(),
+                redirect_origins.as_deref(),
+                candidate_obs.as_ref(),
+            )
+            .await
+            {
+                Ok(file) => file,
+                Err(error) => {
+                    control.check()?;
+                    super::audit::ensure_download_failure_category(candidate_obs.as_ref(), &error);
+                    let kind = match &error {
+                        super::AttachmentDownloadFailure::Retry(_) => {
+                            retryable = true;
+                            super::audit::CandidateFailureKind::Retryable
+                        }
+                        super::AttachmentDownloadFailure::SizeLimit(_, size) => {
+                            size_failure = Some(*size);
+                            super::audit::CandidateFailureKind::SizeLimit
+                        }
+                        // Disk pressure is not locator-specific; park with the checkpoint.
+                        super::AttachmentDownloadFailure::StorageBlocked { .. } => {
+                            super::audit::replace_download_observation(
+                                audit_observation,
+                                super::audit::snapshot_download_observation(candidate_obs.as_ref()),
+                            );
+                            return Err(error);
+                        }
+                        super::AttachmentDownloadFailure::MissingBlob(_) => {
+                            saw_not_found = true;
+                            super::audit::CandidateFailureKind::NotFound
+                        }
+                        super::AttachmentDownloadFailure::Stop(AppError::UnsafeMediaFetch(_)) => {
+                            saw_other_terminal = true;
+                            super::audit::CandidateFailureKind::PolicyRefusal
+                        }
+                        super::AttachmentDownloadFailure::Stop(_) => {
+                            saw_other_terminal = true;
+                            let obs_cat =
+                                super::audit::snapshot_download_observation(candidate_obs.as_ref())
+                                    .effective_failure_category();
+                            if obs_cat
+                                == Some(
+                                    marmot_forensics::AttachmentFailureCategory::IntegrityMismatch,
+                                )
+                            {
+                                integrity_failure = true;
+                                super::audit::CandidateFailureKind::Integrity
+                            } else {
+                                super::audit::CandidateFailureKind::Terminal
+                            }
+                        }
+                        _ => {
+                            saw_other_terminal = true;
+                            super::audit::CandidateFailureKind::Terminal
+                        }
+                    };
+                    candidate_observations.push(super::audit::CandidateDownloadObservation {
+                        kind,
+                        outcome: super::audit::snapshot_download_observation(
+                            candidate_obs.as_ref(),
+                        ),
+                    });
+                    failures.push(format!(
+                        "locator {}: {}",
+                        index + 1,
+                        super::upload_error_summary(&error.into_error())
+                    ));
+                    continue;
                 }
-                failures.push(format!(
-                    "locator {}: {}",
-                    index + 1,
-                    super::upload_error_summary(&error.into_error())
-                ));
-                continue;
-            }
-        };
+            };
         // Authenticate into a discard sink: nothing is written, and the
         // receipt is recorded only for a body that verifies.
         let decryption_control = control.clone();
@@ -815,14 +898,34 @@ pub(crate) async fn download_file(
         control.check()?;
         match result {
             Ok(()) => {
+                super::audit::replace_download_observation(
+                    audit_observation,
+                    super::audit::snapshot_download_observation(candidate_obs.as_ref()),
+                );
                 return Ok(DownloadedFileBody::new(encrypted, *key, nonce, aad));
             }
-            Err(_) => {
+            Err(err) => {
                 saw_other_terminal = true;
-                failures.push(format!(
-                    "locator {}: file integrity verification failed",
-                    index + 1
-                ));
+                let category = classify_file_verification_error(&err);
+                super::audit::record_download_failure_category(candidate_obs.as_ref(), category);
+                let (kind, detail) =
+                    if category == marmot_forensics::AttachmentFailureCategory::IntegrityMismatch {
+                        integrity_failure = true;
+                        (
+                            super::audit::CandidateFailureKind::Integrity,
+                            "file integrity verification failed",
+                        )
+                    } else {
+                        (
+                            super::audit::CandidateFailureKind::Terminal,
+                            "local file verification I/O failed",
+                        )
+                    };
+                candidate_observations.push(super::audit::CandidateDownloadObservation {
+                    kind,
+                    outcome: super::audit::snapshot_download_observation(candidate_obs.as_ref()),
+                });
+                failures.push(format!("locator {}: {detail}", index + 1));
             }
         }
     }
@@ -831,8 +934,24 @@ pub(crate) async fn download_file(
         failures.join("; ")
     ));
     Err(if retryable {
+        super::audit::replace_download_observation(
+            audit_observation,
+            super::audit::select_aggregate_observation(
+                &candidate_observations,
+                |k| k == super::audit::CandidateFailureKind::Retryable,
+                marmot_forensics::AttachmentFailureCategory::Other,
+            ),
+        );
         super::AttachmentDownloadFailure::Retry(error)
     } else if let Some(size) = size_failure {
+        super::audit::replace_download_observation(
+            audit_observation,
+            super::audit::select_aggregate_observation(
+                &candidate_observations,
+                |k| k == super::audit::CandidateFailureKind::SizeLimit,
+                marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+            ),
+        );
         super::AttachmentDownloadFailure::SizeLimit(error, size)
     } else if !allow_untrusted_locators {
         let mut all_urls = super::encrypted_media_fetch_candidates_with_policy(
@@ -847,16 +966,117 @@ pub(crate) async fn download_file(
             })
         });
         if all_urls.len() > urls.len() {
+            let has_non_policy_terminal = candidate_observations.iter().any(|c| {
+                matches!(
+                    c.kind,
+                    super::audit::CandidateFailureKind::Integrity
+                        | super::audit::CandidateFailureKind::NotFound
+                        | super::audit::CandidateFailureKind::Terminal
+                )
+            });
+            let aggregate = if integrity_failure {
+                super::audit::select_aggregate_observation(
+                    &candidate_observations,
+                    |k| k == super::audit::CandidateFailureKind::Integrity,
+                    marmot_forensics::AttachmentFailureCategory::IntegrityMismatch,
+                )
+            } else if has_non_policy_terminal {
+                super::audit::select_aggregate_observation(
+                    &candidate_observations,
+                    |k| {
+                        matches!(
+                            k,
+                            super::audit::CandidateFailureKind::NotFound
+                                | super::audit::CandidateFailureKind::Terminal
+                        )
+                    },
+                    marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+                )
+            } else {
+                super::audit::select_aggregate_observation(
+                    &candidate_observations,
+                    |_| true,
+                    marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+                )
+            };
+            super::audit::replace_download_observation(audit_observation, aggregate);
             super::AttachmentDownloadFailure::UntrustedHost {
                 error,
                 missing_on_trusted: saw_not_found && !saw_other_terminal,
             }
         } else {
+            super::audit::replace_download_observation(
+                audit_observation,
+                select_file_stop_observation(&candidate_observations, integrity_failure),
+            );
             super::AttachmentDownloadFailure::Stop(error)
         }
     } else {
+        super::audit::replace_download_observation(
+            audit_observation,
+            select_file_stop_observation(&candidate_observations, integrity_failure),
+        );
         super::AttachmentDownloadFailure::Stop(error)
     })
+}
+
+fn select_file_stop_observation(
+    candidates: &[super::audit::CandidateDownloadObservation],
+    integrity_failure: bool,
+) -> super::audit::AttachmentEndpointOutcome {
+    let has_non_policy_terminal = candidates.iter().any(|c| {
+        matches!(
+            c.kind,
+            super::audit::CandidateFailureKind::Integrity
+                | super::audit::CandidateFailureKind::NotFound
+                | super::audit::CandidateFailureKind::Terminal
+        )
+    });
+    if integrity_failure {
+        super::audit::select_aggregate_observation(
+            candidates,
+            |k| k == super::audit::CandidateFailureKind::Integrity,
+            marmot_forensics::AttachmentFailureCategory::IntegrityMismatch,
+        )
+    } else if has_non_policy_terminal {
+        super::audit::select_aggregate_observation(
+            candidates,
+            |k| {
+                matches!(
+                    k,
+                    super::audit::CandidateFailureKind::NotFound
+                        | super::audit::CandidateFailureKind::Terminal
+                )
+            },
+            marmot_forensics::AttachmentFailureCategory::Other,
+        )
+    } else {
+        super::audit::select_aggregate_observation(
+            candidates,
+            |k| k == super::audit::CandidateFailureKind::PolicyRefusal,
+            marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+        )
+    }
+}
+
+pub(super) fn classify_file_verification_error(
+    err: &AppError,
+) -> marmot_forensics::AttachmentFailureCategory {
+    match err {
+        AppError::Io(_) | AppError::Storage(_) | AppError::BlockingTask(_) => {
+            marmot_forensics::AttachmentFailureCategory::LocalIo
+        }
+        AppError::BlobStore(msg) if msg.contains("checkpoint") => {
+            marmot_forensics::AttachmentFailureCategory::LocalIo
+        }
+        AppError::InvalidEncryptedMedia(msg) if msg.contains("staging I/O") => {
+            marmot_forensics::AttachmentFailureCategory::LocalIo
+        }
+        AppError::InvalidEncryptedMedia(msg) if msg.contains("cancelled") => {
+            marmot_forensics::AttachmentFailureCategory::Cancelled
+        }
+        _ => marmot_forensics::AttachmentFailureCategory::IntegrityMismatch,
+    }
 }
 
 #[cfg(test)]

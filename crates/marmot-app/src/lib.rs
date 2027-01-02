@@ -983,6 +983,7 @@ pub(crate) struct MarmotAppInner {
     /// D67).
     pub(crate) signing_out_accounts: Arc<Mutex<HashMap<String, usize>>>,
     pub(crate) audit_log_source: Arc<Mutex<AuditLogSource>>,
+    pub(crate) audit_consent: Arc<audit_log::AuditConsentTracker>,
     pub(crate) audit_recorders: Arc<Mutex<HashMap<String, audit_log::AuditRecorderSlot>>>,
     pub(crate) product_analytics: marmot_observability::ProductRecorder,
     pub(crate) startup_diagnostics: startup_diagnostics::NativeStartupDiagnostics,
@@ -2616,6 +2617,7 @@ impl MarmotApp {
                 unlinked_publish_stops: Arc::default(),
                 signing_out_accounts: Arc::default(),
                 audit_log_source: Arc::default(),
+                audit_consent: Arc::new(audit_log::AuditConsentTracker::new()),
                 audit_recorders: Arc::default(),
                 product_analytics,
                 startup_diagnostics: Default::default(),
@@ -4970,6 +4972,23 @@ impl MarmotApp {
             Ok(group_id.clone())
         } else {
             Ok(GroupId::new(hex::decode(&head_hex)?))
+        }
+    }
+
+    /// Resolve `group_id` to its `ReInit` lineage head and verify that the
+    /// resolved group exists in account storage (returning `None` for unknown
+    /// groups so pre-start audit paths never emit rows for nonexistent groups).
+    pub(crate) fn resolve_existing_lineage_head_group_id(
+        &self,
+        label: &str,
+        group_id: &GroupId,
+    ) -> Result<Option<GroupId>, AppError> {
+        let resolved = self.resolve_reinit_lineage_head_group_id(label, group_id)?;
+        let storage = self.account_storage(label)?;
+        match cgka_traits::storage::GroupStorage::get_group(&storage, &resolved) {
+            Ok(_) => Ok(Some(resolved)),
+            Err(cgka_traits::StorageError::NotFound) => Ok(None),
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -7992,6 +8011,16 @@ impl MarmotApp {
         let guard = self.inner.storage_lifecycle.read();
         self.ensure_storage_open(database)?;
         Ok(guard)
+    }
+
+    /// Storage admission for flushing buffered reconnect media audit rows on
+    /// shutdown. Holding this guard prevents [`Self::close_storage`] from
+    /// releasing `root_runtime_lease` while a flush writer is open, and fails
+    /// closed immediately once terminal storage closure begins.
+    pub(crate) fn begin_storage_open_for_audit_flush(
+        &self,
+    ) -> Result<lock_order::OrderedRwLockReadGuard<'_, ()>, AppError> {
+        self.begin_storage_open("media audit shutdown flush")
     }
 
     /// Local audit cursor work is admitted under the root owner's storage

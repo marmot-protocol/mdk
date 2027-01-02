@@ -58,7 +58,12 @@ impl OperationalEvent {
     pub(crate) fn from_wire(mut wire: Value) -> Result<Self, ContractError> {
         validate_protected(&wire)?;
         let original = wire.clone();
-        rename_fields(&mut wire, old_name)?;
+        let event_type = wire
+            .as_object()
+            .and_then(|obj| obj.get("type"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        rename_fields_with_event(&mut wire, event_type.as_deref(), event_old_name)?;
         let context = wire
             .as_object_mut()
             .ok_or_else(|| ContractError::rule("operation shape invalid"))?
@@ -71,7 +76,7 @@ impl OperationalEvent {
         let kind = serde_json::from_value(wire)
             .map_err(|_| ContractError::rule("operation kind shape invalid"))?;
         let mut canonical = Self::unprotected(&kind, context.as_ref())?;
-        rename_fields(&mut canonical, renamed)?;
+        rename_fields_with_event(&mut canonical, event_type.as_deref(), event_renamed)?;
         if canonical != original {
             return Err(ContractError::rule("noncanonical operation shape"));
         }
@@ -615,6 +620,27 @@ fn old_name(key: &str) -> &str {
         .unwrap_or(key)
 }
 
+fn is_attachment_outcome(event_type: Option<&str>) -> bool {
+    matches!(
+        event_type,
+        Some("attachment_upload_outcome" | "attachment_download_outcome")
+    )
+}
+
+fn event_renamed<'a>(event_type: Option<&str>, key: &'a str) -> &'a str {
+    if is_attachment_outcome(event_type) && key == "endpoint_url" {
+        return "endpoint_ref";
+    }
+    renamed(key)
+}
+
+fn event_old_name<'a>(event_type: Option<&str>, key: &'a str) -> &'a str {
+    if is_attachment_outcome(event_type) && key == "endpoint_ref" {
+        return "endpoint_url";
+    }
+    old_name(key)
+}
+
 fn map_strings(
     value: &mut Value,
     mut f: impl FnMut(&str) -> Result<String, ContractError>,
@@ -637,15 +663,24 @@ fn map_strings(
 fn protect(value: &mut Value) -> Result<(), ContractError> {
     match value {
         Value::Object(object) => {
+            let event_type = object
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let mut next = Map::new();
             for (key, mut child) in std::mem::take(object) {
                 if key == "detail" {
                     continue;
                 }
                 protect(&mut child)?;
-                let name = renamed(&key);
+                let name = event_renamed(event_type.as_deref(), &key);
                 match key.as_str() {
                     "relay_url" | "relay_urls" | "accepted_relay_urls" => {
+                        map_strings(&mut child, |s| {
+                            Ok(EndpointRef::from_normalized_url(s)?.into())
+                        })?;
+                    }
+                    "endpoint_url" if is_attachment_outcome(event_type.as_deref()) => {
                         map_strings(&mut child, |s| {
                             Ok(EndpointRef::from_normalized_url(s)?.into())
                         })?;
@@ -733,7 +768,10 @@ fn protect(value: &mut Value) -> Result<(), ContractError> {
                     | "end"
                     | "break_reason"
                     | "role"
-                    | "outcome_reason" => {
+                    | "outcome_reason"
+                    | "failure_category"
+                    | "http_status_class"
+                    | "byte_size_bucket" => {
                         if matches!(child, Value::String(_) | Value::Array(_)) {
                             map_strings(&mut child, |s| Ok(safe_category(s)))?;
                         }
@@ -764,13 +802,17 @@ fn protect(value: &mut Value) -> Result<(), ContractError> {
     Ok(())
 }
 
-fn rename_fields(value: &mut Value, rename: fn(&str) -> &str) -> Result<(), ContractError> {
+fn rename_fields_with_event(
+    value: &mut Value,
+    event_type: Option<&str>,
+    rename: for<'a> fn(Option<&str>, &'a str) -> &'a str,
+) -> Result<(), ContractError> {
     match value {
         Value::Object(object) => {
             let mut next = Map::new();
             for (key, mut child) in std::mem::take(object) {
-                rename_fields(&mut child, rename)?;
-                let name = rename(&key);
+                rename_fields_with_event(&mut child, None, rename)?;
+                let name = rename(event_type, &key);
                 let name = if name == key { key } else { name.to_owned() };
                 if next.insert(name, child).is_some() {
                     return Err(ContractError::rule("duplicate operation field"));
@@ -780,7 +822,7 @@ fn rename_fields(value: &mut Value, rename: fn(&str) -> &str) -> Result<(), Cont
         }
         Value::Array(items) => {
             for item in items {
-                rename_fields(item, rename)?;
+                rename_fields_with_event(item, None, rename)?;
             }
         }
         _ => {}
@@ -792,7 +834,7 @@ fn validate_protected(value: &Value) -> Result<(), ContractError> {
     match value {
         Value::Object(object) => {
             for (key, child) in object {
-                if key == "detail" || renamed(key) != key {
+                if key == "detail" || key == "endpoint_url" || renamed(key) != key {
                     // v5 must not admit a legacy plaintext field alongside its
                     // diagnostic-reference counterpart.
                     return Err(ContractError::rule("unsafe operation field"));

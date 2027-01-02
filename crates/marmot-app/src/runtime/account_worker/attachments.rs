@@ -969,6 +969,7 @@ fn admit_demands(storage: &SqliteAppStorage, now: u64, loopback: bool) -> Result
     Ok(more)
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "policy-gated admission takes client, runtime permissions, storage, and policy explicitly"
@@ -976,6 +977,38 @@ fn admit_demands(storage: &SqliteAppStorage, now: u64, loopback: bool) -> Result
 fn admit_demands_with_policy(
     client: &AppClient,
     shared: &RuntimeSharedServices,
+    storage: &SqliteAppStorage,
+    store_identity: &[u8],
+    durable_automatic: bool,
+    fetch_policy: storage_sqlite::AutomaticFetchPolicy,
+    now: u64,
+    loopback: bool,
+) -> Result<bool, AppError> {
+    let audit = crate::media::audit::MediaAuditSink::live(
+        client.audit.clone(),
+        client.app.audit_consent_tracker(),
+    );
+    admit_demands_with_policy_with_audit(
+        client,
+        shared,
+        &audit,
+        storage,
+        store_identity,
+        durable_automatic,
+        fetch_policy,
+        now,
+        loopback,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "policy-gated admission takes client, runtime permissions, audit sink, storage, and policy explicitly"
+)]
+fn admit_demands_with_policy_with_audit(
+    client: &AppClient,
+    shared: &RuntimeSharedServices,
+    audit: &crate::media::audit::MediaAuditSink,
     storage: &SqliteAppStorage,
     store_identity: &[u8],
     durable_automatic: bool,
@@ -1032,7 +1065,14 @@ fn admit_demands_with_policy(
                 // Persist a permission-paused row instead of discarding the
                 // demand so restoring connectivity, trusting the sender, or
                 // relaxing policy automatically readmits it without a tap.
-                storage.park_attachment_permission(&reference)?;
+                if storage.park_attachment_permission(&reference)? {
+                    record_pre_claim_download_audit(
+                        audit,
+                        Some(demand.group_id_hex.clone()),
+                        marmot_forensics::AttachmentDownloadStatus::Blocked,
+                        marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+                    );
+                }
             }
         }
         storage.acknowledge_attachment_worker_demand(&demand)?;
@@ -1469,11 +1509,12 @@ fn scheduler_now(client: &AppClient) -> u64 {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "attachment maintenance takes client, runtime, storage, and policy explicitly"
+    reason = "attachment maintenance takes client, runtime, audit sink, storage, and policy explicitly"
 )]
 fn maintain(
     client: &AppClient,
     shared: &RuntimeSharedServices,
+    audit: &crate::media::audit::MediaAuditSink,
     admission: &mut Admission,
     storage: &SqliteAccountStorage,
     policy: &storage_sqlite::AttachmentDownloadPolicy,
@@ -1567,9 +1608,10 @@ fn maintain(
     let more = resumed == ATTACHMENT_ACQUISITION_BATCH_LIMIT
         || (policy.automatic
             && mode != crate::AttachmentAcquisitionMode::HostManaged
-            && admit_demands_with_policy(
+            && admit_demands_with_policy_with_audit(
                 client,
                 shared,
+                audit,
                 &app_storage,
                 store_identity,
                 policy.automatic,
@@ -1659,6 +1701,7 @@ pub(super) fn run_transfer_pass(
         && maintain(
             &client,
             shared,
+            &http.audit,
             admission,
             &storage,
             &policy,
@@ -1678,7 +1721,7 @@ pub(super) fn run_transfer_pass(
     shared
         .attachment_limit_bound
         .fetch_max(policy.transfer_limit, std::sync::atomic::Ordering::AcqRel);
-    let free = crate::media::attachment_resume::available_space(
+    let free_measured = crate::media::attachment_resume::available_space(
         &client.app.account_dir(&client.state.label),
     )
     .ok();
@@ -1688,7 +1731,7 @@ pub(super) fn run_transfer_pass(
     // Jobs parked for disk space rejoin the due page only once the device can
     // publish them; their checkpoints make the readmitted attempt local work.
     // Unknown free space readmits nothing, as it admits nothing below.
-    let readmitted = match free {
+    let readmitted = match free_measured {
         Some(free) => app_storage.readmit_storage_blocked_attachments(
             now,
             policy.disk_reserve,
@@ -1704,7 +1747,7 @@ pub(super) fn run_transfer_pass(
         shared.attachment_updates.state_changed();
     }
     let more = more || readmitted == ATTACHMENT_ACQUISITION_BATCH_LIMIT;
-    let free = free.unwrap_or(0);
+    let free = free_measured.unwrap_or(0);
     let candidates = app_storage.attachment_transfer_candidates(now, 32, automatic)?;
     if candidates.is_empty() {
         admission.waiting = None;
@@ -1741,13 +1784,28 @@ pub(super) fn run_transfer_pass(
             source.source_epoch,
             client.app.inner.config.allow_loopback_blob_endpoints,
         ) else {
-            app_storage.finish_attachment_preparation(&candidate, now, None)?;
+            if app_storage.finish_attachment_preparation(&candidate, now, None)? {
+                let group_id_hex = hex::decode(&source.group_id_hex).ok().map(hex::encode);
+                record_pre_claim_download_audit(
+                    &http.audit,
+                    group_id_hex,
+                    marmot_forensics::AttachmentDownloadStatus::TerminalFailure,
+                    marmot_forensics::AttachmentFailureCategory::Validation,
+                );
+            }
             continue;
         };
         let group = match hex::decode(&source.group_id_hex) {
             Ok(bytes) => GroupId::new(bytes),
             Err(_) => {
-                app_storage.finish_attachment_preparation(&candidate, now, None)?;
+                if app_storage.finish_attachment_preparation(&candidate, now, None)? {
+                    record_pre_claim_download_audit(
+                        &http.audit,
+                        None,
+                        marmot_forensics::AttachmentDownloadStatus::TerminalFailure,
+                        marmot_forensics::AttachmentFailureCategory::Validation,
+                    );
+                }
                 continue;
             }
         };
@@ -1775,8 +1833,16 @@ pub(super) fn run_transfer_pass(
                     &source.sender,
                 )?;
             if blocked.is_some() {
-                app_storage.park_attachment_permission(&candidate)?;
+                let parked = app_storage.park_attachment_permission(&candidate)?;
                 shared.attachment_updates.state_changed();
+                if parked {
+                    record_pre_claim_download_audit(
+                        &http.audit,
+                        Some(hex::encode(group.as_slice())),
+                        marmot_forensics::AttachmentDownloadStatus::Blocked,
+                        marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+                    );
+                }
                 continue;
             }
             let Some(lease) = shared.attachment_permissions.lease_if_unchanged(
@@ -1786,8 +1852,16 @@ pub(super) fn run_transfer_pass(
                 &reference.media_type,
                 policy_epoch,
             ) else {
-                app_storage.park_attachment_permission(&candidate)?;
+                let parked = app_storage.park_attachment_permission(&candidate)?;
                 shared.attachment_updates.state_changed();
+                if parked {
+                    record_pre_claim_download_audit(
+                        &http.audit,
+                        Some(hex::encode(group.as_slice())),
+                        marmot_forensics::AttachmentDownloadStatus::Blocked,
+                        marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+                    );
+                }
                 continue;
             };
             Some(lease)
@@ -1860,6 +1934,8 @@ pub(super) fn run_transfer_pass(
             let after_attach_superseded_gate = admission.after_attach_superseded_gate.clone();
             #[cfg(not(test))]
             let after_attach_superseded_gate = ();
+            let started_at = Instant::now();
+            let audit_sink = http.audit.clone();
             spawn_media_http(
                 http,
                 permit,
@@ -1875,18 +1951,31 @@ pub(super) fn run_transfer_pass(
                             if cancel.is_cancelled() {
                                 ExistingBodyAttach::Missing
                             } else {
-                                attach_existing_body(
+                                let outcome = attach_existing_body(
                                     &media,
                                     &storage.app_storage(),
                                     &job,
                                     after_attach_superseded_gate,
-                                )
+                                );
+                                if outcome == ExistingBodyAttach::Attached {
+                                    record_attachment_settlement_audit(
+                                        &job,
+                                        Some(AttachmentSettlementAudit {
+                                            sink: audit_sink,
+                                            started_at,
+                                            observation: None,
+                                        }),
+                                        marmot_forensics::AttachmentDownloadStatus::Completed,
+                                        None,
+                                    );
+                                }
+                                outcome
                             }
                         })
                     };
-                    let result = match attach_existing_outcome(
-                        attached.await.unwrap_or(ExistingBodyAttach::Missing),
-                    ) {
+                    let attached = attached.await.unwrap_or(ExistingBodyAttach::Missing);
+                    let audit_recorded = attached == ExistingBodyAttach::Attached;
+                    let result = match attach_existing_outcome(attached) {
                         Some(result) => result,
                         None => {
                             // The recorded file was gone and is now marked lost:
@@ -1899,9 +1988,12 @@ pub(super) fn run_transfer_pass(
                     // The twin is attached (Ready) or the job retries.
                     updates.state_changed();
                     MediaHttpCompletion::Attachment {
-                        job,
+                        job: Box::new(job),
                         result,
                         background_permit,
+                        started_at,
+                        audit_observation: None,
+                        audit_recorded,
                     }
                 },
                 |completion| completion,
@@ -1954,6 +2046,17 @@ pub(super) fn run_transfer_pass(
             )? {
                 // The row is now StorageBlocked.
                 shared.attachment_updates.state_changed();
+                let category = if free_measured.is_some() {
+                    marmot_forensics::AttachmentFailureCategory::StorageFull
+                } else {
+                    marmot_forensics::AttachmentFailureCategory::LocalIo
+                };
+                record_pre_claim_download_audit(
+                    &http.audit,
+                    Some(hex::encode(group.as_slice())),
+                    marmot_forensics::AttachmentDownloadStatus::Blocked,
+                    category,
+                );
             }
             continue;
         }
@@ -1963,7 +2066,14 @@ pub(super) fn run_transfer_pass(
             .ok()
             .and_then(|v| v.try_into().ok())
         else {
-            app_storage.finish_attachment_preparation(&candidate, now, None)?;
+            if app_storage.finish_attachment_preparation(&candidate, now, None)? {
+                record_pre_claim_download_audit(
+                    &http.audit,
+                    Some(hex::encode(group.as_slice())),
+                    marmot_forensics::AttachmentDownloadStatus::TerminalFailure,
+                    marmot_forensics::AttachmentFailureCategory::Validation,
+                );
+            }
             continue;
         };
         // Queued explicit work (Retry, download again) derives a missing
@@ -1993,12 +2103,22 @@ pub(super) fn run_transfer_pass(
             // Local readiness is not a failed transfer. Defer only this candidate,
             // preserving siblings and their attempts. The deferral streak is
             // bounded: material that never arrives fails the job, not the loop.
-            Ok(None) | Err(_) => {
+            not_ready => {
                 if app_storage.defer_attachment_preparation(&candidate, now)? {
                     tracing::warn!(
                         target: "marmot_app::runtime",
                         method = "attachment_acquisition",
                         "attachment decryption material stayed unavailable; acquisition failed"
+                    );
+                    let category = match &not_ready {
+                        Err(err) => crate::media::audit::classify_download_error(err),
+                        Ok(_) => marmot_forensics::AttachmentFailureCategory::Crypto,
+                    };
+                    record_pre_claim_download_audit(
+                        &http.audit,
+                        Some(hex::encode(group.as_slice())),
+                        marmot_forensics::AttachmentDownloadStatus::TerminalFailure,
+                        category,
                     );
                 }
                 return Ok(more);
@@ -2047,6 +2167,9 @@ pub(super) fn run_transfer_pass(
             permission,
         );
         let updates = shared.attachment_updates.clone();
+        let audit_observation = prepared.audit_observation();
+        let audit_sink = http.audit.clone();
+        let started_at = Instant::now();
         // Claimed: the row leaves Queued.
         updates.state_changed();
         spawn_media_http(
@@ -2067,18 +2190,31 @@ pub(super) fn run_transfer_pass(
                         if cancel.is_cancelled() {
                             ExistingBodyAttach::Missing
                         } else {
-                            attach_existing_body(
+                            let outcome = attach_existing_body(
                                 &media,
                                 &storage.app_storage(),
                                 &job,
                                 after_attach_superseded_gate,
-                            )
+                            );
+                            if outcome == ExistingBodyAttach::Attached {
+                                record_attachment_settlement_audit(
+                                    &job,
+                                    Some(AttachmentSettlementAudit {
+                                        sink: audit_sink,
+                                        started_at,
+                                        observation: None,
+                                    }),
+                                    marmot_forensics::AttachmentDownloadStatus::Completed,
+                                    None,
+                                );
+                            }
+                            outcome
                         }
                     })
                 };
-                let result = match attach_existing_outcome(
-                    reuse.await.unwrap_or(ExistingBodyAttach::Missing),
-                ) {
+                let reused = reuse.await.unwrap_or(ExistingBodyAttach::Missing);
+                let audit_recorded = reused == ExistingBodyAttach::Attached;
+                let result = match attach_existing_outcome(reused) {
                     Some(result) => result,
                     None => {
                         finish_or_cancel(prepared.run_acquisition(resume), cancel, finishing).await
@@ -2087,9 +2223,12 @@ pub(super) fn run_transfer_pass(
                 // The attempt ended, with or without a body.
                 updates.state_changed();
                 MediaHttpCompletion::Attachment {
-                    job,
+                    job: Box::new(job),
                     result,
                     background_permit,
+                    started_at,
+                    audit_observation,
+                    audit_recorded,
                 }
             },
             |completion| completion,
@@ -2156,9 +2295,8 @@ fn attach_existing_outcome(
     attached: ExistingBodyAttach,
 ) -> Option<Result<crate::client::AcquiredMediaBody, AttachmentDownloadFailure>> {
     match attached {
-        ExistingBodyAttach::Attached | ExistingBodyAttach::Superseded => {
-            Some(Ok(crate::client::AcquiredMediaBody::Retained))
-        }
+        ExistingBodyAttach::Attached => Some(Ok(crate::client::AcquiredMediaBody::Retained)),
+        ExistingBodyAttach::Superseded => Some(Ok(crate::client::AcquiredMediaBody::Superseded)),
         ExistingBodyAttach::StillOwnedNeedsSettlement => {
             Some(Err(AttachmentDownloadFailure::Retry(AppError::BlobStore(
                 "attachment transfer cancelled".to_owned(),
@@ -2219,20 +2357,36 @@ fn attach_existing_body(
     }
 }
 
+pub(super) struct AttachmentSettlementAudit<'a> {
+    pub(super) sink: crate::media::audit::MediaAuditSink,
+    pub(super) started_at: Instant,
+    pub(super) observation: Option<&'a crate::media::audit::DownloadObservationHandle>,
+}
+
 /// Finishes a job inline. Blocking when it carries a body: production only
-/// calls it with failures and runs bodies through `complete_acquired_stored`
-/// on the blocking pool.
+/// calls it with failures and runs bodies through
+/// `complete_acquired_stored_with_audit` on the blocking pool.
+#[cfg(test)]
 pub(super) fn complete_acquired(
     client: &AppClient,
     job: &AttachmentAcquisition,
     result: Result<crate::client::AcquiredMediaBody, AttachmentDownloadFailure>,
+) -> Result<(), AppError> {
+    complete_acquired_with_audit(client, job, result, None)
+}
+
+pub(super) fn complete_acquired_with_audit(
+    client: &AppClient,
+    job: &AttachmentAcquisition,
+    result: Result<crate::client::AcquiredMediaBody, AttachmentDownloadFailure>,
+    audit: Option<AttachmentSettlementAudit<'_>>,
 ) -> Result<(), AppError> {
     let storage = client.app.account_storage(&client.state.label)?;
     let media = client
         .app
         .account_media_store(&client.state.label, &storage)?;
     let fallback = super::super::attachment_controls::default_policy(&client.app.inner.config);
-    complete_acquired_stored(
+    complete_acquired_stored_with_audit(
         &storage,
         &media,
         &fallback,
@@ -2240,6 +2394,7 @@ pub(super) fn complete_acquired(
         job,
         result,
         &|| false,
+        audit,
     )
 }
 
@@ -2268,9 +2423,80 @@ fn full_disk_headroom(
     }
 }
 
+fn record_pre_claim_download_audit(
+    audit_sink: &crate::media::audit::MediaAuditSink,
+    group_id_hex: Option<String>,
+    outcome: marmot_forensics::AttachmentDownloadStatus,
+    failure_category: marmot_forensics::AttachmentFailureCategory,
+) {
+    if let Some(audit) =
+        crate::media::audit::AttachmentAuditRecorder::new_optional(audit_sink.clone(), group_id_hex)
+    {
+        audit.record_download(None, outcome, Some(failure_category), None, 0, 0);
+    }
+}
+
+fn record_attachment_settlement_audit(
+    job: &AttachmentAcquisition,
+    audit: Option<AttachmentSettlementAudit<'_>>,
+    outcome: marmot_forensics::AttachmentDownloadStatus,
+    failure_category: Option<marmot_forensics::AttachmentFailureCategory>,
+) {
+    let Some(audit) = audit else {
+        return;
+    };
+    let Some(recorder) =
+        crate::media::audit::AttachmentAuditRecorder::new(audit.sink, job.group_id_hex.clone())
+    else {
+        return;
+    };
+    let obs = crate::media::audit::snapshot_download_observation(audit.observation);
+    // Counts prior persisted `attempts` before this claim (`claimed_attempt - 1`,
+    // captured before settlement can refund the current attempt). Storage-blocked
+    // parks and delayed trusted-copy waits refund `attempts`, while ordinary
+    // in-flight permission pauses intentionally retain `attempts` for retry
+    // backoff (refunding `acquisition_attempts` instead).
+    let retry_count = job.claimed_attempt.saturating_sub(1);
+    let category = match outcome {
+        marmot_forensics::AttachmentDownloadStatus::Completed => None,
+        _ => failure_category.or_else(|| obs.effective_failure_category()),
+    };
+    recorder.record_download(
+        obs.endpoint_url,
+        outcome,
+        category,
+        obs.http_status,
+        retry_count,
+        crate::media::audit::elapsed_ms(audit.started_at),
+    );
+}
+
+fn audit_status_from_settlement(
+    settlement: storage_sqlite::AttachmentAcquisitionSettlement,
+) -> Option<marmot_forensics::AttachmentDownloadStatus> {
+    match settlement {
+        storage_sqlite::AttachmentAcquisitionSettlement::LostLease => None,
+        storage_sqlite::AttachmentAcquisitionSettlement::Requeued
+        | storage_sqlite::AttachmentAcquisitionSettlement::RetryScheduled => {
+            Some(marmot_forensics::AttachmentDownloadStatus::RetryableFailure)
+        }
+        storage_sqlite::AttachmentAcquisitionSettlement::PermissionPaused
+        | storage_sqlite::AttachmentAcquisitionSettlement::Blocked => {
+            Some(marmot_forensics::AttachmentDownloadStatus::Blocked)
+        }
+        storage_sqlite::AttachmentAcquisitionSettlement::TerminalFailure => {
+            Some(marmot_forensics::AttachmentDownloadStatus::TerminalFailure)
+        }
+    }
+}
+
 /// Publishes a downloaded body into the media store and records the job's
 /// outcome. Blocking: run it on the blocking pool.
-pub(super) fn complete_acquired_stored(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "settlement commits media store publication, durable status, and optional forensic audit"
+)]
+pub(super) fn complete_acquired_stored_with_audit(
     storage: &SqliteAccountStorage,
     media: &AccountMediaStore,
     fallback: &storage_sqlite::AttachmentDownloadPolicy,
@@ -2278,38 +2504,103 @@ pub(super) fn complete_acquired_stored(
     job: &AttachmentAcquisition,
     result: Result<crate::client::AcquiredMediaBody, AttachmentDownloadFailure>,
     cancelled: &dyn Fn() -> bool,
+    audit: Option<AttachmentSettlementAudit<'_>>,
 ) -> Result<(), AppError> {
     let app = storage.app_storage();
     let now = crate::unix_now_seconds();
+    let obs_category = audit.as_ref().and_then(|a| {
+        crate::media::audit::snapshot_download_observation(a.observation)
+            .effective_failure_category()
+    });
     let body = match result {
-        Ok(crate::client::AcquiredMediaBody::Retained) => return Ok(()),
+        Ok(crate::client::AcquiredMediaBody::Retained) => {
+            record_attachment_settlement_audit(
+                job,
+                audit,
+                marmot_forensics::AttachmentDownloadStatus::Completed,
+                None,
+            );
+            return Ok(());
+        }
+        Ok(crate::client::AcquiredMediaBody::Superseded) => return Ok(()),
         Ok(body) => body,
-        Err(AttachmentDownloadFailure::Retry(_)) => {
-            app.fail_attachment_acquisition(job, Some(retry_at(&app, job, now)))?;
+        Err(ref failure @ AttachmentDownloadFailure::Retry(_)) => {
+            let settlement =
+                app.fail_attachment_acquisition(job, Some(retry_at(&app, job, now)))?;
+            if let Some(status) = audit_status_from_settlement(settlement) {
+                let category = if settlement
+                    == storage_sqlite::AttachmentAcquisitionSettlement::PermissionPaused
+                {
+                    marmot_forensics::AttachmentFailureCategory::PolicyBlocked
+                } else {
+                    crate::media::audit::classify_download_failure(failure, obs_category)
+                };
+                record_attachment_settlement_audit(job, audit, status, Some(category));
+            }
             return Ok(());
         }
         Err(AttachmentDownloadFailure::SizeLimit(_, limit)) => {
-            app.block_attachment_size_policy(job, limit, now)?;
+            let settlement = app.block_attachment_size_policy(job, limit, now)?;
+            if let Some(status) = audit_status_from_settlement(settlement) {
+                record_attachment_settlement_audit(
+                    job,
+                    audit,
+                    status,
+                    Some(marmot_forensics::AttachmentFailureCategory::PolicyBlocked),
+                );
+            }
             return Ok(());
         }
         Err(AttachmentDownloadFailure::UntrustedHost {
             missing_on_trusted, ..
         }) => {
-            app.block_attachment_untrusted_host_with_wait(job, now, missing_on_trusted)?;
+            let settlement =
+                app.block_attachment_untrusted_host_with_wait(job, now, missing_on_trusted)?;
+            if let Some(status) = audit_status_from_settlement(settlement) {
+                let category = if settlement
+                    == storage_sqlite::AttachmentAcquisitionSettlement::PermissionPaused
+                {
+                    marmot_forensics::AttachmentFailureCategory::PolicyBlocked
+                } else {
+                    obs_category
+                        .unwrap_or(marmot_forensics::AttachmentFailureCategory::PolicyBlocked)
+                };
+                record_attachment_settlement_audit(job, audit, status, Some(category));
+            }
             return Ok(());
         }
         // Disk, not the network, is the blocker: park with the checkpoint until
         // free space covers the reserve or the user retries, never on a timer.
         Err(AttachmentDownloadFailure::StorageBlocked { headroom }) => {
-            app.block_attachment_storage(job, headroom, now)?;
+            let settlement = app.block_attachment_storage(job, headroom, now)?;
+            if let Some(status) = audit_status_from_settlement(settlement) {
+                let category = if settlement
+                    == storage_sqlite::AttachmentAcquisitionSettlement::PermissionPaused
+                {
+                    marmot_forensics::AttachmentFailureCategory::PolicyBlocked
+                } else {
+                    marmot_forensics::AttachmentFailureCategory::StorageFull
+                };
+                record_attachment_settlement_audit(job, audit, status, Some(category));
+            }
             return Ok(());
         }
         Err(
-            AttachmentDownloadFailure::Stop(_)
+            ref failure @ (AttachmentDownloadFailure::Stop(_)
             | AttachmentDownloadFailure::MissingBlob(_)
-            | AttachmentDownloadFailure::FileRequired,
+            | AttachmentDownloadFailure::FileRequired),
         ) => {
-            app.fail_attachment_acquisition(job, None)?;
+            let settlement = app.fail_attachment_acquisition(job, None)?;
+            if let Some(status) = audit_status_from_settlement(settlement) {
+                let category = if settlement
+                    == storage_sqlite::AttachmentAcquisitionSettlement::PermissionPaused
+                {
+                    marmot_forensics::AttachmentFailureCategory::PolicyBlocked
+                } else {
+                    crate::media::audit::classify_download_failure(failure, obs_category)
+                };
+                record_attachment_settlement_audit(job, audit, status, Some(category));
+            }
             return Ok(());
         }
     };
@@ -2358,24 +2649,96 @@ pub(super) fn complete_acquired_stored(
             );
             (published, len, 0, None)
         }
-        crate::client::AcquiredMediaBody::Retained => return Ok(()),
+        crate::client::AcquiredMediaBody::Retained
+        | crate::client::AcquiredMediaBody::Superseded => return Ok(()),
     };
     match published {
-        // Published, reused or superseded: the store and the job agree.
-        Ok(_) => {}
+        // Published or reused: the store and the job agree.
+        Ok(
+            media_store::PublishOutcome::Published(_) | media_store::PublishOutcome::Existing(_),
+        ) => {
+            record_attachment_settlement_audit(
+                job,
+                audit,
+                marmot_forensics::AttachmentDownloadStatus::Completed,
+                None,
+            );
+        }
+        // Superseded: the job was cancelled, removed, or completed by another
+        // owner while this attempt ran; do not log it as Completed.
+        Ok(media_store::PublishOutcome::Superseded) => {}
         Err(MediaError::InvalidBody(_)) => {
-            app.fail_attachment_acquisition(job, None)?;
+            let settlement = app.fail_attachment_acquisition(job, None)?;
+            if let Some(status) = audit_status_from_settlement(settlement) {
+                let category = if settlement
+                    == storage_sqlite::AttachmentAcquisitionSettlement::PermissionPaused
+                {
+                    marmot_forensics::AttachmentFailureCategory::PolicyBlocked
+                } else {
+                    marmot_forensics::AttachmentFailureCategory::IntegrityMismatch
+                };
+                record_attachment_settlement_audit(job, audit, status, Some(category));
+            }
         }
         // The disk (or database) is full: park, never retry on a timer.
         Err(MediaError::Capacity) => {
             let required = media_store::DiskPolicy::download_need(len, saved);
             let headroom = full_disk_headroom(directory, &policy, len, required, held);
-            app.block_attachment_storage(job, headroom, now)?;
+            let settlement = app.block_attachment_storage(job, headroom, now)?;
+            if let Some(status) = audit_status_from_settlement(settlement) {
+                let category = if settlement
+                    == storage_sqlite::AttachmentAcquisitionSettlement::PermissionPaused
+                {
+                    marmot_forensics::AttachmentFailureCategory::PolicyBlocked
+                } else {
+                    marmot_forensics::AttachmentFailureCategory::StorageFull
+                };
+                record_attachment_settlement_audit(job, audit, status, Some(category));
+            }
         }
         // Shutting down: the durable lease lets the next worker resume it.
         Err(MediaError::Closed) => {}
+        Err(MediaError::Cancelled) => {
+            let settlement =
+                app.fail_attachment_acquisition(job, Some(retry_at(&app, job, now)))?;
+            if let Some(status) = audit_status_from_settlement(settlement) {
+                let category = if settlement
+                    == storage_sqlite::AttachmentAcquisitionSettlement::PermissionPaused
+                {
+                    marmot_forensics::AttachmentFailureCategory::PolicyBlocked
+                } else {
+                    marmot_forensics::AttachmentFailureCategory::Cancelled
+                };
+                record_attachment_settlement_audit(job, audit, status, Some(category));
+            }
+        }
+        Err(MediaError::Io(_)) => {
+            let settlement =
+                app.fail_attachment_acquisition(job, Some(retry_at(&app, job, now)))?;
+            if let Some(status) = audit_status_from_settlement(settlement) {
+                let category = if settlement
+                    == storage_sqlite::AttachmentAcquisitionSettlement::PermissionPaused
+                {
+                    marmot_forensics::AttachmentFailureCategory::PolicyBlocked
+                } else {
+                    marmot_forensics::AttachmentFailureCategory::LocalIo
+                };
+                record_attachment_settlement_audit(job, audit, status, Some(category));
+            }
+        }
         Err(_) => {
-            app.fail_attachment_acquisition(job, Some(retry_at(&app, job, now)))?;
+            let settlement =
+                app.fail_attachment_acquisition(job, Some(retry_at(&app, job, now)))?;
+            if let Some(status) = audit_status_from_settlement(settlement) {
+                let category = if settlement
+                    == storage_sqlite::AttachmentAcquisitionSettlement::PermissionPaused
+                {
+                    marmot_forensics::AttachmentFailureCategory::PolicyBlocked
+                } else {
+                    marmot_forensics::AttachmentFailureCategory::Staging
+                };
+                record_attachment_settlement_audit(job, audit, status, Some(category));
+            }
         }
     }
     // Only now, with the job's outcome recorded: a published job's wire file

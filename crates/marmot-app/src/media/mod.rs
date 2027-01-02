@@ -1,5 +1,6 @@
 pub(crate) mod attachment_resume;
 pub(crate) mod attachment_type;
+pub(crate) mod audit;
 pub(crate) mod avatar;
 pub(crate) mod avatar_files;
 use std::time::{Duration, Instant};
@@ -156,6 +157,7 @@ impl MediaDownloadBenchmarkTransport {
             &[BLOSSOM_LOCATOR_KIND_V1.to_owned()],
             &self.0,
             Some(&telemetry),
+            None,
         )
         .await
         .map_err(AttachmentDownloadFailure::into_error)
@@ -766,6 +768,7 @@ pub(crate) struct MediaOperationPolicy<'a> {
 /// Encrypts and uploads an in-memory batch. A send stages each body in the
 /// media store first (mdk#2314); this never keeps a copy of its own. The caller
 /// settles the returned mirror batch.
+#[cfg(test)]
 pub(crate) async fn upload_encrypted_media(
     request: MediaUploadRequest,
     source_epoch: u64,
@@ -773,22 +776,130 @@ pub(crate) async fn upload_encrypted_media(
     policy: MediaOperationPolicy<'_>,
     transport: &BlossomHttpTransport,
 ) -> Result<(MediaUploadResult, mirror::MirrorBatch), AppError> {
+    upload_encrypted_media_with_audit(request, source_epoch, media_secret, policy, transport, None)
+        .await
+}
+
+#[cfg(test)]
+pub(crate) async fn upload_encrypted_media_with_audit(
+    request: MediaUploadRequest,
+    source_epoch: u64,
+    media_secret: &[u8],
+    policy: MediaOperationPolicy<'_>,
+    transport: &BlossomHttpTransport,
+    audit: Option<&audit::AttachmentAuditRecorder>,
+) -> Result<(MediaUploadResult, mirror::MirrorBatch), AppError> {
+    upload_encrypted_media_with_audit_and_control(
+        request,
+        source_epoch,
+        media_secret,
+        policy,
+        transport,
+        audit,
+        std::sync::Arc::default(),
+    )
+    .await
+}
+
+pub(crate) async fn upload_encrypted_media_with_audit_and_control(
+    request: MediaUploadRequest,
+    source_epoch: u64,
+    media_secret: &[u8],
+    policy: MediaOperationPolicy<'_>,
+    transport: &BlossomHttpTransport,
+    audit: Option<&audit::AttachmentAuditRecorder>,
+    control: std::sync::Arc<file_transfer::MediaFileTransferControl>,
+) -> Result<(MediaUploadResult, mirror::MirrorBatch), AppError> {
+    let started = Instant::now();
     if request.attachments.is_empty() {
-        return Err(AppError::InvalidEncryptedMedia(
-            "media upload requires at least one attachment".into(),
-        ));
+        let err =
+            AppError::InvalidEncryptedMedia("media upload requires at least one attachment".into());
+        if let Some(audit) = audit {
+            let (stage, category) = audit::classify_upload_error(&err);
+            audit.record_upload(audit::UploadAuditOutcome {
+                endpoint_url: None,
+                stage,
+                outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                failure_category: Some(category),
+                http_status: None,
+                payload_bytes: None,
+                duration_ms: audit::elapsed_ms(started),
+            });
+        }
+        return Err(err);
     }
     if !locator_kind_allowed(BLOSSOM_LOCATOR_KIND_V1, policy.allowed_locator_kinds) {
-        return Err(AppError::InvalidEncryptedMedia(
+        let err = AppError::InvalidEncryptedMedia(
             "media locator kind is not allowed by the group policy".into(),
-        ));
+        );
+        if let Some(audit) = audit {
+            audit.record_upload(audit::UploadAuditOutcome {
+                endpoint_url: None,
+                stage: marmot_forensics::AttachmentUploadStage::Auth,
+                outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                failure_category: Some(marmot_forensics::AttachmentFailureCategory::PolicyBlocked),
+                http_status: None,
+                payload_bytes: None,
+                duration_ms: audit::elapsed_ms(started),
+            });
+        }
+        return Err(err);
     }
-    validate_media_upload_batch(&request.attachments)?;
-    let targets = upload_targets(request.blossom_server, policy)?;
-    let mut mirrors =
-        mirror::MirrorBatch::new(transport, UploadRules::Bytes, policy.allow_loopback_http);
+    if let Err(err) = validate_media_upload_batch(&request.attachments) {
+        if let Some(audit) = audit {
+            let (stage, category) = audit::classify_upload_error(&err);
+            audit.record_upload(audit::UploadAuditOutcome {
+                endpoint_url: None,
+                stage,
+                outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                failure_category: Some(category),
+                http_status: None,
+                payload_bytes: None,
+                duration_ms: audit::elapsed_ms(started),
+            });
+        }
+        return Err(err);
+    }
+    let targets = match upload_targets(request.blossom_server, policy) {
+        Ok(targets) => targets,
+        Err(err) => {
+            if let Some(audit) = audit {
+                let (_, category) = audit::classify_upload_error(&err);
+                audit.record_upload(audit::UploadAuditOutcome {
+                    endpoint_url: None,
+                    stage: marmot_forensics::AttachmentUploadStage::Auth,
+                    outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                    failure_category: Some(category),
+                    http_status: None,
+                    payload_bytes: None,
+                    duration_ms: audit::elapsed_ms(started),
+                });
+            }
+            return Err(err);
+        }
+    };
+    let mut mirrors = mirror::MirrorBatch::new(
+        transport,
+        UploadRules::Bytes,
+        policy.allow_loopback_http,
+        audit.cloned(),
+    );
     let mut attachments = Vec::with_capacity(request.attachments.len());
     for attachment in request.attachments {
+        if let Err(err) = control.check() {
+            if let Some(audit) = audit {
+                audit.record_upload(audit::UploadAuditOutcome {
+                    endpoint_url: None,
+                    stage: marmot_forensics::AttachmentUploadStage::Http,
+                    outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                    failure_category: Some(marmot_forensics::AttachmentFailureCategory::Cancelled),
+                    http_status: None,
+                    payload_bytes: None,
+                    duration_ms: 0,
+                });
+            }
+            return Err(err);
+        }
         attachments.push(
             upload_encrypted_media_attachment(
                 attachment,
@@ -798,6 +909,8 @@ pub(crate) async fn upload_encrypted_media(
                 &mut mirrors,
                 policy,
                 transport,
+                audit,
+                std::sync::Arc::clone(&control),
             )
             .await?,
         );
@@ -1032,6 +1145,10 @@ impl outgoing::OutgoingDescriptor {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "attachment encryption and Blossom failover take distinct inputs and optional audit handle"
+)]
 async fn upload_encrypted_media_attachment(
     mut request: MediaUploadAttachmentRequest,
     source_epoch: u64,
@@ -1040,44 +1157,67 @@ async fn upload_encrypted_media_attachment(
     mirrors: &mut mirror::MirrorBatch,
     policy: MediaOperationPolicy<'_>,
     transport: &BlossomHttpTransport,
+    audit: Option<&audit::AttachmentAuditRecorder>,
+    control: std::sync::Arc<file_transfer::MediaFileTransferControl>,
 ) -> Result<MediaUploadAttachmentResult, AppError> {
-    if request.plaintext.is_empty() {
-        return Err(AppError::InvalidEncryptedMedia(
-            "media plaintext cannot be empty".into(),
-        ));
-    }
-    validate_media_plaintext_len(request.plaintext.len() as u64)?;
-    sanitize_attachment_plaintext_in_place(&mut request.plaintext)?;
-    validate_media_plaintext_len(request.plaintext.len() as u64)?;
-    let descriptor = outgoing::OutgoingDescriptor::new(
-        request.file_name,
-        &request.media_type,
-        request.dim,
-        request.thumbhash,
-        policy.version,
-    )?;
-    let plaintext_hash: [u8; 32] = Sha256::digest(&request.plaintext).into();
-    let mut nonce = [0_u8; 12];
-    UnwrapErr(SysRng).fill_bytes(&mut nonce);
-    let file_key = derive_media_file_key(
-        media_secret,
-        policy.version,
-        &plaintext_hash,
-        &descriptor.media_type,
-        &descriptor.file_name,
-    )?;
-    let aad = media_aad(
-        policy.version,
-        &plaintext_hash,
-        &descriptor.media_type,
-        &descriptor.file_name,
-    );
-    let cipher = ChaCha20Poly1305::new_from_slice(&file_key)
-        .map_err(|_| AppError::InvalidEncryptedMedia("invalid media key length".into()))?;
-    let mut encrypted = request.plaintext;
-    cipher
-        .encrypt_in_place((&nonce).into(), &aad, &mut encrypted)
-        .map_err(|_| AppError::InvalidEncryptedMedia("media encryption failed".into()))?;
+    let encrypt_started = Instant::now();
+    let raw_len = request.plaintext.len() as u64;
+    type EncryptedUploadPayload = (outgoing::OutgoingDescriptor, [u8; 32], [u8; 12], Vec<u8>);
+    let encrypted = (|| -> Result<EncryptedUploadPayload, AppError> {
+        if request.plaintext.is_empty() {
+            return Err(AppError::InvalidEncryptedMedia(
+                "media plaintext cannot be empty".into(),
+            ));
+        }
+        validate_media_plaintext_len(request.plaintext.len() as u64)?;
+        sanitize_attachment_plaintext_in_place(&mut request.plaintext)?;
+        validate_media_plaintext_len(request.plaintext.len() as u64)?;
+        let descriptor = outgoing::OutgoingDescriptor::new(
+            request.file_name,
+            &request.media_type,
+            request.dim,
+            request.thumbhash,
+            policy.version,
+        )?;
+        let plaintext_hash: [u8; 32] = Sha256::digest(&request.plaintext).into();
+        let mut nonce = [0_u8; 12];
+        UnwrapErr(SysRng).fill_bytes(&mut nonce);
+        let file_key = derive_media_file_key(
+            media_secret,
+            policy.version,
+            &plaintext_hash,
+            &descriptor.media_type,
+            &descriptor.file_name,
+        )?;
+        let aad = media_aad(
+            policy.version,
+            &plaintext_hash,
+            &descriptor.media_type,
+            &descriptor.file_name,
+        );
+        let cipher = ChaCha20Poly1305::new_from_slice(&file_key)
+            .map_err(|_| AppError::InvalidEncryptedMedia("invalid media key length".into()))?;
+        let mut encrypted = request.plaintext;
+        cipher
+            .encrypt_in_place((&nonce).into(), &aad, &mut encrypted)
+            .map_err(|_| AppError::InvalidEncryptedMedia("media encryption failed".into()))?;
+        Ok((descriptor, plaintext_hash, nonce, encrypted))
+    })();
+    let (descriptor, plaintext_hash, nonce, encrypted) = match encrypted {
+        Ok(ok) => ok,
+        Err(err) => {
+            if let Some(audit) = audit {
+                audit.record_upload_error(
+                    None,
+                    Some(marmot_forensics::AttachmentUploadStage::Encrypt),
+                    &err,
+                    Some(raw_len),
+                    encrypt_started,
+                );
+            }
+            return Err(err);
+        }
+    };
     let encrypted_size_bytes = encrypted.len() as u64;
     let ciphertext_digest: [u8; 32] = Sha256::digest(&encrypted).into();
     let ciphertext_sha256 = hex::encode(ciphertext_digest);
@@ -1096,33 +1236,122 @@ async fn upload_encrypted_media_attachment(
             {
                 tried_keys.insert(key);
             }
+            if let Err(err) = control.check() {
+                if let Some(audit) = audit {
+                    audit.record_upload(audit::UploadAuditOutcome {
+                        endpoint_url: None,
+                        stage: marmot_forensics::AttachmentUploadStage::Http,
+                        outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                        failure_category: Some(
+                            marmot_forensics::AttachmentFailureCategory::Cancelled,
+                        ),
+                        http_status: None,
+                        payload_bytes: Some(encrypted_size_bytes),
+                        duration_ms: 0,
+                    });
+                }
+                return Err(err);
+            }
+            let attempt_started = Instant::now();
             let outcome = match blossom::upload_blossom_attachment(
                 server,
                 encrypted_bytes.clone(),
                 ciphertext_digest,
                 &upload_keys,
                 transport,
+                std::sync::Arc::clone(&control),
             )
             .await
             {
-                Ok(url) => descriptor
-                    .build_reference(
-                        policy,
-                        source_epoch,
-                        nonce,
-                        plaintext_hash,
-                        &ciphertext_sha256,
-                        url,
-                    )
-                    .map_err(Into::into),
+                Ok(success) => match descriptor.build_reference(
+                    policy,
+                    source_epoch,
+                    nonce,
+                    plaintext_hash,
+                    &ciphertext_sha256,
+                    success.url,
+                ) {
+                    Ok(reference) => Ok((success.status, reference)),
+                    Err(err) => {
+                        let (_, category) = audit::classify_upload_error(&err);
+                        Err(upload_retry::UploadFailure::verify(
+                            err,
+                            Some(success.status),
+                            category,
+                        ))
+                    }
+                },
                 Err(failure) => Err(failure),
             };
             match outcome {
-                Ok(reference) => break 'upload (server.as_str(), reference),
-                Err(failure) => passes.record(idx, &failure),
+                Ok((status, reference)) => {
+                    if let Some(audit) = audit {
+                        audit.record_upload(audit::UploadAuditOutcome {
+                            endpoint_url: Some(server.as_str()),
+                            stage: marmot_forensics::AttachmentUploadStage::Verify,
+                            outcome: marmot_forensics::AttachmentUploadStatus::Succeeded,
+                            failure_category: None,
+                            http_status: Some(status),
+                            payload_bytes: Some(encrypted_size_bytes),
+                            duration_ms: audit::elapsed_ms(attempt_started),
+                        });
+                    }
+                    break 'upload (server.as_str(), reference);
+                }
+                Err(failure) => {
+                    if let Some(audit) = audit {
+                        audit.record_upload(audit::UploadAuditOutcome {
+                            endpoint_url: Some(server.as_str()),
+                            stage: failure.stage,
+                            outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                            failure_category: Some(failure.category),
+                            http_status: failure.status,
+                            payload_bytes: Some(encrypted_size_bytes),
+                            duration_ms: audit::elapsed_ms(attempt_started),
+                        });
+                    }
+                    if let Err(err) = control.check() {
+                        if failure.category
+                            != marmot_forensics::AttachmentFailureCategory::Cancelled
+                            && let Some(audit) = audit
+                        {
+                            audit.record_upload(audit::UploadAuditOutcome {
+                                endpoint_url: None,
+                                stage: marmot_forensics::AttachmentUploadStage::Http,
+                                outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                                failure_category: Some(
+                                    marmot_forensics::AttachmentFailureCategory::Cancelled,
+                                ),
+                                http_status: None,
+                                payload_bytes: Some(encrypted_size_bytes),
+                                duration_ms: 0,
+                            });
+                        }
+                        return Err(err);
+                    }
+                    passes.record(idx, &failure);
+                }
             }
         }
-        if !passes.next(|| {}).await {
+        let again = tokio::select! {
+            again = passes.next(|| {}) => again,
+            () = control.cancelled() => false,
+        };
+        if let Err(err) = control.check() {
+            if let Some(audit) = audit {
+                audit.record_upload(audit::UploadAuditOutcome {
+                    endpoint_url: None,
+                    stage: marmot_forensics::AttachmentUploadStage::Http,
+                    outcome: marmot_forensics::AttachmentUploadStatus::Failed,
+                    failure_category: Some(marmot_forensics::AttachmentFailureCategory::Cancelled),
+                    http_status: None,
+                    payload_bytes: Some(encrypted_size_bytes),
+                    duration_ms: 0,
+                });
+            }
+            return Err(err);
+        }
+        if !again {
             return Err(passes.into_error());
         }
     };
@@ -1338,6 +1567,7 @@ pub(crate) async fn download_encrypted_media_classified(
     .await
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "download pipeline takes trusted endpoints, fallback endpoints, and host policy explicitly"
@@ -1352,14 +1582,54 @@ pub(crate) async fn download_encrypted_media_classified_with_policy(
     transport: &BlossomHttpTransport,
     telemetry: Option<&PerformanceRecorder>,
 ) -> Result<MediaDownloadResult, AttachmentDownloadFailure> {
+    download_encrypted_media_classified_with_policy_and_observation(
+        reference,
+        key,
+        trusted_endpoints,
+        fallback_endpoints,
+        allow_untrusted_locators,
+        allowed_locator_kinds,
+        transport,
+        telemetry,
+        None,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "download pipeline takes trusted endpoints, fallback endpoints, host policy, and optional audit observation explicitly"
+)]
+pub(crate) async fn download_encrypted_media_classified_with_policy_and_observation(
+    reference: MediaAttachmentReference,
+    key: MediaKey<'_>,
+    trusted_endpoints: &[crate::AppBlobEndpoint],
+    fallback_endpoints: &[crate::AppBlobEndpoint],
+    allow_untrusted_locators: bool,
+    allowed_locator_kinds: &[String],
+    transport: &BlossomHttpTransport,
+    telemetry: Option<&PerformanceRecorder>,
+    audit_observation: Option<&audit::DownloadObservationHandle>,
+) -> Result<MediaDownloadResult, AttachmentDownloadFailure> {
     // Structural validation only: an out-of-policy or client-unsupported locator
     // is judged at fetch time below, where it degrades to an unfetchable outcome
     // rather than a hard "corrupt reference" error.
     reference
         .validate(transport.allow_loopback_http)
-        .map_err(|e| AttachmentDownloadFailure::Stop(e.into()))?;
-    let version = EncryptedMediaVersion::parse(&reference.version)
-        .map_err(AttachmentDownloadFailure::Stop)?;
+        .map_err(|e| {
+            audit::record_download_failure_category(
+                audit_observation,
+                marmot_forensics::AttachmentFailureCategory::Validation,
+            );
+            AttachmentDownloadFailure::Stop(e.into())
+        })?;
+    let version = EncryptedMediaVersion::parse(&reference.version).map_err(|err| {
+        audit::record_download_failure_category(
+            audit_observation,
+            marmot_forensics::AttachmentFailureCategory::Validation,
+        );
+        AttachmentDownloadFailure::Stop(err)
+    })?;
     let encrypted = fetch_encrypted_media_blob(
         &reference,
         trusted_endpoints,
@@ -1368,20 +1638,43 @@ pub(crate) async fn download_encrypted_media_classified_with_policy(
         allowed_locator_kinds,
         transport,
         telemetry,
+        audit_observation,
     )
     .await?;
-    let plaintext_hash =
-        media_hash_from_reference(&reference).map_err(AttachmentDownloadFailure::Stop)?;
+    let plaintext_hash = media_hash_from_reference(&reference).map_err(|err| {
+        audit::record_download_failure_category(
+            audit_observation,
+            marmot_forensics::AttachmentFailureCategory::Validation,
+        );
+        AttachmentDownloadFailure::Stop(err)
+    })?;
     let media_type = match version {
-        EncryptedMediaVersion::V1 => canonical_media_type_v1(&reference.media_type)
-            .map_err(AttachmentDownloadFailure::Stop)?,
-        EncryptedMediaVersion::V2 => canonical_media_type_v2(&reference.media_type)
-            .map_err(AttachmentDownloadFailure::Stop)?,
-    };
-    let nonce = media_nonce_from_reference(&reference).map_err(AttachmentDownloadFailure::Stop)?;
+        EncryptedMediaVersion::V1 => canonical_media_type_v1(&reference.media_type),
+        EncryptedMediaVersion::V2 => canonical_media_type_v2(&reference.media_type),
+    }
+    .map_err(|err| {
+        audit::record_download_failure_category(
+            audit_observation,
+            marmot_forensics::AttachmentFailureCategory::Validation,
+        );
+        AttachmentDownloadFailure::Stop(err)
+    })?;
+    let nonce = media_nonce_from_reference(&reference).map_err(|err| {
+        audit::record_download_failure_category(
+            audit_observation,
+            marmot_forensics::AttachmentFailureCategory::Validation,
+        );
+        AttachmentDownloadFailure::Stop(err)
+    })?;
     let file_key = zeroize::Zeroizing::new(
         key.file_key(version, &plaintext_hash, &media_type, &reference.file_name)
-            .map_err(|e| AttachmentDownloadFailure::Stop(media_download_failure(e)))?,
+            .map_err(|e| {
+                audit::record_download_failure_category(
+                    audit_observation,
+                    marmot_forensics::AttachmentFailureCategory::Crypto,
+                );
+                AttachmentDownloadFailure::Stop(media_download_failure(e))
+            })?,
     );
     let aad = media_aad(version, &plaintext_hash, &media_type, &reference.file_name);
     if let Some(resume) = &transport.resume {
@@ -1403,6 +1696,10 @@ pub(crate) async fn download_encrypted_media_classified_with_policy(
         decrypted.is_ok(),
     );
     decrypted.map_err(|detail| {
+        audit::record_download_failure_category(
+            audit_observation,
+            marmot_forensics::AttachmentFailureCategory::IntegrityMismatch,
+        );
         AttachmentDownloadFailure::Stop(AppError::MediaDownloadFailed(detail.into()))
     })?;
     if let Some(resume) = &transport.resume {
@@ -1418,6 +1715,10 @@ pub(crate) async fn download_encrypted_media_classified_with_policy(
         verified,
     );
     if !verified {
+        audit::record_download_failure_category(
+            audit_observation,
+            marmot_forensics::AttachmentFailureCategory::IntegrityMismatch,
+        );
         return Err(AttachmentDownloadFailure::Stop(
             AppError::MediaDownloadFailed("media plaintext hash does not match reference".into()),
         ));
@@ -1459,11 +1760,16 @@ async fn fetch_encrypted_media_blob_with_observer(
         allowed_locator_kinds,
         transport,
         telemetry,
+        None,
     )
     .await
     .map_err(AttachmentDownloadFailure::into_error)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ordered Blossom fetch takes policy, transport, telemetry, and optional audit observation"
+)]
 async fn fetch_encrypted_media_blob(
     reference: &MediaAttachmentReference,
     trusted_endpoints: &[crate::AppBlobEndpoint],
@@ -1472,6 +1778,7 @@ async fn fetch_encrypted_media_blob(
     allowed_locator_kinds: &[String],
     transport: &BlossomHttpTransport,
     telemetry: Option<&PerformanceRecorder>,
+    audit_observation: Option<&audit::DownloadObservationHandle>,
 ) -> Result<Vec<u8>, AttachmentDownloadFailure> {
     // Fetchability is judged against CURRENT policy + current client support.
     // This client only fetches `blossom-v1`, so if the group's current policy
@@ -1479,6 +1786,10 @@ async fn fetch_encrypted_media_blob(
     // reference degrades to unfetchable (not invalid): the reference may still
     // be valid and the message delivered, only the blob is unreachable here.
     if !locator_kind_allowed(BLOSSOM_LOCATOR_KIND_V1, allowed_locator_kinds) {
+        audit::record_download_failure_category(
+            audit_observation,
+            marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+        );
         return Err(
             AppError::MediaUnfetchable("media reference has no supported locators".into()).into(),
         );
@@ -1506,6 +1817,10 @@ async fn fetch_encrypted_media_blob(
     };
     let candidates = safe_candidates(allow_untrusted_locators);
     if candidates.is_empty() {
+        audit::record_download_failure_category(
+            audit_observation,
+            marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+        );
         return Err(
             AppError::MediaUnfetchable("media reference has no supported locators".into()).into(),
         );
@@ -1517,11 +1832,14 @@ async fn fetch_encrypted_media_blob(
     let mut terminal_failure = false;
     let mut saw_not_found = false;
     let mut saw_other_terminal = false;
+    let mut candidate_observations = Vec::new();
     let expected_hash = &reference.ciphertext_sha256;
     let candidate_count = candidates.len();
     let download_deadline = tokio::time::Instant::now() + transport.transfer_timeout();
     for (index, candidate) in candidates.into_iter().enumerate() {
         let candidate_started = Instant::now();
+        let candidate_obs = audit::new_candidate_download_observation(audit_observation);
+        audit::record_download_endpoint(candidate_obs.as_ref(), &candidate);
         // A URL that commits to a different blob cannot serve this
         // reference: the locator is unusable, so this candidate is
         // unfetchable rather than a failed download.
@@ -1531,6 +1849,14 @@ async fn fetch_encrypted_media_blob(
             None => Some("Blossom locator URL did not include encrypted blob hash"),
         };
         if let Some(reason) = mismatch {
+            audit::record_download_failure_category(
+                candidate_obs.as_ref(),
+                marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+            );
+            candidate_observations.push(audit::CandidateDownloadObservation {
+                kind: audit::CandidateFailureKind::PolicyRefusal,
+                outcome: audit::snapshot_download_observation(candidate_obs.as_ref()),
+            });
             record_candidate_failure(&mut last_error, AppError::MediaUnfetchable(reason.into()));
             record_locator_failover_if_needed(telemetry, candidate_started, index, candidate_count);
             continue;
@@ -1539,6 +1865,14 @@ async fn fetch_encrypted_media_blob(
             .saturating_duration_since(tokio::time::Instant::now())
             .is_zero()
         {
+            audit::replace_download_observation(
+                audit_observation,
+                audit::AttachmentEndpointOutcome {
+                    endpoint_url: None,
+                    http_status: None,
+                    failure_category: Some(marmot_forensics::AttachmentFailureCategory::Timeout),
+                },
+            );
             return Err(AppError::MediaDownloadFailed("media download timed out".into()).into());
         }
         let now = tokio::time::Instant::now();
@@ -1554,12 +1888,13 @@ async fn fetch_encrypted_media_blob(
                 .map(|endpoint| endpoint.base_url.clone())
                 .collect::<Vec<_>>()
         });
-        let fetched = blossom::fetch_blossom_blob_classified_until_with_origins(
+        let fetched = blossom::fetch_blossom_blob_classified_until_with_origins_and_observation(
             &candidate,
             transport,
             telemetry,
             candidate_deadline,
             redirect_origins,
+            candidate_obs.as_ref(),
         )
         .await;
         match fetched {
@@ -1577,20 +1912,34 @@ async fn fetch_encrypted_media_blob(
                     matches,
                 );
                 if matches {
+                    audit::replace_download_observation(
+                        audit_observation,
+                        audit::snapshot_download_observation(candidate_obs.as_ref()),
+                    );
                     return Ok(bytes);
                 }
+                audit::record_download_failure_category(
+                    candidate_obs.as_ref(),
+                    marmot_forensics::AttachmentFailureCategory::IntegrityMismatch,
+                );
                 if let Some(resume) = &transport.resume {
                     let _ = resume.clear(Some(&blob.response_url)).await;
                 }
-                if blob.resumed {
+                let kind = if blob.resumed {
                     // Range headers alone cannot prove the server supplied the
                     // correct suffix. Discard the checkpoint and let the durable
                     // retry fetch from zero; a fresh hash miss stays terminal.
                     retryable_failure = true;
+                    audit::CandidateFailureKind::Retryable
                 } else {
                     integrity_failure = true;
                     terminal_failure = true;
-                }
+                    audit::CandidateFailureKind::Integrity
+                };
+                candidate_observations.push(audit::CandidateDownloadObservation {
+                    kind,
+                    outcome: audit::snapshot_download_observation(candidate_obs.as_ref()),
+                });
                 record_candidate_failure(
                     &mut last_error,
                     AppError::MediaDownloadFailed(
@@ -1599,21 +1948,42 @@ async fn fetch_encrypted_media_blob(
                 );
             }
             Err(err) => {
-                match &err {
+                audit::ensure_download_failure_category(candidate_obs.as_ref(), &err);
+                let kind = match &err {
                     AttachmentDownloadFailure::FileRequired => {
+                        audit::replace_download_observation(
+                            audit_observation,
+                            audit::snapshot_download_observation(candidate_obs.as_ref()),
+                        );
                         return Err(AttachmentDownloadFailure::FileRequired);
                     }
                     // Disk is the constraint, not this locator: another candidate
                     // cannot help, and its checkpoint must stay for readmission.
-                    AttachmentDownloadFailure::StorageBlocked { .. } => return Err(err),
-                    AttachmentDownloadFailure::SizeLimit(_, limit) => size_failure = Some(*limit),
+                    AttachmentDownloadFailure::StorageBlocked { .. } => {
+                        audit::replace_download_observation(
+                            audit_observation,
+                            audit::snapshot_download_observation(candidate_obs.as_ref()),
+                        );
+                        return Err(err);
+                    }
+                    AttachmentDownloadFailure::SizeLimit(_, limit) => {
+                        size_failure = Some(*limit);
+                        audit::CandidateFailureKind::SizeLimit
+                    }
                     AttachmentDownloadFailure::MissingBlob(_) => {
                         terminal_failure = true;
                         saw_not_found = true;
+                        audit::CandidateFailureKind::NotFound
+                    }
+                    AttachmentDownloadFailure::Stop(AppError::UnsafeMediaFetch(_)) => {
+                        terminal_failure = true;
+                        saw_other_terminal = true;
+                        audit::CandidateFailureKind::PolicyRefusal
                     }
                     AttachmentDownloadFailure::Stop(_) => {
                         terminal_failure = true;
                         saw_other_terminal = true;
+                        audit::CandidateFailureKind::Terminal
                     }
                     AttachmentDownloadFailure::UntrustedHost {
                         missing_on_trusted, ..
@@ -1621,15 +1991,25 @@ async fn fetch_encrypted_media_blob(
                         terminal_failure = true;
                         if *missing_on_trusted {
                             saw_not_found = true;
+                            audit::CandidateFailureKind::NotFound
                         } else {
                             saw_other_terminal = true;
+                            audit::CandidateFailureKind::Terminal
                         }
                     }
                     AttachmentDownloadFailure::Retry(AppError::UnsafeMediaFetch(_)) => {
                         saw_other_terminal = true;
+                        audit::CandidateFailureKind::PolicyRefusal
                     }
-                    AttachmentDownloadFailure::Retry(_) => retryable_failure = true,
-                }
+                    AttachmentDownloadFailure::Retry(_) => {
+                        retryable_failure = true;
+                        audit::CandidateFailureKind::Retryable
+                    }
+                };
+                candidate_observations.push(audit::CandidateDownloadObservation {
+                    kind,
+                    outcome: audit::snapshot_download_observation(candidate_obs.as_ref()),
+                });
                 record_candidate_failure(&mut last_error, media_download_failure(err.into_error()));
             }
         }
@@ -1638,16 +2018,98 @@ async fn fetch_encrypted_media_blob(
     let error =
         last_error.unwrap_or_else(|| AppError::MediaDownloadFailed("download failed".into()));
     if !retryable_failure && let Some(limit) = size_failure.filter(|_| !integrity_failure) {
+        audit::replace_download_observation(
+            audit_observation,
+            audit::select_aggregate_observation(
+                &candidate_observations,
+                |k| k == audit::CandidateFailureKind::SizeLimit,
+                marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+            ),
+        );
         Err(AttachmentDownloadFailure::SizeLimit(error, limit))
     } else if terminal_failure && !retryable_failure {
+        let has_non_policy_terminal = candidate_observations.iter().any(|c| {
+            matches!(
+                c.kind,
+                audit::CandidateFailureKind::Integrity
+                    | audit::CandidateFailureKind::NotFound
+                    | audit::CandidateFailureKind::Terminal
+            )
+        });
         if !allow_untrusted_locators && safe_candidates(true).len() > candidate_count {
+            let aggregate = if integrity_failure {
+                audit::select_aggregate_observation(
+                    &candidate_observations,
+                    |k| k == audit::CandidateFailureKind::Integrity,
+                    marmot_forensics::AttachmentFailureCategory::IntegrityMismatch,
+                )
+            } else if has_non_policy_terminal {
+                audit::select_aggregate_observation(
+                    &candidate_observations,
+                    |k| {
+                        matches!(
+                            k,
+                            audit::CandidateFailureKind::NotFound
+                                | audit::CandidateFailureKind::Terminal
+                        )
+                    },
+                    marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+                )
+            } else {
+                audit::select_aggregate_observation(
+                    &candidate_observations,
+                    |_| true,
+                    marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+                )
+            };
+            audit::replace_download_observation(audit_observation, aggregate);
             return Err(AttachmentDownloadFailure::UntrustedHost {
                 error,
                 missing_on_trusted: !integrity_failure && saw_not_found && !saw_other_terminal,
             });
         }
+        let selected = if integrity_failure {
+            audit::select_aggregate_observation(
+                &candidate_observations,
+                |k| k == audit::CandidateFailureKind::Integrity,
+                marmot_forensics::AttachmentFailureCategory::IntegrityMismatch,
+            )
+        } else if has_non_policy_terminal {
+            audit::select_aggregate_observation(
+                &candidate_observations,
+                |k| {
+                    matches!(
+                        k,
+                        audit::CandidateFailureKind::NotFound
+                            | audit::CandidateFailureKind::Terminal
+                    )
+                },
+                marmot_forensics::AttachmentFailureCategory::Other,
+            )
+        } else {
+            audit::select_aggregate_observation(
+                &candidate_observations,
+                |k| k == audit::CandidateFailureKind::PolicyRefusal,
+                marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+            )
+        };
+        audit::replace_download_observation(audit_observation, selected);
         Err(AttachmentDownloadFailure::Stop(error))
     } else {
+        let selected = if retryable_failure {
+            audit::select_aggregate_observation(
+                &candidate_observations,
+                |k| k == audit::CandidateFailureKind::Retryable,
+                marmot_forensics::AttachmentFailureCategory::Other,
+            )
+        } else {
+            audit::select_aggregate_observation(
+                &candidate_observations,
+                |k| k == audit::CandidateFailureKind::PolicyRefusal,
+                marmot_forensics::AttachmentFailureCategory::PolicyBlocked,
+            )
+        };
+        audit::replace_download_observation(audit_observation, selected);
         Err(AttachmentDownloadFailure::Retry(error))
     }
 }

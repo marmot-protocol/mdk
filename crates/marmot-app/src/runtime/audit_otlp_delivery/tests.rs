@@ -361,6 +361,7 @@ async fn a_group_image_change_delivers_v5_rows() {
             read_state: Default::default(),
             relay_checks: tokio::sync::watch::channel(Default::default()).1,
             tasks: Default::default(),
+            media_audit: crate::media::audit::MediaAuditSink::disabled(),
         },
     );
 

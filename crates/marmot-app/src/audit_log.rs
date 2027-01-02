@@ -40,6 +40,157 @@ pub(crate) use retention::{AuditRetentionWorker, cleanup_expired_audit_logs};
 pub(crate) type AuditRecorderSlot =
     std::sync::Arc<std::sync::Mutex<Option<marmot_forensics::WeakRecorder>>>;
 
+#[derive(Debug, Default)]
+struct AuditConsentState {
+    /// Monotonic counter incremented on every opt-out (`enabled: false`). Never
+    /// decrements, so a disable followed by a re-enable during reconnect still
+    /// invalidates any reconnect buffer captured before the opt-out.
+    opt_out_generation: u64,
+    /// Monotonic sequence bumped whenever a write starts or finishes so a stale
+    /// `audit_log_settings()` read that overlapped a write cannot overwrite the
+    /// cached switch.
+    write_seq: u64,
+    /// Number of `set_audit_log_settings` calls currently in flight.
+    in_flight_writes: usize,
+    /// Last authoritative persisted switch observed in this process.
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AuditConsentReadToken {
+    write_seq: u64,
+    clean: bool,
+}
+
+pub(crate) struct AuditConsentWriteGuard<'a> {
+    tracker: &'a AuditConsentTracker,
+    committed: bool,
+}
+
+impl AuditConsentWriteGuard<'_> {
+    pub(crate) fn commit(mut self, enabled: bool) {
+        let mut state = self
+            .tracker
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.in_flight_writes = state.in_flight_writes.saturating_sub(1);
+        state.write_seq = state.write_seq.wrapping_add(1);
+        state.enabled = enabled;
+        self.committed = true;
+    }
+}
+
+impl Drop for AuditConsentWriteGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut state = self
+                .tracker
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.in_flight_writes = state.in_flight_writes.saturating_sub(1);
+            state.write_seq = state.write_seq.wrapping_add(1);
+        }
+    }
+}
+
+/// Process-local consent tracker pairing persisted `audit_log_settings` writes
+/// with a monotonic `opt_out_generation`.
+///
+/// Serializes settings writes without holding its state mutex across SQLite
+/// I/O, prevents stale reads from overwriting a newer opt-out, and lets
+/// [`crate::media::audit::MediaAuditSink`] invalidate buffered reconnect rows
+/// across an off-then-on toggle.
+#[derive(Debug, Default)]
+pub(crate) struct AuditConsentTracker {
+    write_serialize: std::sync::Mutex<()>,
+    state: std::sync::Mutex<AuditConsentState>,
+}
+
+impl AuditConsentTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Standalone tracker for direct `SharedRecorder` wrappers without a
+    /// [`MarmotApp`]-scoped reconnect lifecycle.
+    pub(crate) fn enabled_standalone() -> Self {
+        Self {
+            write_serialize: std::sync::Mutex::new(()),
+            state: std::sync::Mutex::new(AuditConsentState {
+                opt_out_generation: 0,
+                write_seq: 0,
+                in_flight_writes: 0,
+                enabled: true,
+            }),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> (u64, bool) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.opt_out_generation, state.enabled)
+    }
+
+    pub(crate) fn is_valid_for_generation(&self, generation: u64) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.enabled && state.opt_out_generation == generation
+    }
+
+    pub(crate) fn begin_read(&self) -> AuditConsentReadToken {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        AuditConsentReadToken {
+            write_seq: state.write_seq,
+            clean: state.in_flight_writes == 0,
+        }
+    }
+
+    pub(crate) fn finish_read(&self, token: AuditConsentReadToken, enabled: bool) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if token.clean && state.in_flight_writes == 0 && state.write_seq == token.write_seq {
+            if state.enabled && !enabled {
+                state.opt_out_generation = state.opt_out_generation.wrapping_add(1);
+            }
+            state.enabled = enabled;
+        }
+    }
+
+    pub(crate) fn lock_write(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write_serialize
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn begin_write(&self, enabled: bool) -> AuditConsentWriteGuard<'_> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.write_seq = state.write_seq.wrapping_add(1);
+        state.in_flight_writes = state.in_flight_writes.saturating_add(1);
+        if !enabled {
+            state.opt_out_generation = state.opt_out_generation.wrapping_add(1);
+            state.enabled = false;
+        }
+        AuditConsentWriteGuard {
+            tracker: self,
+            committed: false,
+        }
+    }
+}
+
 const AUDIT_DEVICE_ID_FILE: &str = "audit-device-id";
 /// Always-on, append-only per-account key-reveal audit log (mdk#543).
 /// The name matches the `audit-*.jsonl` glob so it is enumerable via
@@ -341,9 +492,13 @@ impl MarmotApp {
     }
 
     pub fn audit_log_settings(&self) -> Result<AuditLogSettings, AppError> {
-        Ok(audit_log_settings_from_storage(
-            self.shared_storage()?.audit_log_settings()?,
-        ))
+        let read_token = self.inner.audit_consent.begin_read();
+        let settings =
+            audit_log_settings_from_storage(self.shared_storage()?.audit_log_settings()?);
+        self.inner
+            .audit_consent
+            .finish_read(read_token, settings.enabled);
+        Ok(settings)
     }
 
     pub fn set_audit_log_settings(
@@ -353,9 +508,22 @@ impl MarmotApp {
         // A disable, clear, or later re-enable must invalidate an old HTTP
         // result even when the persisted switch ends up enabled again.
         let _mutation = self.inner.audit_export_lifecycle.mutate_all();
-        self.shared_storage()?
-            .set_audit_log_settings(&audit_log_settings_to_storage(settings.clone()))?;
+        // Open shared storage before acquiring `write_serialize` so the write
+        // lock never nests around `storage_lifecycle` admission.
+        let storage = self.shared_storage()?;
+        let _write_lock = self.inner.audit_consent.lock_write();
+        let in_flight = self.inner.audit_consent.begin_write(settings.enabled);
+        storage.set_audit_log_settings(&audit_log_settings_to_storage(settings.clone()))?;
+        in_flight.commit(settings.enabled);
         Ok(settings)
+    }
+
+    pub(crate) fn audit_consent_tracker(&self) -> std::sync::Arc<AuditConsentTracker> {
+        std::sync::Arc::clone(&self.inner.audit_consent)
+    }
+
+    pub(crate) fn audit_consent_valid_for_generation(&self, generation: u64) -> bool {
+        self.inner.audit_consent.is_valid_for_generation(generation)
     }
 
     pub(crate) fn audit_delivery_active_path(&self, label: &str) -> Result<PathBuf, AppError> {
@@ -825,6 +993,53 @@ mod tests {
 
         let reopened = MarmotApp::with_relay(dir.path(), "wss://relay.example");
         assert_eq!(reopened.audit_log_settings().unwrap(), stored);
+    }
+
+    #[test]
+    fn overlapping_audit_log_settings_read_cannot_overwrite_opt_out_or_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let tracker = app.audit_consent_tracker();
+
+        app.set_audit_log_settings(AuditLogSettings { enabled: true })
+            .unwrap();
+        let (gen_before, enabled_before) = tracker.snapshot();
+        assert!(enabled_before);
+
+        // Simulate a reader that started before a concurrent disable and read
+        // `enabled = true` from SQLite before pausing.
+        let stale_read = tracker.begin_read();
+
+        // Another thread disables audit logging and persists `false`.
+        app.set_audit_log_settings(AuditLogSettings { enabled: false })
+            .unwrap();
+        let (gen_after_opt_out, enabled_after_opt_out) = tracker.snapshot();
+        assert!(!enabled_after_opt_out);
+        assert_ne!(gen_after_opt_out, gen_before);
+
+        // The paused reader finishes with its stale `true`: it must not
+        // overwrite the newer opt-out or restore the old consent generation.
+        tracker.finish_read(stale_read, true);
+        assert_eq!(tracker.snapshot(), (gen_after_opt_out, false));
+        assert!(!tracker.is_valid_for_generation(gen_before));
+        assert!(!tracker.is_valid_for_generation(gen_after_opt_out));
+
+        // A read that started while a write was in flight is likewise ignored.
+        {
+            let _write_lock = tracker.lock_write();
+            let in_flight = tracker.begin_write(false);
+            let overlapping_in_flight_read = tracker.begin_read();
+            in_flight.commit(false);
+            tracker.finish_read(overlapping_in_flight_read, true);
+        }
+        assert!(!tracker.snapshot().1);
+
+        // After terminal storage closure, the tracker still fails closed for
+        // the invalidated generation and storage reads fail closed.
+        app.close_storage().unwrap();
+        assert!(app.audit_log_settings().is_err());
+        assert!(!app.audit_consent_valid_for_generation(gen_before));
+        assert!(!tracker.snapshot().1);
     }
 
     #[test]

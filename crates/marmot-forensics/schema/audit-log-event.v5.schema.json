@@ -2853,6 +2853,12 @@
         },
         {
           "$ref": "#/$defs/OperationalEvent_sibling_recovery_changed"
+        },
+        {
+          "$ref": "#/$defs/OperationalEvent_attachment_upload_outcome"
+        },
+        {
+          "$ref": "#/$defs/OperationalEvent_attachment_download_outcome"
         }
       ]
     },
@@ -3655,6 +3661,72 @@
         "read_back_confirmed",
         "echo_confirmed",
         "given_up"
+      ]
+    },
+    "Operational_attachmentUploadStage": {
+      "enum": [
+        "encrypt",
+        "auth",
+        "http",
+        "verify"
+      ]
+    },
+    "Operational_attachmentUploadStatus": {
+      "enum": [
+        "succeeded",
+        "failed"
+      ]
+    },
+    "Operational_attachmentDownloadStatus": {
+      "enum": [
+        "completed",
+        "retryable_failure",
+        "terminal_failure",
+        "blocked"
+      ]
+    },
+    "Operational_attachmentFailureCategory": {
+      "enum": [
+        "validation",
+        "crypto",
+        "staging",
+        "storage_full",
+        "local_io",
+        "policy_blocked",
+        "auth_signing",
+        "dns",
+        "connect",
+        "timeout",
+        "rate_limited",
+        "client_rejected",
+        "server_error",
+        "redirect",
+        "invalid_response",
+        "integrity_mismatch",
+        "stale_epoch",
+        "cancelled",
+        "other"
+      ]
+    },
+    "Operational_httpStatusClass": {
+      "enum": [
+        "1xx",
+        "2xx",
+        "3xx",
+        "4xx",
+        "5xx"
+      ]
+    },
+    "Operational_attachmentByteSizeBucket": {
+      "enum": [
+        "unknown",
+        "under_64_kib",
+        "from_64_to_256_kib",
+        "from_256_kib_to_1_mib",
+        "from_1_to_4_mib",
+        "from_4_to_16_mib",
+        "from_16_to_64_mib",
+        "over_64_mib"
       ]
     },
     "Operational_siblingRecoveryRole": {
@@ -5923,6 +5995,82 @@
         },
         "outcome_reason": {
           "$ref": "#/$defs/Operational_siblingRecoveryReason"
+        },
+        "record_context": {
+          "$ref": "#/$defs/Operational_auditEventContext"
+        }
+      }
+    },
+    "OperationalEvent_attachment_upload_outcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "stage",
+        "outcome",
+        "byte_size_bucket",
+        "duration_ms"
+      ],
+      "properties": {
+        "type": {
+          "const": "attachment_upload_outcome"
+        },
+        "endpoint_ref": {
+          "$ref": "#/$defs/EndpointRef"
+        },
+        "stage": {
+          "$ref": "#/$defs/Operational_attachmentUploadStage"
+        },
+        "outcome": {
+          "$ref": "#/$defs/Operational_attachmentUploadStatus"
+        },
+        "failure_category": {
+          "$ref": "#/$defs/Operational_attachmentFailureCategory"
+        },
+        "http_status_class": {
+          "$ref": "#/$defs/Operational_httpStatusClass"
+        },
+        "byte_size_bucket": {
+          "$ref": "#/$defs/Operational_attachmentByteSizeBucket"
+        },
+        "duration_ms": {
+          "$ref": "#/$defs/Operational_u64"
+        },
+        "record_context": {
+          "$ref": "#/$defs/Operational_auditEventContext"
+        }
+      }
+    },
+    "OperationalEvent_attachment_download_outcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "outcome",
+        "retry_count",
+        "duration_ms"
+      ],
+      "properties": {
+        "type": {
+          "const": "attachment_download_outcome"
+        },
+        "endpoint_ref": {
+          "$ref": "#/$defs/EndpointRef"
+        },
+        "outcome": {
+          "$ref": "#/$defs/Operational_attachmentDownloadStatus"
+        },
+        "failure_category": {
+          "$ref": "#/$defs/Operational_attachmentFailureCategory"
+        },
+        "http_status_class": {
+          "$ref": "#/$defs/Operational_httpStatusClass"
+        },
+        "retry_count": {
+          "$ref": "#/$defs/Operational_u64"
+        },
+        "duration_ms": {
+          "$ref": "#/$defs/Operational_u64"
         },
         "record_context": {
           "$ref": "#/$defs/Operational_auditEventContext"

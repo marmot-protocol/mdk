@@ -35,11 +35,16 @@ use sha2::{Digest, Sha256};
 /// expiry of closed files; daily sealing keeps that policy at day granularity.
 const AUDIT_LOG_SEGMENT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
+mod attachment;
 mod pending_commit;
 mod recovery;
 mod refusal;
 mod shared;
 mod sibling_recovery;
+pub use attachment::{
+    AttachmentByteSizeBucket, AttachmentDownloadStatus, AttachmentFailureCategory,
+    AttachmentUploadStage, AttachmentUploadStatus, HttpStatusClass,
+};
 pub use pending_commit::PendingCommitChange;
 pub use recovery::{
     EoseRepairReceiver, EoseRepairTrigger, RECOVERY_AUDIT_MAX_ENDPOINTS,
@@ -1588,6 +1593,45 @@ pub enum AuditEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcome_reason: Option<SiblingRecoveryReason>,
     },
+    /// Outcome of one encrypted-media Blossom upload attempt or pre-upload
+    /// failure (`marmot-protocol/mdk#4093`).
+    ///
+    /// `endpoint_url` is exported as a one-way `endpoint_ref` digest (never
+    /// a raw URL); all other fields are closed enums, size buckets, or
+    /// durations. Zero filenames, MIME types, keys, plaintext, or tokens.
+    /// v5 only.
+    AttachmentUploadOutcome {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint_url: Option<String>,
+        stage: AttachmentUploadStage,
+        outcome: AttachmentUploadStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_category: Option<AttachmentFailureCategory>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        http_status_class: Option<HttpStatusClass>,
+        byte_size_bucket: AttachmentByteSizeBucket,
+        duration_ms: u64,
+    },
+    /// Outcome of one encrypted-media attachment download or acquisition
+    /// settlement (`marmot-protocol/mdk#4093`).
+    ///
+    /// `endpoint_url` is exported as a one-way `endpoint_ref` digest (never
+    /// a raw URL); `retry_count` counts prior charged attempts (`0` for
+    /// interactive downloads and pre-claim rows; refunded parks do not
+    /// increment `retry_count` for subsequent retries). All other fields are
+    /// closed enums or millisecond durations. Zero filenames, MIME types, keys,
+    /// plaintext, or tokens. v5 only.
+    AttachmentDownloadOutcome {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint_url: Option<String>,
+        outcome: AttachmentDownloadStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_category: Option<AttachmentFailureCategory>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        http_status_class: Option<HttpStatusClass>,
+        retry_count: u64,
+        duration_ms: u64,
+    },
 }
 
 impl AuditEventKind {
@@ -1657,6 +1701,8 @@ impl AuditEventKind {
             AuditEventKind::RecoveryRunnerChanged { .. } => "recovery_runner_changed",
             AuditEventKind::PendingCommitChanged { .. } => "pending_commit_changed",
             AuditEventKind::SiblingRecoveryChanged { .. } => "sibling_recovery_changed",
+            AuditEventKind::AttachmentUploadOutcome { .. } => "attachment_upload_outcome",
+            AuditEventKind::AttachmentDownloadOutcome { .. } => "attachment_download_outcome",
         }
     }
 }
