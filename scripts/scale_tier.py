@@ -44,6 +44,8 @@ class StepSpec:
     test_threads: int | None = None
     profile: str = "ci"
     success_output: str | None = None
+    # Packages rebuilt with debug assertions inside the optimized profile.
+    debug_assertion_packages: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -201,6 +203,9 @@ LANES: tuple[LaneSpec, ...] = (
                 expected_tests=CROSS_ROUTE_SOAK_TESTS,
                 release=True,
                 test_threads=1,
+                # The app-runtime soak compares against the engine's legacy
+                # profile, which release builds leave out.
+                debug_assertion_packages=("cgka-engine", "cgka-conformance-simulator"),
             ),
         ),
     ),
@@ -300,6 +305,14 @@ def _validate_strfry_options(args: argparse.Namespace) -> tuple[str, tuple[int, 
     return strfry_url, members_list, restart_cmd
 
 
+def _debug_assertion_args(step: StepSpec) -> list[str]:
+    return [
+        arg
+        for name in step.debug_assertion_packages
+        for arg in ("--config", f"profile.release.package.{name}.debug-assertions=true")
+    ]
+
+
 def build_nextest_run_cmd(
     step: StepSpec,
     *,
@@ -308,6 +321,7 @@ def build_nextest_run_cmd(
     cmd: list[str] = ["cargo", "nextest", "run"]
     if step.release:
         cmd.append("--release")
+    cmd.extend(_debug_assertion_args(step))
     cmd.extend(["-p", step.package])
     cmd.extend(step.target_args)
     cmd.extend([
@@ -342,6 +356,7 @@ def build_nextest_list_cmd(step: StepSpec) -> list[str]:
     cmd: list[str] = ["cargo", "nextest", "list"]
     if step.release:
         cmd.append("--release")
+    cmd.extend(_debug_assertion_args(step))
     cmd.extend(["-p", step.package])
     cmd.extend(step.target_args)
     cmd.extend([
