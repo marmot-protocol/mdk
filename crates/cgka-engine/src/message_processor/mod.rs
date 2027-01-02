@@ -123,42 +123,6 @@ pub(crate) struct LocalGroupTermination {
     preserve_leave_request: bool,
 }
 
-/// Persist the entire terminal transition inside the caller's transaction.
-/// No engine events, caches, or capacity counters change before commit.
-/// Pass `preserve_leave_request = true` when `marmot#574` Commit-first covered
-/// removal keeps an active `Leaving` gate durable until replacement installs
-/// or the grant expires/discards.
-pub(crate) fn prepare_local_group_termination_with_options<S: StorageProvider>(
-    storage: &S,
-    mut record: cgka_traits::group::Group,
-    preserve_leave_request: bool,
-) -> Result<LocalGroupTermination, EngineError> {
-    let voluntary = storage.leave_request(&record.id)?.is_some();
-    let newly_removed = !record.removed;
-    if record.disbanded.is_none() {
-        record.removed = true;
-        storage.put_group_keeping_roster(&record)?;
-    }
-    let group_id = &record.id;
-    storage.delete_deferred_peel_generation(group_id)?;
-    let queued = storage.list_queued_outbound_intents(group_id)?;
-    for intent in &queued {
-        storage.delete_queued_outbound_intent(&intent.id)?;
-    }
-    let retired = fail_deferred_peel_rows_in_terminal_group(storage, group_id)?;
-    if !preserve_leave_request {
-        storage.clear_leave_request(group_id)?;
-    }
-    Ok(LocalGroupTermination {
-        queued,
-        retired,
-        voluntary,
-        disbanded: record.disbanded.is_some(),
-        newly_removed,
-        preserve_leave_request,
-    })
-}
-
 pub(crate) const MAX_CONVERGENCE_REPROCESSING_PASSES: usize = 16;
 pub(crate) const SELF_REMOVE_AUTO_COMMIT_JITTER_MIN_MS: u64 = 250;
 pub(crate) const SELF_REMOVE_AUTO_COMMIT_JITTER_SPAN_MS: u64 = 1_750;
@@ -5629,9 +5593,90 @@ impl<S: StorageProvider> Engine<S> {
             let record = self.live_group_record_in(storage, group_id)?;
             let preserve_leave_request =
                 self.has_live_covered_sibling_recovery_grant_in(storage, group_id)?;
-            prepare_local_group_termination_with_options(storage, record, preserve_leave_request)
+            self.prepare_local_group_termination_with_options(
+                storage,
+                record,
+                preserve_leave_request,
+            )
         })?;
         Ok(self.finish_local_group_termination(group_id, prepared, announce_transition))
+    }
+
+    /// Persist the entire terminal transition inside the caller's transaction.
+    /// No engine events, caches, or capacity counters change before commit.
+    /// Pass `preserve_leave_request = true` when `marmot#574` Commit-first covered
+    /// removal keeps an active `Leaving` gate durable until replacement installs
+    /// or the grant expires/discards.
+    pub(crate) fn prepare_local_group_termination_with_options(
+        &self,
+        storage: &S,
+        mut record: cgka_traits::group::Group,
+        preserve_leave_request: bool,
+    ) -> Result<LocalGroupTermination, EngineError> {
+        let newly_removed = !record.removed;
+        if record.disbanded.is_none() {
+            record.removed = true;
+            storage.put_group_keeping_roster(&record)?;
+        }
+        let group_id = &record.id;
+        storage.delete_deferred_peel_generation(group_id)?;
+        let queued = storage.list_queued_outbound_intents(group_id)?;
+        if preserve_leave_request && storage.leave_request(group_id)?.is_none() {
+            self.record_queued_leave_for_replacement_in(storage, group_id, &queued)?;
+        }
+        let voluntary = storage.leave_request(group_id)?.is_some();
+        for intent in &queued {
+            storage.delete_queued_outbound_intent(&intent.id)?;
+        }
+        let retired = fail_deferred_peel_rows_in_terminal_group(storage, group_id)?;
+        if !preserve_leave_request {
+            storage.clear_leave_request(group_id)?;
+        }
+        Ok(LocalGroupTermination {
+            queued,
+            retired,
+            voluntary,
+            disbanded: record.disbanded.is_some(),
+            newly_removed,
+            preserve_leave_request,
+        })
+    }
+
+    /// A leave that still waits in the queue is as durable a promise as a
+    /// recorded one. The queue ends with this copy, so the leave has to wait for
+    /// the replacement as a request. A request steps an admin down, which an
+    /// admin's plain `Leave` never asked for: that one ends with the queue.
+    fn record_queued_leave_for_replacement_in(
+        &self,
+        storage: &S,
+        group_id: &GroupId,
+        queued: &[QueuedOutboundIntent],
+    ) -> Result<(), EngineError> {
+        for record in queued {
+            let may_leave = match record.intent {
+                SendIntent::StepDownAndLeave { .. } => true,
+                SendIntent::Leave { .. } => {
+                    let own = crate::app_components::admin_pubkey_from_member_id(
+                        self.identity.self_id(),
+                    )?;
+                    let group = self
+                        .load_mls_group_in(storage.mls_storage(), group_id)?
+                        .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))?;
+                    !crate::app_components::admins_of_group(&group)?.contains(&own)
+                }
+                _ => false,
+            };
+            if may_leave {
+                storage.put_leave_request(&LeaveRequest {
+                    group_id: group_id.clone(),
+                    requested_at_ms: record.created_at_ms,
+                    last_proposed_epoch: None,
+                    blocked: None,
+                })?;
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Publish terminal effects and reconcile derived state after durable commit.

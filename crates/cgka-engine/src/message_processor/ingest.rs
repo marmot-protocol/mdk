@@ -2666,7 +2666,7 @@ impl<S: StorageProvider> Engine<S> {
             )?;
             let preserve_leave_request =
                 disposition == crate::sibling_recovery::SiblingRecoveryRemovalDisposition::Covered;
-            super::prepare_local_group_termination_with_options(
+            self.prepare_local_group_termination_with_options(
                 storage,
                 group,
                 preserve_leave_request,

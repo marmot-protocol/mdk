@@ -12756,7 +12756,46 @@ fn expired_sibling_recovery_commit_with_pending_fanout_abandoned_when_unexposed_
 
 #[test]
 fn second_convergence_advance_after_covered_removal_preserves_durable_leave_request() {
+    covered_removal_settles_the_leave(LeaveBeforeRecovery::Recorded);
+}
+
+/// A leave that waits for convergence in the queue was accepted all the same,
+/// so the covered removal keeps it too: it follows the copy the recovery
+/// installs.
+#[test]
+fn covered_removal_keeps_a_leave_that_still_waits_in_the_queue() {
+    covered_removal_settles_the_leave(LeaveBeforeRecovery::Queued);
+}
+
+#[test]
+fn covered_removal_keeps_an_admins_queued_step_down_and_leave() {
+    covered_removal_settles_the_leave(LeaveBeforeRecovery::QueuedByAdmin);
+}
+
+/// The engine refuses an admin's plain `Leave` once it prepares it. Kept as a
+/// request it would step the admin down instead, so it ends with the queue.
+#[test]
+fn covered_removal_never_turns_an_admins_plain_leave_into_a_step_down() {
+    covered_removal_settles_the_leave(LeaveBeforeRecovery::PlainQueuedByAdmin);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LeaveBeforeRecovery {
+    Recorded,
+    Queued,
+    QueuedByAdmin,
+    PlainQueuedByAdmin,
+}
+
+fn covered_removal_settles_the_leave(leave: LeaveBeforeRecovery) {
     use cgka_traits::storage::LeaveRequestStorage as _;
+
+    let still_queued = leave != LeaveBeforeRecovery::Recorded;
+    let as_admin = matches!(
+        leave,
+        LeaveBeforeRecovery::QueuedByAdmin | LeaveBeforeRecovery::PlainQueuedByAdmin
+    );
+    let kept = leave != LeaveBeforeRecovery::PlainQueuedByAdmin;
 
     let t0 = now_secs();
     let clock = Arc::new(AtomicU64::new(t0));
@@ -12785,8 +12824,14 @@ fn second_convergence_advance_after_covered_removal_preserves_durable_leave_requ
         bob1.engine.fresh_key_package().unwrap(),
         bob2.engine.fresh_key_package().unwrap(),
     ];
-    let gid =
-        found_routed_group_with_admins(&mut alice, kps, true, vec![], &mut [&mut bob1, &mut bob2]);
+    let admins = as_admin.then(|| bob1.engine.self_id());
+    let gid = found_routed_group_with_admins(
+        &mut alice,
+        kps,
+        true,
+        admins.into_iter().collect(),
+        &mut [&mut bob1, &mut bob2],
+    );
     let roster = current_roster(&bob1, &device_gid);
 
     let c1 = send_commit(&mut alice, self_update(&gid), &gid);
@@ -12863,15 +12908,32 @@ fn second_convergence_advance_after_covered_removal_preserves_durable_leave_requ
     assert_accepted(&mut alice, &rec_commit, &gid);
 
     // Requester starts Leaving gate, then receives Commit-first covered removal.
-    let _ = bob2
+    if still_queued {
+        bob2.engine.ingest(c1.clone()).unwrap();
+    }
+    if leave == LeaveBeforeRecovery::QueuedByAdmin {
+        // An admin's step-down waits only behind an intent queued before it.
+        let queued = bob2.engine.send(self_update(&gid)).unwrap();
+        assert!(matches!(queued, SendResult::Queued { .. }));
+    }
+    let group_id = gid.clone();
+    let left = bob2
         .engine
-        .send(SendIntent::StepDownAndLeave {
-            group_id: gid.clone(),
+        .send(if leave == LeaveBeforeRecovery::PlainQueuedByAdmin {
+            SendIntent::Leave { group_id }
+        } else {
+            SendIntent::StepDownAndLeave { group_id }
         })
         .unwrap();
-    assert!(bob2.storage.leave_request(&gid).unwrap().is_some());
-    assert_accepted(&mut bob2, &c1, &gid);
-    assert_accepted(&mut bob2, &rec_commit, &gid);
+    assert_eq!(matches!(left, SendResult::Queued { .. }), still_queued);
+    assert_eq!(
+        bob2.storage.leave_request(&gid).unwrap().is_none(),
+        still_queued
+    );
+    if !still_queued {
+        assert_accepted(&mut bob2, &c1, &gid);
+    }
+    ingest_and_converge(&mut bob2, &rec_commit, &gid);
     assert!(
         bob2.engine
             .active_sibling_recovery_grant(&gid)
@@ -12879,7 +12941,7 @@ fn second_convergence_advance_after_covered_removal_preserves_durable_leave_requ
             .unwrap()
             .covered_by_active_commit
     );
-    assert!(bob2.storage.leave_request(&gid).unwrap().is_some());
+    assert_eq!(bob2.storage.leave_request(&gid).unwrap().is_some(), kept);
 
     // A SECOND convergence advance arrives on the already-removed copy while
     // the covered grant is still live (`prepare_convergence_input_advance` ->
@@ -12889,12 +12951,14 @@ fn second_convergence_advance_after_covered_removal_preserves_durable_leave_requ
     let _ = bob2.engine.ingest(c2).unwrap();
     let _ = bob2.engine.advance_convergence(&gid).unwrap();
 
-    assert!(
+    assert_eq!(
         bob2.storage.leave_request(&gid).unwrap().is_some(),
+        kept,
         "second convergence advance after covered removal MUST preserve durable LeaveRequest while covered grant is live"
     );
-    assert!(
+    assert_eq!(
         bob2.engine.leave_in_progress(&gid).unwrap(),
+        kept,
         "in-memory leaving gate MUST remain active across subsequent convergence advances"
     );
 }

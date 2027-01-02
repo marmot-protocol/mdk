@@ -252,13 +252,11 @@ impl<S: StorageProvider> Engine<S> {
                 )?;
                 let preserve_leave_request = disposition
                     == crate::sibling_recovery::SiblingRecoveryRemovalDisposition::Covered;
-                termination = Some(
-                    crate::message_processor::prepare_local_group_termination_with_options(
-                        storage,
-                        record,
-                        preserve_leave_request,
-                    )?,
-                );
+                termination = Some(self.prepare_local_group_termination_with_options(
+                    storage,
+                    record,
+                    preserve_leave_request,
+                )?);
             } else {
                 Self::clear_sibling_recovery_coverage_on_restore_in(storage, group_id)?;
                 // Historical selection can restore an old removed marker even
