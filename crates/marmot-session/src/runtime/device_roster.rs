@@ -265,7 +265,7 @@ where
     /// maintenance to re-derive it). Every commit this device made there has
     /// then reached its outcome.
     pub fn device_group_takes_commit(
-        &mut self,
+        &self,
         group_id: &GroupId,
         held: &[GroupId],
     ) -> AccountResult<bool> {
@@ -276,7 +276,7 @@ where
     /// now ([`Self::device_group_takes_commit`]), as a privacy-safe reason,
     /// or `None` when nothing does.
     pub(super) fn device_group_commit_blocker(
-        &mut self,
+        &self,
         group_id: &GroupId,
         held: &[GroupId],
     ) -> AccountResult<Option<&'static str>> {

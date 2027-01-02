@@ -2287,6 +2287,18 @@ pub enum MarmotAppEvent {
         account_id_hex: String,
         account_label: String,
     },
+    /// Outbound post-link sender work (`pending_post_link_sender_work`)
+    /// changed: re-read `pending_post_link_sender_work`. When device groups
+    /// are enabled, fires once each time the account's worker opens or
+    /// reconnects (whatever the answer), and on active/idle transitions when
+    /// owed sibling Welcomes (`kind:461`) or outbound chat history deliveries
+    /// (`history_deliveries_owed` / in-flight history sends / Blossom uploads)
+    /// become pending or finish and clear. When device groups are disabled, no
+    /// event is emitted. Carries no chat, message, or device identities.
+    PendingPostLinkSenderWorkChanged {
+        account_id_hex: String,
+        account_label: String,
+    },
     /// The account's device group removed this device after its link was
     /// made, so the account stopped here and is signed out for good: re-read
     /// `accounts` and show the device-level notice. Fires once, after the
@@ -9681,7 +9693,7 @@ impl AccountManager {
 
     /// The account's worker lane: its commands, with the gauge host reads
     /// sample when they are enqueued (mdk#3273 PR 0).
-    pub(super) async fn worker_lane(&self, account_ref: &str) -> Result<WorkerLane, AppError> {
+    pub(crate) async fn worker_lane(&self, account_ref: &str) -> Result<WorkerLane, AppError> {
         self.shared.lifecycle().ensure_running()?;
         let account = self.resolve(account_ref)?;
         self.setup_records()

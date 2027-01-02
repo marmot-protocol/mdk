@@ -599,6 +599,7 @@ async fn terminal_application_fanout_replays_failure_after_restart_before_delete
                 source_epoch: EpochId(1),
                 retention: AppMessageRetentionDecision::new(100, 0),
                 gives_way: false,
+                await_failure_projection: false,
             })
             .unwrap();
         fanout.mark_attempt_started_at(0, 100_000).unwrap();
@@ -652,6 +653,173 @@ async fn terminal_application_fanout_replays_failure_after_restart_before_delete
                 && reason == "insufficient publish acknowledgements"
         ));
         assert!(runtime.session().outbound_fanouts().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn await_failure_projection_fanout_replays_until_acknowledged() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = raw_test_key("marmot await failure projection key");
+    let mut alice = session(
+        dir.path().join("alice.sqlite"),
+        &key,
+        b"alice-await-failure-projection",
+    );
+    let group_id = confirmed_fanout_group(&mut alice, "await failure projection", vec![]).await;
+    let endpoint = TransportEndpoint("wss://await-failure.example".into());
+    let mut fanout = OutboundFanout::stage(
+        app_fanout_request(
+            &alice,
+            &group_id,
+            0x47,
+            "await-failure-fanout",
+            vec![endpoint.clone()],
+            1,
+        ),
+        None,
+        None,
+        100_000,
+    )
+    .unwrap();
+    fanout
+        .set_application_message(OutboundApplicationMessage {
+            authority: None,
+            group_id: group_id.clone(),
+            app_event_id: "history-delivery-event".into(),
+            source_epoch: EpochId(1),
+            retention: AppMessageRetentionDecision::new(100, 0),
+            gives_way: false,
+            await_failure_projection: true,
+        })
+        .unwrap();
+    fanout.mark_attempt_started_at(0, 100_000).unwrap();
+    fanout
+        .record_target_failure(
+            0,
+            TransportEndpointFailure {
+                pre_send: false,
+                size_class: None,
+                endpoint: endpoint.clone(),
+                reason: "relay rejected the event".into(),
+                kind: TransportEndpointFailureKind::TerminalRejected,
+                rejection_category: Some(TransportEndpointRejectionCategory::Blocked),
+                required_pow_difficulty: None,
+            },
+        )
+        .unwrap();
+    let message_id = fanout.message_id().clone();
+    alice.put_outbound_fanout(&fanout).unwrap();
+
+    let adapter = RecordingAdapter::default();
+    let policy = one_ack_routing(&group_id, vec![endpoint]);
+    let mut runtime = recording_runtime(alice, adapter.clone(), policy);
+
+    assert!(runtime.has_pending_outbound_fanouts(&group_id).unwrap());
+    assert_eq!(
+        runtime.outbound_fanout_retry_delay_ms(&group_id).unwrap(),
+        None
+    );
+
+    let first = runtime.resume_outbound_fanouts().await.unwrap();
+    assert_eq!(
+        first.failures,
+        [marmot_session::PublishFailure {
+            oversized: None,
+            no_usable_relay: false,
+            message_id: message_id.clone(),
+            reason: "insufficient publish acknowledgements".into(),
+        }]
+    );
+    assert_eq!(
+        first.failed_app_messages,
+        [marmot_session::FailedApplicationMessage {
+            group_id: group_id.clone(),
+            app_event_id: "history-delivery-event".into(),
+            message_id: message_id.clone(),
+            reason: "insufficient publish acknowledgements".into(),
+        }]
+    );
+    assert!(adapter.publishes().is_empty());
+    assert_eq!(runtime.session().outbound_fanouts().unwrap().len(), 1);
+
+    // Without acknowledgement, a second resume replays the same failure and
+    // PublishFailure classification again without re-publishing.
+    let second = runtime.resume_outbound_fanouts().await.unwrap();
+    assert_eq!(second.failures, first.failures);
+    assert_eq!(second.failed_app_messages, first.failed_app_messages);
+    assert!(adapter.publishes().is_empty());
+
+    // Once acknowledged, the terminal fanout is deleted and no longer replays.
+    runtime
+        .acknowledge_failed_app_messages(&second.failed_app_messages)
+        .unwrap();
+    assert!(runtime.session().outbound_fanouts().unwrap().is_empty());
+    assert!(!runtime.has_pending_outbound_fanouts(&group_id).unwrap());
+    let after_ack = runtime.resume_outbound_fanouts().await.unwrap();
+    assert!(after_ack.failures.is_empty());
+    assert!(after_ack.failed_app_messages.is_empty());
+}
+
+#[tokio::test]
+async fn has_pending_outbound_fanouts_stays_true_when_accepted_app_message_has_detached_secondary_target()
+ {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = raw_test_key("marmot accepted detached secondary key");
+    let mut alice = session(
+        dir.path().join("alice.sqlite"),
+        &key,
+        b"alice-accepted-detached-secondary",
+    );
+    let group_id = confirmed_fanout_group(&mut alice, "accepted detached secondary", vec![]).await;
+    let fast = TransportEndpoint("wss://relay-fast.example".into());
+    let slow = TransportEndpoint("wss://relay-slow.example".into());
+    let mut fanout = OutboundFanout::stage(
+        app_fanout_request(
+            &alice,
+            &group_id,
+            0x48,
+            "detached-secondary-app-event",
+            vec![fast.clone(), slow.clone()],
+            1,
+        ),
+        None,
+        None,
+        100_000,
+    )
+    .unwrap();
+    fanout
+        .set_application_message(OutboundApplicationMessage {
+            authority: None,
+            group_id: group_id.clone(),
+            app_event_id: "detached-secondary-app-event".into(),
+            source_epoch: EpochId(1),
+            retention: AppMessageRetentionDecision::new(100, 0),
+            gives_way: false,
+            await_failure_projection: true,
+        })
+        .unwrap();
+    alice.put_outbound_fanout(&fanout).unwrap();
+
+    let adapter = RecordingAdapter::default();
+    let gate = adapter.gate_endpoint(slow.clone());
+    let policy = one_ack_routing(&group_id, vec![fast, slow]);
+    let wall = Arc::new(TestWallClock::new(200_000));
+    let mut runtime = fanout_runtime(alice, adapter, policy, wall);
+    runtime.set_detached_outbound_fanout_tails(true);
+
+    // Fast target accepts immediately (quorum met, `outcome.accepted_targets == 1`)
+    // while slow target detaches into an in-flight secondary tail (`fanout_complete == false`).
+    let _resumed = runtime.resume_outbound_fanouts().await.unwrap();
+    let tails = runtime.take_prepared_outbound_fanout_tails();
+    assert_eq!(tails.len(), 1, "slow target must detach as a secondary tail");
+    assert!(
+        runtime.has_pending_outbound_fanouts(&group_id).unwrap(),
+        "an accepted application message with a detached secondary target must still count as pending"
+    );
+    gate.add_permits(1);
+    for tail in tails {
+        let completed = tail.run().await;
+        runtime.finish_outbound_fanout_tail(completed).unwrap();
     }
 }
 

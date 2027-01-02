@@ -28,7 +28,8 @@ pub(crate) use cgka_engine::engine::{
     OutboundWelcomeStatus, OutboundWelcomeWork, WelcomeSettlement,
 };
 pub use cgka_engine::engine::{
-    OwedSiblingWelcome, OwedSiblingWelcomePeek, SiblingWelcomeResendOutcome, WelcomeDeliveryIndex,
+    OwedSiblingWelcome, OwedSiblingWelcomePeek, PendingPostLinkSiblingWelcome,
+    PendingPostLinkSiblingWelcomes, SiblingWelcomeResendOutcome, WelcomeDeliveryIndex,
     WelcomeWithdrawal,
 };
 pub use cgka_engine::group_lifecycle::{FoundingInlineMeasurement, PreparedFoundingCreate};
@@ -592,6 +593,7 @@ pub enum PublishWork {
         retention: cgka_traits::app_event::AppMessageRetentionDecision,
         authority: Option<cgka_traits::app_event::AppMessageAuthority>,
         gives_way: bool,
+        await_failure_projection: bool,
     },
     Proposal {
         msg: TransportMessage,
@@ -2808,6 +2810,14 @@ impl AccountDeviceSession {
         Ok(self.engine.peek_owed_sibling_welcomes(now)?)
     }
 
+    /// See [`cgka_engine::Engine::pending_post_link_sibling_welcomes`].
+    pub fn pending_post_link_sibling_welcomes(
+        &self,
+        now: Timestamp,
+    ) -> SessionResult<PendingPostLinkSiblingWelcomes> {
+        Ok(self.engine.pending_post_link_sibling_welcomes(now)?)
+    }
+
     /// See [`cgka_engine::Engine::rearm_sibling_welcome`]. Frozen targets of
     /// the old carrier must settle before another carrier can be prepared.
     pub fn rearm_sibling_welcome(
@@ -5003,6 +5013,7 @@ impl AccountDeviceSession {
                     retention,
                     authority,
                     gives_way,
+                    await_failure_projection,
                 } => {
                     let queued_intent = self.regenerated_intent(&msg.id);
                     effects.publish.push(PublishWork::ApplicationMessage {
@@ -5014,6 +5025,7 @@ impl AccountDeviceSession {
                         retention,
                         authority,
                         gives_way,
+                        await_failure_projection,
                     });
                 }
                 SendResult::Proposal { msg } => {

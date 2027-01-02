@@ -609,6 +609,9 @@ pub(crate) enum DeviceSyncCommand {
     ChatHistoryImports {
         respond: ReadReply<Result<Vec<crate::ChatHistoryImport>, AppError>>,
     },
+    PendingPostLinkSenderWork {
+        respond: ReadReply<Result<bool, AppError>>,
+    },
     UnrecognizedSignIns {
         respond: ReadReply<Result<Vec<crate::UnrecognizedSignIn>, AppError>>,
     },
@@ -1135,6 +1138,7 @@ impl DeviceSyncCommand {
         match self {
             Self::LinkedDevices { .. }
             | Self::ChatHistoryImports { .. }
+            | Self::PendingPostLinkSenderWork { .. }
             | Self::UnrecognizedSignIns { .. }
             | Self::CompromiseWarning { .. }
             | Self::PeerPqKeyAlerts { .. }

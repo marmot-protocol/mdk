@@ -154,11 +154,64 @@ fn edit_matches(record: &DeviceRenameRecord, entry: &DeviceEntryV1) -> bool {
 }
 
 impl AppClient {
+    /// Single-group variant of [`Self::device_setting_ready`] for read-only
+    /// account snapshots (`pending_post_link_sender_work`): inspects only
+    /// `exchange.group_id`'s own epoch-gap hold (never touching unrelated
+    /// unhydrated chats) and returns `(ready, hold_until)` so callers can
+    /// tighten their `WallClockWindow` when an active 24 h epoch-gap hold is
+    /// keeping a `Standing::Replaced` edit unsettled.
+    pub(super) fn device_setting_ready_for_device_group(
+        &self,
+        exchange: &Exchange,
+        slot: &DeviceSlotId,
+        device_group_hold: &mut Option<Option<cgka_traits::Timestamp>>,
+        now_ms: u64,
+        flag: fn(DeviceSettingsV1) -> bool,
+    ) -> Result<(bool, Option<cgka_traits::Timestamp>), AppError> {
+        let Some(entry) = exchange.roster.devices.get(slot) else {
+            return Ok((true, None));
+        };
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let Some(record) = storage.device_rename(&hex::encode(slot))? else {
+            return Ok((true, None));
+        };
+        let Some(settings) = record.settings else {
+            return Ok((true, None));
+        };
+        let state = standing(&record, entry.rename_id);
+        if flag(settings) == flag(entry.settings) || state == Standing::Applied {
+            return Ok((true, None));
+        }
+        if state == Standing::Lost {
+            return Ok((false, None));
+        }
+        let hold_until = match *device_group_hold {
+            Some(cached) => cached,
+            None => {
+                let computed = self.epoch_gap_hold_until_for_group(&exchange.group_id, now_ms)?;
+                *device_group_hold = Some(computed);
+                computed
+            }
+        };
+        let held_slice = if hold_until.is_some() {
+            std::slice::from_ref(&exchange.group_id)
+        } else {
+            &[]
+        };
+        if !self
+            .runtime
+            .device_group_takes_commit(&exchange.group_id, held_slice)?
+        {
+            return Ok((false, hold_until));
+        }
+        Ok((state == Standing::Replaced, None))
+    }
+
     /// Before a new settings-dependent side effect, wait for a differing local
     /// intention to settle. This reads the existing journal, not another queue.
     /// Equal flags, legacy labels and applied edits do not hold unrelated work.
     pub(super) fn device_setting_ready(
-        &mut self,
+        &self,
         exchange: &Exchange,
         slot: &DeviceSlotId,
         held: &mut Option<Vec<GroupId>>,
@@ -177,6 +230,9 @@ impl AppClient {
         let state = standing(&record, entry.rename_id);
         if flag(settings) == flag(entry.settings) || state == Standing::Applied {
             return Ok(true);
+        }
+        if state == Standing::Lost {
+            return Ok(false);
         }
         // A different id retires this intention only after every own Commit
         // has reached its outcome, exactly as the D37 recovery owner requires.
@@ -282,6 +338,7 @@ impl AppClient {
                             || request.cancels(kept.as_ref().expect("kept edit"), entry)
                         {
                             storage.drop_device_rename(&slot_id_hex)?;
+                            self.mark_read_state_dirty();
                             return Ok(());
                         }
                     }
@@ -379,11 +436,15 @@ impl AppClient {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let Some(entry) = roster.devices.get(&slot) else {
             storage.drop_device_rename(&record.slot_id_hex)?;
+            self.mark_read_state_dirty();
             return Ok(true);
         };
         match standing(&record, entry.rename_id) {
             Standing::Applied => {}
-            Standing::Replaced => storage.drop_device_rename(&record.slot_id_hex)?,
+            Standing::Replaced => {
+                storage.drop_device_rename(&record.slot_id_hex)?;
+                self.mark_read_state_dirty();
+            }
             Standing::Lost if edit_matches(&record, entry) => {}
             Standing::Lost => {
                 record.written.push(fresh_rename_id());
@@ -420,6 +481,7 @@ impl AppClient {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let previous = storage.device_rename(&record.slot_id_hex)?;
         storage.put_device_rename(&record)?;
+        self.mark_read_state_dirty();
         let rename_id = *record.written.last().expect("a rename writes an id");
         let label = record.label.clone();
         let settings = record.settings;
@@ -465,6 +527,7 @@ impl AppClient {
                 Some(previous) => storage.put_device_rename(previous)?,
                 None => storage.drop_device_rename(&record.slot_id_hex)?,
             }
+            self.mark_read_state_dirty();
         }
         outcome
     }

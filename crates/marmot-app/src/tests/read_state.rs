@@ -214,7 +214,7 @@ async fn an_unmarked_publish_reads_nothing_and_a_marked_group_rebuilds_alone() {
     assert!(STATEMENTS.load(AtomicOrdering::Relaxed) > 0);
     assert_eq!(ACCOUNT_READS.load(AtomicOrdering::Relaxed), 0);
     // What the scoped publish built is what a full read finds.
-    crate::client::read_state::oracle::check(&client, &rebuilt, None, true);
+    crate::client::read_state::oracle::check(&client, &rebuilt, None, None, true);
 
     // A mark on every answer reads the account answers' rows again, which
     // the counter above would have seen.

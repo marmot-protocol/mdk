@@ -1967,6 +1967,7 @@ pub(crate) fn notification_update_from_event_cached(
         | MarmotAppEvent::DeviceLinkChanged { .. }
         | MarmotAppEvent::DeviceLinkActivityChanged { .. }
         | MarmotAppEvent::ChatHistoryImportsChanged { .. }
+        | MarmotAppEvent::PendingPostLinkSenderWorkChanged { .. }
         | MarmotAppEvent::DeviceUnlinked { .. }
         | MarmotAppEvent::AccountError(_) => Ok(None),
     }

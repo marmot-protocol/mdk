@@ -133,6 +133,7 @@ fn staged_frozen_fanout(pending: Option<PendingStateRef>) -> OutboundFanout {
                     retention: cgka_traits::app_event::AppMessageRetentionDecision::new(10, 0),
                     authority: None,
                     gives_way: false,
+                    await_failure_projection: false,
                 })
                 .unwrap();
             fanout

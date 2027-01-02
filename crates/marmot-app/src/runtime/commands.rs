@@ -181,7 +181,7 @@ impl AccountManager {
     /// [`Self::read_from_state`] for a read whose answer the version may not
     /// hold: `answer` gives `None` for such a request, which the worker
     /// then answers.
-    async fn read_from_state_where_held<T>(
+    pub(super) async fn read_from_state_where_held<T>(
         &self,
         account_ref: &str,
         class: ReadClass,

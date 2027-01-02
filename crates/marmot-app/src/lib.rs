@@ -3106,6 +3106,9 @@ impl MarmotApp {
             chat_history_imports_changed: true,
             history_imports_inputs: None,
             listed_history_imports: Vec::new(),
+            pending_post_link_sender_work_changed: true,
+            last_pending_post_link_sender_work: None,
+            active_history_upload: None,
             device_unlinked: false,
             cursor_audit_placements,
             pending_projection_updates: Vec::new(),
@@ -3259,6 +3262,10 @@ impl MarmotApp {
                 "could not reconcile pending device-link cancel at open; retrying later"
             );
         }
+        // Pre-change history-delivery fanouts lack `await_failure_projection`;
+        // upgrade them in place from durable `history_delivery_sends` before
+        // any resume pass can retire a terminal failure.
+        client.upgrade_legacy_history_delivery_fanouts()?;
         if !defer_group_hydration {
             // These repairs read live group state. Deferred runtime opens run
             // them after the account worker's hydration pipeline instead.

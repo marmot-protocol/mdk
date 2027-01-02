@@ -155,6 +155,10 @@ pub(crate) struct AccountAnswers {
     pub(crate) device_link_activity: Option<Vec<crate::DeviceLinkAttempt>>,
     pub(crate) started_fresh: ReadAnswer<bool>,
     pub(crate) chat_history_imports: ReadAnswer<Vec<ChatHistoryImport>>,
+    /// `Ok(None)` while the trusted device group is still unhydrated, so
+    /// `ReadStatePublisher::unsettled_account` stays true until hydration
+    /// finishes and host reads fall back to the hydrating worker command.
+    pub(crate) pending_post_link_sender_work: ReadAnswer<Option<bool>>,
     /// The peer key alerts the user has not dismissed (mdk#4819).
     pub(crate) peer_pq_key_alerts: ReadAnswer<Vec<PeerPqKeyAlert>>,
     /// The account's recovery status, whose notices `HistoryNotices` lists
@@ -179,6 +183,7 @@ impl AccountAnswers {
             device_link_activity: _,
             started_fresh,
             chat_history_imports,
+            pending_post_link_sender_work,
             peer_pq_key_alerts,
             recovery_status,
         } = self;
@@ -188,6 +193,9 @@ impl AccountAnswers {
             && prepared_group_images.is_ok()
             && started_fresh.is_ok()
             && chat_history_imports.is_ok()
+            && pending_post_link_sender_work
+                .as_ref()
+                .is_ok_and(Option::is_some)
             && peer_pq_key_alerts.is_ok()
             && recovery_status.is_ok()
     }
@@ -208,6 +216,7 @@ impl AccountAnswers {
             device_link_activity,
             started_fresh,
             chat_history_imports,
+            pending_post_link_sender_work,
             peer_pq_key_alerts,
             recovery_status,
         } = self;
@@ -240,6 +249,10 @@ impl AccountAnswers {
             && *device_link_activity == other.device_link_activity
             && same_answer(started_fresh, &other.started_fresh)
             && same_answer(chat_history_imports, &other.chat_history_imports)
+            && same_answer(
+                pending_post_link_sender_work,
+                &other.pending_post_link_sender_work,
+            )
             && same_answer(peer_pq_key_alerts, &other.peer_pq_key_alerts)
             && same_recovery_status(recovery_status, &other.recovery_status)
     }
@@ -742,6 +755,17 @@ impl ReadState {
         self.account.chat_history_imports.clone()
     }
 
+    /// Whether outbound post-link sender work is pending or in flight. `None`
+    /// while the trusted device group is still unhydrated, so the host read
+    /// falls back to the worker command.
+    pub(crate) fn pending_post_link_sender_work(&self) -> Option<ReadAnswer<bool>> {
+        match &self.account.pending_post_link_sender_work {
+            Ok(Some(has_pending)) => Some(Ok(*has_pending)),
+            Ok(None) => None,
+            Err(error) => Some(Err(Arc::clone(error))),
+        }
+    }
+
     /// The peer key alerts the user has not dismissed, the earliest first.
     pub(crate) fn peer_pq_key_alerts(&self) -> ReadAnswer<Vec<PeerPqKeyAlert>> {
         self.account.peer_pq_key_alerts.clone()
@@ -1034,6 +1058,7 @@ fn empty_account_answers() -> AccountAnswers {
         device_link_activity: None,
         started_fresh: Ok(false),
         chat_history_imports: Ok(Vec::new()),
+        pending_post_link_sender_work: Ok(Some(false)),
         peer_pq_key_alerts: Ok(Vec::new()),
         recovery_status: Ok(Arc::default()),
     }
@@ -1456,6 +1481,7 @@ struct MemoryInputs {
     reinit_lineage_revision: u64,
     backup_restore: BackupRestoreStatus,
     uploads_in_flight: Option<HashSet<String>>,
+    active_history_upload_owed_at: Option<u64>,
 }
 
 impl MemoryInputs {
@@ -1469,6 +1495,7 @@ impl MemoryInputs {
             reinit_lineage_revision: client.reinit_lineage_revision,
             backup_restore: client.backup_restore_status(),
             uploads_in_flight: publisher.uploads_in_flight(),
+            active_history_upload_owed_at: client.active_history_upload_owed_at(),
         }
     }
 }
@@ -1497,6 +1524,9 @@ pub(crate) struct ReadStatePublisher {
     /// clock and recovery KeyPackage lifetimes on the system clock.
     groups_window: WallClockWindow,
     groups_key_packages: WallClockWindow,
+    /// Wall-clock validity of account-level time-bounded answers
+    /// (`pending_post_link_sender_work`).
+    account_window: WallClockWindow,
     /// Whether a group entry the last build kept may change with no write
     /// (it is not reusable): every publish then checks the entries again.
     unsettled: bool,
@@ -1580,9 +1610,7 @@ impl ReadStatePublisher {
         let key_packages = self
             .key_packages_until()
             .map(|until| remaining(until, system_now));
-        let groups = self
-            .groups_window
-            .until
+        let groups = earliest(self.groups_window.until, self.account_window.until)
             .map(|until| remaining(until, wall_now));
         let time_bound = key_packages
             .into_iter()
@@ -1636,6 +1664,7 @@ impl ReadStatePublisher {
             recovery: None,
             groups_window: WallClockWindow::ALWAYS,
             groups_key_packages: WallClockWindow::ALWAYS,
+            account_window: WallClockWindow::ALWAYS,
             unsettled: false,
             unsettled_account: false,
             unsettled_retry: None,
@@ -1670,6 +1699,9 @@ impl ReadStatePublisher {
         self.key_packages = None;
         self.entries.clear();
         self.recovery = None;
+        self.groups_window = WallClockWindow::ALWAYS;
+        self.groups_key_packages = WallClockWindow::ALWAYS;
+        self.account_window = WallClockWindow::ALWAYS;
         self.unsettled = false;
         self.unsettled_account = false;
         self.unsettled_retry = None;
@@ -1724,6 +1756,7 @@ impl ReadStatePublisher {
     /// at, which can bring an expired bound back into force.
     fn deadline_passed(&self, wall_now: Timestamp, system_now: Timestamp) -> bool {
         !self.groups_window.contains(wall_now)
+            || !self.account_window.contains(wall_now)
             || !self.groups_key_packages.contains(system_now)
             || self
                 .key_packages
@@ -2129,13 +2162,19 @@ impl ReadStatePublisher {
             self.kept_unread = true;
         }
         let updated_account = if !account_clean {
-            let answers = account_answers(
+            let active_history_upload_owed_at = self
+                .inputs
+                .as_ref()
+                .and_then(|inputs| inputs.active_history_upload_owed_at);
+            let (answers, account_window) = account_answers(
                 client,
                 maintenance_paused,
                 uploads_in_flight.as_ref(),
+                active_history_upload_owed_at,
                 fresh_key_packages.unwrap_or_else(|| current.durably_owned_key_packages()),
                 recovery.status().clone(),
             );
+            self.account_window = account_window;
             (!answers.same_as(&current.account)).then_some(answers)
         } else if same_recovery_status(recovery.status(), &current.account.recovery_status) {
             None
@@ -2158,7 +2197,10 @@ impl ReadStatePublisher {
             || self.reinit_lineage_heads_revision != revision;
         self.update_unsettled_retry(tokio::time::Instant::now());
         self.recovery = Some(recovery);
-        let valid_until = earliest(self.key_packages_until(), self.groups_window.until);
+        let valid_until = earliest(
+            self.key_packages_until(),
+            earliest(self.groups_window.until, self.account_window.until),
+        );
         // Version 0 is the channel's empty state, never a publish.
         let first = current.version == 0;
         if !first
@@ -2269,9 +2311,10 @@ fn account_answers(
     client: &AppClient,
     maintenance_paused: bool,
     uploads_in_flight: Option<&HashSet<String>>,
+    active_history_upload_owed_at: Option<u64>,
     durably_owned_key_packages: ReadAnswer<Vec<KeyPackage>>,
     recovery_status: ReadAnswer<Arc<AccountRecoveryStatus>>,
-) -> AccountAnswers {
+) -> (AccountAnswers, WallClockWindow) {
     let (prepared_group_images, prepared_group_image_records_unread) =
         match client.prepared_initial_group_images_with_record_check() {
             Ok((statuses, unread)) => (
@@ -2280,22 +2323,32 @@ fn account_answers(
             ),
             Err(error) => (Err(Arc::new(error)), HashSet::new()),
         };
-    AccountAnswers {
-        quarantined_groups: client.quarantined_groups(),
-        key_package_maintenance_status: arc_err(client.key_package_maintenance_status()),
-        durably_owned_key_packages,
-        periodic_maintenance_policy: arc_err(client.periodic_maintenance_policy()),
-        maintenance_paused,
-        backup_restore_status: client.backup_restore_status(),
-        backup_restore_updates: client.watch_backup_restore().receiver,
-        prepared_group_images,
-        prepared_group_image_records_unread,
-        device_link_activity: client.device_link_activity(),
-        started_fresh: arc_err(client.started_fresh()),
-        chat_history_imports: arc_err(client.chat_history_imports()),
-        peer_pq_key_alerts: arc_err(client.peer_pq_key_alerts()),
-        recovery_status,
-    }
+    let (pending_post_link_sender_work, account_window) = match client
+        .pending_post_link_sender_work_with_window_for_upload(active_history_upload_owed_at)
+    {
+        Ok((work, window)) => (Ok(work), window),
+        Err(error) => (Err(Arc::new(error)), WallClockWindow::ALWAYS),
+    };
+    (
+        AccountAnswers {
+            quarantined_groups: client.quarantined_groups(),
+            key_package_maintenance_status: arc_err(client.key_package_maintenance_status()),
+            durably_owned_key_packages,
+            periodic_maintenance_policy: arc_err(client.periodic_maintenance_policy()),
+            maintenance_paused,
+            backup_restore_status: client.backup_restore_status(),
+            backup_restore_updates: client.watch_backup_restore().receiver,
+            prepared_group_images,
+            prepared_group_image_records_unread,
+            device_link_activity: client.device_link_activity(),
+            started_fresh: arc_err(client.started_fresh()),
+            chat_history_imports: arc_err(client.chat_history_imports()),
+            pending_post_link_sender_work,
+            peer_pq_key_alerts: arc_err(client.peer_pq_key_alerts()),
+            recovery_status,
+        },
+        account_window,
+    )
 }
 
 /// Mark each status whose upload is in flight `Uploading`, as the worker's
@@ -2491,6 +2544,36 @@ impl AppClient {
         )
     }
 
+    /// Return the published `pending_post_link_sender_work` in O(1) without
+    /// querying storage when A is published and this field's own value and
+    /// wall-clock window hold — independent of whether an unrelated account
+    /// read (such as `prepared_group_images`) is unsettled.
+    pub(crate) fn clean_read_state_pending_post_link_sender_work(&self) -> Option<bool> {
+        let publisher = self.read_state_publisher()?;
+        let current = publisher.current();
+        if current.version == 0
+            || publisher.unit_open
+            || publisher.dirty.all
+            || self.state.groups.revision() != publisher.mirror_revision
+            || !publisher
+                .account_window
+                .contains(self.runtime.wall_clock_now())
+        {
+            return None;
+        }
+        let inputs = MemoryInputs::read(self, &publisher);
+        if publisher.inputs.as_ref() != Some(&inputs) {
+            return None;
+        }
+        current
+            .account
+            .pending_post_link_sender_work
+            .as_ref()
+            .ok()
+            .copied()
+            .flatten()
+    }
+
     /// Publish A at a quiescent point: the end of a unit, before a reply or
     /// a host event, and on a catch-up drain turn. A no-op without a
     /// publisher, and when nothing changed since the last publish.
@@ -2524,12 +2607,17 @@ impl AppClient {
                 publisher.recovery.as_ref(),
                 publisher.storage_open_at_publish,
             );
+            let active_history_upload_owed_at = publisher
+                .inputs
+                .as_ref()
+                .and_then(|inputs| inputs.active_history_upload_owed_at);
             let read_afresh = if _changed {
                 oracle::note_check();
                 oracle::check(
                     self,
                     &publisher.current(),
                     publisher.uploads_in_flight().as_ref(),
+                    active_history_upload_owed_at,
                     publisher.storage_open_at_publish,
                 );
                 true
@@ -2546,6 +2634,7 @@ impl AppClient {
                     self,
                     &current,
                     publisher.uploads_in_flight().as_ref(),
+                    active_history_upload_owed_at,
                     publisher.storage_open_at_publish,
                     reused_key_packages,
                 )
@@ -3058,12 +3147,14 @@ pub(crate) mod oracle {
         client: &AppClient,
         state: &ReadState,
         uploads_in_flight: Option<&HashSet<String>>,
+        active_history_upload_owed_at: Option<u64>,
         storage_open_at_publish: bool,
     ) {
         check_with_reused_key_packages(
             client,
             state,
             uploads_in_flight,
+            active_history_upload_owed_at,
             storage_open_at_publish,
             None,
         );
@@ -3073,6 +3164,7 @@ pub(crate) mod oracle {
         client: &AppClient,
         state: &ReadState,
         uploads_in_flight: Option<&HashSet<String>>,
+        active_history_upload_owed_at: Option<u64>,
         storage_open_at_publish: bool,
         reused_key_packages: Option<&KeyPackageInputs>,
     ) -> bool {
@@ -3188,6 +3280,14 @@ pub(crate) mod oracle {
             "chat history imports",
             &state.account.chat_history_imports,
             &client.chat_history_imports(),
+        );
+        same(
+            window,
+            "pending post link sender work",
+            &state.account.pending_post_link_sender_work,
+            &client
+                .pending_post_link_sender_work_with_window_for_upload(active_history_upload_owed_at)
+                .map(|(work, _)| work),
         );
         same(
             window,
@@ -4225,7 +4325,7 @@ mod tests {
             Arc::ptr_eq(&initial.groups[&unaffected], &parked.groups[&unaffected]),
             "unrelated group entry must be kept"
         );
-        oracle::check(&client, &parked, None, true);
+        oracle::check(&client, &parked, None, None, true);
         let recovery_answer = client.read_state.as_ref().unwrap().lock().unwrap();
         oracle::recovery(&client, &parked, recovery_answer.recovery.as_ref(), true);
     }

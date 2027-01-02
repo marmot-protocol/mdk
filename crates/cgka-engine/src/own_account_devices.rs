@@ -71,6 +71,31 @@ pub struct OwedSiblingWelcomePeek {
     pub has_stored_rows: bool,
 }
 
+/// One outbound sibling Welcome counted as pending post-link sender work,
+/// paired with its individual wall-clock expiration timestamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPostLinkSiblingWelcome {
+    /// The Welcome itself.
+    pub welcome: OwedSiblingWelcome,
+    /// Earliest wall-clock timestamp at which this Welcome or its ratchet-tree
+    /// blob expires.
+    pub expires_at: Timestamp,
+}
+
+/// Strictly read-only inspection of outbound sibling Welcomes for post-link
+/// sender work tracking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPostLinkSiblingWelcomes {
+    /// Non-withdrawn, unexpired outbound sibling Welcomes whose origin is
+    /// confirmed (`CanonicalFounding` or `ConfirmedCommit` in `Processed`,
+    /// regardless of transient chat hydration/commit-settling state) or that
+    /// still carry a persisted `carrier: Some(...)`.
+    pub welcomes: Vec<PendingPostLinkSiblingWelcome>,
+    /// Whether any `OutboundSiblingWelcome` row in `MessageState::Sent` was
+    /// inspected (even if expired, held, or withdrawn).
+    pub has_stored_rows: bool,
+}
+
 /// What every sibling Welcome of one Add carries besides its own fields,
 /// settled before anything is staged.
 pub(crate) struct SiblingWelcomePlan {
@@ -814,6 +839,62 @@ impl<S: StorageProvider> Engine<S> {
         self.owed_sibling_welcomes_inner(now, false)
     }
 
+    /// Strictly read-only inspection of outbound sibling Welcomes that count
+    /// as pending post-link sender work at `now`: non-withdrawn, unexpired
+    /// rows whose origin is confirmed (`CanonicalFounding` or
+    /// `ConfirmedCommit` in `Processed`, regardless of transient chat
+    /// hydration or commit-settling state) or that still carry a persisted
+    /// `carrier: Some(...)`. Never persists `MessageState::Failed` for
+    /// withdrawn Welcomes.
+    pub fn pending_post_link_sibling_welcomes(
+        &self,
+        now: Timestamp,
+    ) -> Result<PendingPostLinkSiblingWelcomes, EngineError> {
+        let mut welcomes = Vec::new();
+        let mut has_stored_rows = false;
+        for group_id in self.storage.list_groups()? {
+            for record in self.storage.list_openmls_messages_in_states(
+                &group_id,
+                &[MessageState::Sent],
+                EpochId(0),
+                cgka_traits::storage::OpenMlsContentFilter::NoOpenMlsMessage,
+            )? {
+                let Ok(StoredMessagePayload::OutboundSiblingWelcome {
+                    welcome,
+                    deliver_until,
+                    carrier,
+                    origin,
+                    ..
+                }) = StoredMessagePayload::decode(&record.payload)
+                else {
+                    continue;
+                };
+                has_stored_rows = true;
+                let disposition = self.sibling_welcome_origin_disposition(&record, &origin)?;
+                let eligible = disposition == SiblingWelcomeOriginState::Ready
+                    || (disposition == SiblingWelcomeOriginState::Held && carrier.is_some());
+                if eligible
+                    && let Some(expires_at) =
+                        self.sibling_welcome_expiry(&welcome, deliver_until, now)
+                {
+                    welcomes.push(PendingPostLinkSiblingWelcome {
+                        welcome: OwedSiblingWelcome {
+                            id: record.id,
+                            group_id: group_id.clone(),
+                            content: welcome,
+                            carrier,
+                        },
+                        expires_at,
+                    });
+                }
+            }
+        }
+        Ok(PendingPostLinkSiblingWelcomes {
+            welcomes,
+            has_stored_rows,
+        })
+    }
+
     fn owed_sibling_welcomes_inner(
         &self,
         now: Timestamp,
@@ -864,7 +945,17 @@ impl<S: StorageProvider> Engine<S> {
         deliver_until: Timestamp,
         now: Timestamp,
     ) -> bool {
-        self.sibling_welcome_delivery_expired(deliver_until, now, || {
+        self.sibling_welcome_expiry(welcome, deliver_until, now)
+            .is_none()
+    }
+
+    fn sibling_welcome_expiry(
+        &self,
+        welcome: &[u8],
+        deliver_until: Timestamp,
+        now: Timestamp,
+    ) -> Option<Timestamp> {
+        self.sibling_welcome_delivery_expiry(deliver_until, now, || {
             SiblingWelcome::decode(welcome)
                 .ok()
                 .and_then(|decoded| decoded.ratchet_tree)
@@ -877,23 +968,40 @@ impl<S: StorageProvider> Engine<S> {
         now: Timestamp,
         ratchet_tree: impl FnOnce() -> Option<RatchetTreeReference>,
     ) -> bool {
+        self.sibling_welcome_delivery_expiry(deliver_until, now, ratchet_tree)
+            .is_none()
+    }
+
+    fn sibling_welcome_delivery_expiry(
+        &self,
+        deliver_until: Timestamp,
+        now: Timestamp,
+        ratchet_tree: impl FnOnce() -> Option<RatchetTreeReference>,
+    ) -> Option<Timestamp> {
         if now >= deliver_until {
-            return true;
+            return None;
         }
-        let Some(ratchet_tree) = ratchet_tree() else {
-            return false;
-        };
-        if now.0 >= ratchet_tree.available_until {
-            return true;
-        }
-        self.storage
-            .get_outbound_ratchet_tree_blob(&ratchet_tree.blob_sha256)
-            .ok()
-            .flatten()
-            .is_some_and(|blob| {
-                blob.state == OutboundRatchetTreeBlobState::Condemned
+        let mut expires_at = deliver_until;
+        if let Some(ratchet_tree) = ratchet_tree() {
+            if now.0 >= ratchet_tree.available_until {
+                return None;
+            }
+            expires_at = expires_at.min(Timestamp(ratchet_tree.available_until));
+            if let Ok(Some(blob)) = self
+                .storage
+                .get_outbound_ratchet_tree_blob(&ratchet_tree.blob_sha256)
+            {
+                if blob.state == OutboundRatchetTreeBlobState::Condemned
                     || blob.available_until.is_some_and(|until| now.0 >= until)
-            })
+                {
+                    return None;
+                }
+                if let Some(until) = blob.available_until {
+                    expires_at = expires_at.min(Timestamp(until));
+                }
+            }
+        }
+        Some(expires_at)
     }
     /// End pending new delivery of sibling Welcomes (`kind 461` and `kind 479`)
     /// and discard all reserved `SiblingRecovery` private KeyPackages when the
@@ -1144,14 +1252,13 @@ impl<S: StorageProvider> Engine<S> {
         Ok(carried)
     }
 
-    /// Derive withdrawal from persisted state rather than an in-memory
-    /// convergence event. A temporarily unhydrated or settling group holds
-    /// delivery; only a proven loss or an unprovable legacy origin retires it.
-    pub(crate) fn check_sibling_welcome_origin(
+    /// Strictly read-only origin disposition for an `OutboundSiblingWelcome`,
+    /// independent of transient in-memory chat hydration or commit-settling
+    /// state.
+    fn sibling_welcome_origin_disposition(
         &self,
         record: &MessageRecord,
         origin: &SiblingWelcomeOrigin,
-        persist_withdrawn: bool,
     ) -> Result<SiblingWelcomeOriginState, EngineError> {
         use SiblingWelcomeOriginState::{Held, Ready, Withdrawn};
         if record.state == MessageState::Failed {
@@ -1172,20 +1279,39 @@ impl<S: StorageProvider> Engine<S> {
                 }
                 Err(error) => return Err(error),
             };
-        let disposition = if terminal_chat {
-            Withdrawn
-        } else {
-            match origin {
-                SiblingWelcomeOrigin::LegacyUnproven => Withdrawn,
-                SiblingWelcomeOrigin::CanonicalFounding => Ready,
-                SiblingWelcomeOrigin::ConfirmedCommit(id) => match self.storage.get_message(id) {
-                    Ok(commit) if commit.group_id != record.group_id => Withdrawn,
-                    Ok(commit) => sibling_commit_origin_state(commit.state),
-                    Err(StorageError::NotFound) => Held,
-                    Err(error) => return Err(error.into()),
-                },
-            }
+        if terminal_chat {
+            return Ok(Withdrawn);
+        }
+        let state = match origin {
+            SiblingWelcomeOrigin::LegacyUnproven => Withdrawn,
+            SiblingWelcomeOrigin::CanonicalFounding => Ready,
+            SiblingWelcomeOrigin::ConfirmedCommit(id) => match self.storage.get_message(id) {
+                Ok(commit) if commit.group_id != record.group_id => Withdrawn,
+                Ok(commit) => sibling_commit_origin_state(commit.state),
+                Err(StorageError::NotFound) => Held,
+                Err(error) => return Err(error.into()),
+            },
         };
+        if state == Ready && self.quarantined_reason(&record.group_id).is_some() {
+            return Ok(Held);
+        }
+        Ok(state)
+    }
+
+    /// Derive withdrawal from persisted state rather than an in-memory
+    /// convergence event. A temporarily unhydrated or settling group holds
+    /// delivery; only a proven loss or an unprovable legacy origin retires it.
+    pub(crate) fn check_sibling_welcome_origin(
+        &self,
+        record: &MessageRecord,
+        origin: &SiblingWelcomeOrigin,
+        persist_withdrawn: bool,
+    ) -> Result<SiblingWelcomeOriginState, EngineError> {
+        use SiblingWelcomeOriginState::{Held, Ready, Withdrawn};
+        if record.state == MessageState::Failed {
+            return Ok(Withdrawn);
+        }
+        let disposition = self.sibling_welcome_origin_disposition(record, origin)?;
         if disposition == Withdrawn {
             if persist_withdrawn {
                 self.update_stored_message_state(&record.id, MessageState::Failed)?;

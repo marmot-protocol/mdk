@@ -1901,6 +1901,11 @@ fn handle_device_sync_command<'a>(
         DeviceSyncCommand::ChatHistoryImports { respond } => {
             diagnostics.run(client, respond, move |client| client.chat_history_imports())
         }
+        DeviceSyncCommand::PendingPostLinkSenderWork { respond } => {
+            diagnostics.run(client, respond, move |client| {
+                client.pending_post_link_sender_work()
+            })
+        }
         DeviceSyncCommand::UnrecognizedSignIns { respond } => {
             diagnostics.run(client, respond, AppClient::unrecognized_sign_ins)
         }
@@ -2208,6 +2213,7 @@ fn handle_maintenance_command<'a>(
                     // blobs it made due, as the periodic pass does.
                     dispatch_history_blobs(client, media_http);
                 }
+                publish_device_group_changes(client, events, account_id_hex, account_label);
                 diagnostics.respond(respond, result, client);
                 true
             })

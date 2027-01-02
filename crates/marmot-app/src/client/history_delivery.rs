@@ -43,24 +43,31 @@
 //! add's confirmation, so one is still sent when branch selection later
 //! withdraws that Commit; the sibling imports it only if it joins the chat.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use cgka_traits::app_components::{BLOSSOM_LOCATOR_KIND_V1, DeviceSlotId};
 use cgka_traits::app_event::MarmotAppEvent;
-use cgka_traits::storage::SiblingAddStorage as _;
-use cgka_traits::{EpochId, GroupId, MessageId};
-use storage_sqlite::{
-    DeviceGroupRecord, HISTORY_DELIVERY_RETENTION_SECS, OwedHistoryDelivery, ParkedBundle,
-    ParkedHistoryDelivery, SqliteAccountStorage, SqliteAppStorage,
+use cgka_traits::storage::{
+    OutboundFanoutStorage as _, OutboundIntentStorage as _, SiblingAddStorage as _,
 };
+use cgka_traits::{EpochId, GroupId, MessageId, SendIntent, StorageError, Timestamp};
+use marmot_session::{PendingPostLinkSiblingWelcomes, WallClockWindow};
+use storage_sqlite::{
+    DeviceGroupRecord, HistoryDeliveryReoweOutcome, OwedHistoryDelivery, ParkedBundle,
+    ParkedHistoryDelivery, SqliteAccountStorage, SqliteAppStorage, history_delivery_expires_at,
+    history_delivery_is_expired,
+};
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use super::AppClient;
 use super::chat_history::{
     ExportedBundle, HistorySegment, export_history, history_segments, newest_segment_starts,
 };
-use super::device_group::{Exchange, device_slot};
+use super::device_group::{Exchange, LoadedExchange, device_slot};
 use crate::history_bundle::{ChatPosition, HISTORY_BUNDLE_MAX_PLAINTEXT, seal_history_bundle};
 use crate::history_delivery::{
     DeliveredBundle, HistoryDelivery, INLINE_BUNDLE_MAX_PLAINTEXT, KIND_HISTORY_DELIVERY,
@@ -69,9 +76,10 @@ use crate::history_delivery::{
     inline_bundle_max_plaintext_for_sealed_len, opened_key_and_hash, sealed_plaintext,
 };
 use crate::media::{BlossomHttpTransport, fetch_history_blob, upload_history_blob};
-use crate::{AppError, unix_now_seconds};
+use crate::{AppError, MarmotApp};
 
 const TRACE_TARGET: &str = "marmot_app::client::history_delivery";
+
 /// The longest ciphertext a bundle has: its most plaintext and the AEAD tag.
 const MAX_BUNDLE_CIPHERTEXT_BYTES: u64 = HISTORY_BUNDLE_MAX_PLAINTEXT as u64 + 16;
 /// The first wait after a failed Blossom upload, send or fetch, in seconds;
@@ -81,18 +89,9 @@ const MAX_BLOSSOM_RETRY_SECS: u64 = 60 * 60;
 
 /// When a Blossom upload, send or fetch that failed `attempts` times before
 /// is tried again.
-/// A history owed again after one of its Blossom deliveries reached no one
-/// waits as after a failed upload, so a relay that refuses every delivery
-/// never has its blobs uploaded again at once.
-fn back_off_blossom_history(
-    storage: &SqliteAppStorage,
-    owed: &OwedHistoryDelivery,
-) -> Result<(), AppError> {
-    if owed.blossom_due_at.is_some() {
-        let retry_at = blossom_retry_at(unix_now_seconds(), owed.blossom_attempts);
-        storage.defer_blossom_history_delivery(owed, retry_at)?;
-    }
-    Ok(())
+fn blossom_retry_at(now: u64, attempts: u64) -> u64 {
+    let wait = (BLOSSOM_RETRY_SECS << attempts.min(6)).min(MAX_BLOSSOM_RETRY_SECS);
+    now.saturating_add(wait)
 }
 
 /// How many fetches of a parked delivery's blob have failed.
@@ -103,15 +102,28 @@ fn parked_fetch_attempts(parked: &ParkedHistoryDelivery) -> u64 {
     }
 }
 
-fn blossom_retry_at(now: u64, attempts: u64) -> u64 {
-    let wait = (BLOSSOM_RETRY_SECS << attempts.min(6)).min(MAX_BLOSSOM_RETRY_SECS);
-    now.saturating_add(wait)
+struct TrackedHistoryDeliverySends {
+    /// Carriers still queued or retrying in durable transport fanout.
+    live_in_flight: HashSet<String>,
+    /// Carriers that failed terminally with zero acknowledgements and are still
+    /// awaiting restart replay or retained `history_delivery_failed` handoff.
+    failed_handoff: HashSet<String>,
 }
 
 enum InlineBuildOutcome {
     Ready(Vec<MarmotAppEvent>),
     Oversized { sealed_len: usize },
     UseBlossom,
+}
+
+enum HistoryDeliverySendOutcome {
+    /// Handed off to transport (accepted, retrying, or queued).
+    Sent,
+    /// Terminally rejected by every relay before leaving this pass.
+    ReachedNoRelay,
+    /// The owed history crossed the retention boundary before this carrier was
+    /// handed off; the expired owed row was forgotten without publishing it.
+    Expired,
 }
 
 /// Borrowed bundle encryption key and ciphertext digest sealed in a delivery.
@@ -140,12 +152,38 @@ impl OpenedParkedDelivery {
     }
 }
 
+/// Ephemeral tracking for the single in-flight detached Blossom history upload
+/// so expiry can cancel it before another bundle starts and keep it counted
+/// until the job exits.
+pub(crate) struct ActiveHistoryUpload {
+    group_id_hex: String,
+    receiver_slot_hex: String,
+    owed_at: u64,
+    cancel: CancellationToken,
+    running: Arc<AtomicBool>,
+}
+
+impl ActiveHistoryUpload {
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+}
+
+struct HistoryUploadRunGuard(Arc<AtomicBool>);
+
+impl Drop for HistoryUploadRunGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// A history to send through Blossom, prepared on the account worker by
 /// [`AppClient::prepare_history_upload`]. Running it exports, encrypts and
 /// uploads each bundle off the worker, one at a time, holding only the
 /// bundle keys it uploaded; [`AppClient::finish_history_upload`] then seals
 /// them and sends the deliveries.
 pub(crate) struct HistoryUpload {
+    app: MarmotApp,
     source: DeviceGroupRecord,
     owed: OwedHistoryDelivery,
     storage: SqliteAccountStorage,
@@ -153,6 +191,8 @@ pub(crate) struct HistoryUpload {
     servers: Vec<String>,
     transport: BlossomHttpTransport,
     allow_loopback_http: bool,
+    cancel: CancellationToken,
+    _run_guard: HistoryUploadRunGuard,
 }
 
 /// What a [`HistoryUpload`] uploaded, or why it stopped.
@@ -172,14 +212,29 @@ struct UploadedBundle {
 impl HistoryUpload {
     pub(crate) async fn run(self) -> HistoryUploadOutcome {
         let result = self.upload().await;
+        let HistoryUpload {
+            source,
+            owed,
+            _run_guard,
+            ..
+        } = self;
+        drop(_run_guard);
         HistoryUploadOutcome {
-            source: self.source,
-            owed: self.owed,
+            source,
+            owed,
             result,
         }
     }
 
+    fn is_expired_or_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+            || history_delivery_is_expired(self.owed.owed_at, self.app.wall_now_seconds())
+    }
+
     async fn upload(&self) -> Result<Vec<UploadedBundle>, AppError> {
+        if self.is_expired_or_cancelled() {
+            return Err(AppError::BlobStore("history upload expired".into()));
+        }
         let start_floor = self
             .owed
             .from_epoch
@@ -238,19 +293,31 @@ impl HistoryUpload {
         for (segment, start, segment_floor) in plan {
             let mut after = start;
             while uploaded.len() < MAX_BLOSSOM_BUNDLES {
+                if self.is_expired_or_cancelled() {
+                    return Err(AppError::BlobStore("history upload expired".into()));
+                }
                 let Some((sealed, to)) = export(segment.clone(), after, segment_floor)
                     .await
                     .map_err(|_| AppError::BlockingTask("history export failed".into()))??
                 else {
                     break;
                 };
-                let server = upload_history_blob(
-                    &self.servers,
-                    Bytes::from(sealed.ciphertext),
-                    &hex::encode(sealed.ciphertext_sha256),
-                    &self.transport,
-                )
-                .await?;
+                if self.is_expired_or_cancelled() {
+                    return Err(AppError::BlobStore("history upload expired".into()));
+                }
+                let ciphertext_sha256_hex = hex::encode(sealed.ciphertext_sha256);
+                let server = tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => {
+                        return Err(AppError::BlobStore("history upload expired".into()));
+                    }
+                    result = upload_history_blob(
+                        &self.servers,
+                        Bytes::from(sealed.ciphertext),
+                        &ciphertext_sha256_hex,
+                        &self.transport,
+                    ) => result?,
+                };
                 uploaded.push(UploadedBundle {
                     key: sealed.key,
                     ciphertext_sha256: sealed.ciphertext_sha256,
@@ -336,6 +403,56 @@ impl AppClient {
             .filter(|exchange| exchange.tagged))
     }
 
+    /// Upgrade any persisted pre-change history-delivery fanout whose
+    /// `await_failure_projection` defaulted to `false` so terminal 0-ack
+    /// failure keeps its durable record until `history_delivery_failed`
+    /// commits and acknowledges it (mdk#5232).
+    ///
+    /// Scoped strictly to device groups when `history_delivery_sends` is
+    /// non-empty so an unreadable outbox record in an ordinary chat never
+    /// aborts account open and per-group quarantine stays intact.
+    pub(crate) fn upgrade_legacy_history_delivery_fanouts(&self) -> Result<(), AppError> {
+        let app_storage = self.history_storage()?;
+        if !app_storage.has_history_delivery_sends()? {
+            return Ok(());
+        }
+        for device_group in app_storage.device_groups()? {
+            let Ok(group_bytes) = hex::decode(&device_group.group_id_hex) else {
+                continue;
+            };
+            let device_group_id = GroupId::new(group_bytes);
+            let fanouts = match self
+                .engine_storage
+                .list_outbound_fanouts_for_group(&device_group_id)
+            {
+                Ok(fanouts) => fanouts,
+                // Preserve per-group quarantine if a device group's own fanout
+                // table contains an unreadable record; hydration quarantines it
+                // without locking the user out of healthy chats.
+                Err(StorageError::Serialization(_)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for mut fanout in fanouts {
+                let Some(application) = fanout.application_message() else {
+                    continue;
+                };
+                if application.await_failure_projection || fanout.outcome().accepted_targets > 0 {
+                    continue;
+                }
+                if app_storage
+                    .history_delivery_send_destination(&application.app_event_id)?
+                    .is_none()
+                {
+                    continue;
+                }
+                if fanout.enable_await_failure_projection() {
+                    self.engine_storage.put_outbound_fanout(&fanout)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Maintenance's history-delivery pass: expire week-old deliveries,
     /// import parked ones whose chat this device now holds, owe the history
     /// of each chat this device added a sibling to, then send what is owed. A
@@ -370,11 +487,9 @@ impl AppClient {
     fn owe_added_siblings_history(&self) -> Result<(), AppError> {
         let account = self.app.account_storage(&self.state.label)?;
         let storage = account.app_storage();
-        let expired_before = self
-            .wall_now_seconds()
-            .saturating_sub(HISTORY_DELIVERY_RETENTION_SECS);
+        let now = self.wall_now_seconds();
         for add in account.sibling_adds()? {
-            if add.added_at >= expired_before {
+            if !history_delivery_is_expired(add.added_at, now) {
                 let group_id_hex = hex::encode(add.group_id.as_slice());
                 let slot_hex = hex::encode(add.slot);
                 storage.owe_history_delivery(&group_id_hex, &slot_hex, add.added_at)?;
@@ -405,6 +520,11 @@ impl AppClient {
             if owed.blossom_due_at.is_some() {
                 continue;
             }
+            if history_delivery_is_expired(owed.owed_at, self.wall_now_seconds()) {
+                storage.forget_history_delivery(&owed)?;
+                self.mark_read_state_dirty();
+                continue;
+            }
             match self.history_settings_ready(&exchange, &owed, &mut held) {
                 Ok(true) => {}
                 Ok(false) => continue,
@@ -432,17 +552,31 @@ impl AppClient {
                 }
                 Err(error) => return Err(error),
             };
+            let mut expired = false;
             for event in events {
-                let delivered = self
+                let outcome = self
                     .send_history_delivery(&storage, &exchange, &owed, event)
                     .await?;
                 held = None;
-                if !delivered {
-                    return first_error.map_or(Ok(()), Err);
+                match outcome {
+                    HistoryDeliverySendOutcome::Sent => sent += 1,
+                    HistoryDeliverySendOutcome::ReachedNoRelay => {
+                        return first_error.map_or(Ok(()), Err);
+                    }
+                    HistoryDeliverySendOutcome::Expired => {
+                        expired = true;
+                        tracing::debug!(
+                            target: TRACE_TARGET,
+                            method = "send_owed_history_deliveries",
+                            "an owed history expired before its next delivery and is forgotten"
+                        );
+                        break;
+                    }
                 }
-                sent += 1;
             }
-            storage.mark_history_delivery_sent(&owed, self.wall_now_seconds())?;
+            if !expired {
+                storage.mark_history_delivery_sent(&owed, self.wall_now_seconds())?;
+            }
         }
         if sent > 0 {
             tracing::debug!(
@@ -461,15 +595,22 @@ impl AppClient {
         exchange: &Exchange,
         owed: &OwedHistoryDelivery,
         event: MarmotAppEvent,
-    ) -> Result<bool, AppError> {
-        storage.record_history_delivery_send(
-            &event.id,
-            &owed.group_id_hex,
-            &owed.receiver_slot_hex,
-            self.wall_now_seconds(),
-        )?;
-        self.send_device_group_event(&exchange.group_id, event)
-            .await
+    ) -> Result<HistoryDeliverySendOutcome, AppError> {
+        let now = self.wall_now_seconds();
+        if history_delivery_is_expired(owed.owed_at, now) {
+            storage.forget_history_delivery(owed)?;
+            self.mark_read_state_dirty();
+            return Ok(HistoryDeliverySendOutcome::Expired);
+        }
+        storage.record_history_delivery_send_for_owed(&event.id, owed, now)?;
+        if self
+            .send_device_group_event(&exchange.group_id, event)
+            .await?
+        {
+            Ok(HistoryDeliverySendOutcome::Sent)
+        } else {
+            Ok(HistoryDeliverySendOutcome::ReachedNoRelay)
+        }
     }
 
     /// Readiness is checked before D76's terminal destination checks: a local
@@ -495,8 +636,17 @@ impl AppClient {
         exchange: &Exchange,
         owed: &OwedHistoryDelivery,
     ) -> Result<(DeviceSlotId, GroupId), AppError> {
+        self.history_destination_for(exchange, &owed.receiver_slot_hex, &owed.group_id_hex)
+    }
+
+    fn history_destination_for(
+        &self,
+        exchange: &Exchange,
+        receiver_slot_hex: &str,
+        group_id_hex: &str,
+    ) -> Result<(DeviceSlotId, GroupId), AppError> {
         let refused = AppError::DeviceGroupRefused;
-        let receiver = device_slot(&owed.receiver_slot_hex)
+        let receiver = device_slot(receiver_slot_hex)
             .ok()
             .filter(|slot| exchange.is_sibling(slot))
             .ok_or(refused("history_delivery_receiver"))?;
@@ -507,7 +657,7 @@ impl AppClient {
         if entry.history_key.is_none() {
             return Err(refused("history_delivery_key"));
         }
-        let chat = hex::decode(&owed.group_id_hex)
+        let chat = hex::decode(group_id_hex)
             .map(GroupId::new)
             .map_err(|_| refused("history_delivery_chat"))?;
         match self.history_chat(&chat) {
@@ -747,6 +897,11 @@ impl AppClient {
         };
         let mut held = None;
         for owed in storage.due_blossom_history_deliveries(now)? {
+            if history_delivery_is_expired(owed.owed_at, now) {
+                storage.forget_history_delivery(&owed)?;
+                self.mark_read_state_dirty();
+                continue;
+            }
             match self.history_settings_ready(&exchange, &owed, &mut held) {
                 Ok(true) => {}
                 Ok(false) => continue,
@@ -775,7 +930,18 @@ impl AppClient {
                     continue;
                 }
             };
+            let cancel = CancellationToken::new();
+            let running = Arc::new(AtomicBool::new(true));
+            self.active_history_upload = Some(Arc::new(ActiveHistoryUpload {
+                group_id_hex: owed.group_id_hex.clone(),
+                receiver_slot_hex: owed.receiver_slot_hex.clone(),
+                owed_at: owed.owed_at,
+                cancel: cancel.clone(),
+                running: Arc::clone(&running),
+            }));
+            self.mark_read_state_dirty();
             return Ok(Some(HistoryUpload {
+                app: self.app.clone(),
                 source,
                 owed,
                 storage: account,
@@ -783,6 +949,8 @@ impl AppClient {
                 servers,
                 transport: self.blossom_http_transport.clone(),
                 allow_loopback_http: self.app.allow_loopback_blob_endpoints(),
+                cancel,
+                _run_guard: HistoryUploadRunGuard(running),
             }));
         }
         Ok(None)
@@ -799,6 +967,13 @@ impl AppClient {
             owed,
             result,
         } = outcome;
+        if self.active_history_upload.as_ref().is_some_and(|active| {
+            active.group_id_hex == owed.group_id_hex
+                && active.receiver_slot_hex == owed.receiver_slot_hex
+        }) {
+            self.active_history_upload = None;
+            self.mark_read_state_dirty();
+        }
         let current = self.history_work_is_current(&source, |storage| {
             storage.history_delivery_is_current(&owed)
         });
@@ -811,6 +986,26 @@ impl AppClient {
             }
             Ok(true) => {}
         }
+        if history_delivery_is_expired(owed.owed_at, self.wall_now_seconds()) {
+            let Ok(storage) = self.history_storage() else {
+                return false;
+            };
+            if storage.forget_history_delivery(&owed).is_err() {
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    method = "finish_history_upload",
+                    "an expired uploaded history could not be forgotten"
+                );
+                return false;
+            }
+            self.mark_read_state_dirty();
+            tracing::debug!(
+                target: TRACE_TARGET,
+                method = "finish_history_upload",
+                "an uploaded history expired before publish and is forgotten"
+            );
+            return true;
+        }
         let Err(error) = self.send_uploaded_history(&owed, result).await else {
             return true;
         };
@@ -821,8 +1016,14 @@ impl AppClient {
             "an uploaded history was not sent; retrying later"
         );
         if let Ok(storage) = self.history_storage() {
-            let retry_at = blossom_retry_at(self.wall_now_seconds(), owed.blossom_attempts);
-            let _ = storage.defer_blossom_history_delivery(&owed, retry_at);
+            let now = self.wall_now_seconds();
+            if history_delivery_is_expired(owed.owed_at, now) {
+                let _ = storage.forget_history_delivery(&owed);
+                self.mark_read_state_dirty();
+            } else {
+                let retry_at = blossom_retry_at(now, owed.blossom_attempts);
+                let _ = storage.defer_blossom_history_delivery(&owed, retry_at);
+            }
         }
         false
     }
@@ -861,7 +1062,15 @@ impl AppClient {
             Err(AppError::DeviceGroupRefused(reason)) => return Ok(forget(reason)?),
             Err(error) => return Err(error),
         };
+        let mut sent = 0;
+        let mut expired = false;
         for bundle in &uploaded {
+            if history_delivery_is_expired(owed.owed_at, self.wall_now_seconds()) {
+                storage.forget_history_delivery(owed)?;
+                self.mark_read_state_dirty();
+                expired = true;
+                break;
+            }
             let event = match self.history_delivery_event(
                 &exchange,
                 &receiver,
@@ -874,20 +1083,36 @@ impl AppClient {
                 Err(AppError::DeviceGroupRefused(reason)) => return Ok(forget(reason)?),
                 Err(error) => return Err(error),
             };
-            if !self
+            match self
                 .send_history_delivery(&storage, &exchange, owed, event)
                 .await?
             {
-                return Err(AppError::BlobStore(
-                    "a history delivery reached no relay".into(),
-                ));
+                HistoryDeliverySendOutcome::Sent => sent += 1,
+                HistoryDeliverySendOutcome::ReachedNoRelay => {
+                    return Err(AppError::BlobStore(
+                        "a history delivery reached no relay".into(),
+                    ));
+                }
+                HistoryDeliverySendOutcome::Expired => {
+                    expired = true;
+                    break;
+                }
             }
+        }
+        if expired {
+            tracing::debug!(
+                target: TRACE_TARGET,
+                method = "finish_history_upload",
+                sent_deliveries = sent,
+                "an uploaded history expired before its next delivery and is forgotten"
+            );
+            return Ok(());
         }
         storage.mark_history_delivery_sent(owed, self.wall_now_seconds())?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "finish_history_upload",
-            deliveries = uploaded.len(),
+            deliveries = sent,
             "history deliveries sent through Blossom"
         );
         Ok(())
@@ -1120,14 +1345,68 @@ impl AppClient {
         Ok(())
     }
 
+    /// Cancel any running detached Blossom history upload whose retention
+    /// window has passed or whose destination/device-group eligibility is no
+    /// longer valid. Called from explicit worker/maintenance seams so read-only
+    /// `ReadState` publication never mutates upload cancellation state.
+    pub(crate) fn cancel_expired_or_invalid_active_history_upload(&self) {
+        let Some(active) = &self.active_history_upload else {
+            return;
+        };
+        if !active.is_running() || active.cancel.is_cancelled() {
+            return;
+        }
+        let now = self.wall_now_seconds();
+        if history_delivery_is_expired(active.owed_at, now) || !self.app.device_groups_enabled() {
+            active.cancel.cancel();
+            return;
+        }
+        let exchange = match self.loaded_device_group_exchange() {
+            Ok(LoadedExchange::Ready(exchange)) => exchange,
+            Ok(LoadedExchange::Ineligible) => {
+                active.cancel.cancel();
+                return;
+            }
+            Ok(LoadedExchange::Unhydrated) | Err(_) => return,
+        };
+        let destination_valid = self
+            .history_destination_valid_for_pending(
+                &exchange,
+                &active.receiver_slot_hex,
+                &active.group_id_hex,
+                &mut None,
+                now.saturating_mul(1_000),
+            )
+            .map(|valid| valid.is_some())
+            .unwrap_or(true);
+        if !destination_valid {
+            active.cancel.cancel();
+        }
+    }
+
     /// Drop week-old deliveries, then import each parked inline one whose
     /// chat this device now holds; a Blossom one waits for its fetch. A
     /// parked delivery goes once imported or refused, as when its sender is
     /// no longer a sibling; any other failure stops the pass and keeps it for
     /// the next.
     fn import_parked_history_deliveries(&mut self) -> Result<(), AppError> {
+        let now = self.wall_now_seconds();
+        self.cancel_expired_or_invalid_active_history_upload();
         let storage = self.history_storage()?;
-        storage.expire_history_deliveries(self.wall_now_seconds())?;
+        match self.active_history_delivery_send_event_ids() {
+            Ok(keep_send_event_ids) => {
+                storage.expire_history_deliveries_keeping_sends(now, &keep_send_event_ids)?;
+            }
+            Err(AppError::Storage(StorageError::Serialization(_))) => {
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    method = "import_parked_history_deliveries",
+                    "could not decode device-group outbound fanouts; expiring owed and parked history deliveries while preserving send mappings"
+                );
+                storage.expire_history_deliveries_preserving_all_sends(now)?;
+            }
+            Err(error) => return Err(error),
+        }
         let Some(exchange) = self.device_group_exchange()? else {
             return Ok(());
         };
@@ -1230,7 +1509,8 @@ impl AppClient {
     }
 
     /// Branch selection withdrew the device-group message `message_id`, of
-    /// the delivery kind: when this device sent it, its history is owed again.
+    /// the delivery kind: when this device sent it, its history is owed again
+    /// unless its retention window already expired.
     pub(crate) fn history_delivery_withdrawn(
         &mut self,
         group_id: &GroupId,
@@ -1244,32 +1524,46 @@ impl AppClient {
         else {
             return Ok(());
         };
-        if let Some(owed) = storage.owe_history_delivery_again(&app_event_id)? {
-            back_off_blossom_history(&storage, &owed)?;
-            self.note_history_dispatch_changed();
-            tracing::debug!(
-                target: TRACE_TARGET,
-                method = "history_delivery_withdrawn",
-                "a withdrawn history delivery is owed again"
-            );
+        let now = self.wall_now_seconds();
+        match storage.owe_history_delivery_again_if_unexpired(&app_event_id, now, |attempts| {
+            Some(blossom_retry_at(now, attempts))
+        })? {
+            HistoryDeliveryReoweOutcome::NotTracked => return Ok(()),
+            HistoryDeliveryReoweOutcome::Restored(_) => {
+                self.note_history_dispatch_changed();
+                tracing::debug!(
+                    target: TRACE_TARGET,
+                    method = "history_delivery_withdrawn",
+                    "a withdrawn history delivery is owed again"
+                );
+            }
+            HistoryDeliveryReoweOutcome::Expired => {}
         }
+        self.mark_read_state_dirty();
         Ok(())
     }
 
     /// The publish of `app_event_id` failed for good, perhaps in a drain after
     /// the send that queued it: when it was a history delivery, owe its
-    /// history again.
+    /// history again unless its retention window already expired.
     pub(crate) fn history_delivery_failed(&self, app_event_id: &str) -> Result<(), AppError> {
         let storage = self.history_storage()?;
-        if let Some(owed) = storage.owe_history_delivery_again(app_event_id)? {
-            back_off_blossom_history(&storage, &owed)?;
-            self.note_history_dispatch_changed();
-            tracing::debug!(
-                target: TRACE_TARGET,
-                method = "history_delivery_failed",
-                "a failed history delivery is owed again"
-            );
+        let now = self.wall_now_seconds();
+        match storage.owe_history_delivery_again_if_unexpired(app_event_id, now, |attempts| {
+            Some(blossom_retry_at(now, attempts))
+        })? {
+            HistoryDeliveryReoweOutcome::NotTracked => return Ok(()),
+            HistoryDeliveryReoweOutcome::Restored(_) => {
+                self.note_history_dispatch_changed();
+                tracing::debug!(
+                    target: TRACE_TARGET,
+                    method = "history_delivery_failed",
+                    "a failed history delivery is owed again"
+                );
+            }
+            HistoryDeliveryReoweOutcome::Expired => {}
         }
+        self.mark_read_state_dirty();
         Ok(())
     }
 
@@ -1287,5 +1581,429 @@ impl AppClient {
             .app
             .account_storage(&self.state.label)?
             .record_sibling_adds(chat, &[*receiver], self.wall_now_seconds())?)
+    }
+
+    /// Whether `(receiver_slot_hex, group_id_hex)` still has a valid
+    /// destination under [`Self::history_destination`], or is held pending an
+    /// unsettled local `bring_history = true` edit on `receiver_slot_hex`
+    /// (matching [`Self::history_settings_ready`] in the send loop while still
+    /// checking `history_key` and `history_chat` and stopping on a settled
+    /// disable).
+    ///
+    /// Returns `Ok(None)` when the destination is not valid, or
+    /// `Ok(Some(hold_until))` when valid — where `hold_until` is the
+    /// wall-clock expiry of an active device-group epoch-gap hold if validity
+    /// depends on that hold.
+    fn history_destination_valid_for_pending(
+        &self,
+        exchange: &Exchange,
+        receiver_slot_hex: &str,
+        group_id_hex: &str,
+        device_group_hold: &mut Option<Option<Timestamp>>,
+        now_ms: u64,
+    ) -> Result<Option<Option<Timestamp>>, AppError> {
+        let Ok(receiver) = device_slot(receiver_slot_hex) else {
+            return Ok(None);
+        };
+        if !exchange.is_sibling(&receiver) {
+            return Ok(None);
+        }
+        let entry = &exchange.roster.devices[&receiver];
+        if entry.history_key.is_none() {
+            return Ok(None);
+        }
+        let Ok(chat) = hex::decode(group_id_hex).map(GroupId::new) else {
+            return Ok(None);
+        };
+        match self.history_chat(&chat) {
+            Ok(_) => {}
+            Err(AppError::UnknownGroup(_) | AppError::DeviceGroupRefused(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let hold_until = if !entry.settings.bring_history {
+            let (ready, hold_until) = self.device_setting_ready_for_device_group(
+                exchange,
+                &receiver,
+                device_group_hold,
+                now_ms,
+                |settings| settings.bring_history,
+            )?;
+            if ready {
+                return Ok(None);
+            }
+            hold_until
+        } else {
+            None
+        };
+        Ok(Some(hold_until))
+    }
+
+    pub(crate) fn active_history_upload_owed_at(&self) -> Option<u64> {
+        self.active_history_upload
+            .as_ref()
+            .filter(|active| active.is_running())
+            .map(|active| active.owed_at)
+    }
+
+    /// Whether outbound post-link sender work is currently pending or in
+    /// flight on this device: owed sibling Welcomes (`kind:461`) or outbound
+    /// chat history deliveries (`history_deliveries_owed` / `kind:473` /
+    /// Blossom uploads). Always `false` while device groups are off or no
+    /// device group is trusted (unless a detached Blossom upload is still
+    /// winding down). Hydrates the trusted device group if needed.
+    pub(crate) fn pending_post_link_sender_work(&mut self) -> Result<bool, AppError> {
+        let active_upload_owed_at = self.active_history_upload_owed_at();
+        if !self.app.device_groups_enabled() {
+            return Ok(active_upload_owed_at.is_some());
+        }
+        let Some(exchange) = self.device_group_exchange()? else {
+            return Ok(active_upload_owed_at.is_some());
+        };
+        self.pending_post_link_sender_work_for_exchange(&exchange, active_upload_owed_at)
+            .map(|(work, _)| work)
+    }
+
+    /// Strictly read-only variant of [`Self::pending_post_link_sender_work`],
+    /// returning `Ok((None, WallClockWindow::ALWAYS))` while the trusted
+    /// device group is still unhydrated so `ReadState` stays unsettled and
+    /// host queries fall back to the hydrating worker command. Also returns
+    /// the wall-clock window over which the answer holds without a write.
+    #[cfg(all(test, feature = "test-policy-overrides"))]
+    pub(crate) fn pending_post_link_sender_work_with_window(
+        &self,
+    ) -> Result<(Option<bool>, WallClockWindow), AppError> {
+        self.pending_post_link_sender_work_with_window_for_upload(
+            self.active_history_upload_owed_at(),
+        )
+    }
+
+    pub(crate) fn pending_post_link_sender_work_with_window_for_upload(
+        &self,
+        active_upload_owed_at: Option<u64>,
+    ) -> Result<(Option<bool>, WallClockWindow), AppError> {
+        if !self.app.device_groups_enabled() {
+            return Ok((
+                Some(active_upload_owed_at.is_some()),
+                WallClockWindow::ALWAYS,
+            ));
+        }
+        let exchange = match self.loaded_device_group_exchange()? {
+            LoadedExchange::Ready(exchange) => exchange,
+            LoadedExchange::Unhydrated => return Ok((None, WallClockWindow::ALWAYS)),
+            LoadedExchange::Ineligible => {
+                return Ok((
+                    Some(active_upload_owed_at.is_some()),
+                    WallClockWindow::ALWAYS,
+                ));
+            }
+        };
+        let (work, window) =
+            self.pending_post_link_sender_work_for_exchange(&exchange, active_upload_owed_at)?;
+        Ok((Some(work), window))
+    }
+
+    fn pending_post_link_sender_work_for_exchange(
+        &self,
+        exchange: &Exchange,
+        active_upload_owed_at: Option<u64>,
+    ) -> Result<(bool, WallClockWindow), AppError> {
+        let now = self.wall_now_seconds();
+        let token = self.engine_storage.cgka_message_write_token()?;
+        let pending_welcomes = if token.is_some()
+            && *self
+                .sibling_welcomes_empty_token
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                == token
+        {
+            PendingPostLinkSiblingWelcomes {
+                welcomes: Vec::new(),
+                has_stored_rows: false,
+            }
+        } else {
+            let pending = self
+                .runtime
+                .pending_post_link_sibling_welcomes(Timestamp(now))?;
+            if !pending.has_stored_rows
+                && let Some(token) = token
+                && self.engine_storage.cgka_message_write_token()? == Some(token)
+            {
+                *self
+                    .sibling_welcomes_empty_token
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token);
+            }
+            pending
+        };
+        let mut evaluated_against_now = pending_welcomes.has_stored_rows;
+        let mut has_unbounded_work = false;
+        let mut latest_expiry: Option<Timestamp> = None;
+        let mut active_upload_expiry: Option<Timestamp> = None;
+        let mut note_expiry = |expires_at: Timestamp| {
+            latest_expiry = Some(latest_expiry.map_or(expires_at, |t| t.max(expires_at)));
+        };
+
+        if !pending_welcomes.welcomes.is_empty() {
+            let excluded = self.excluded_sibling_slots(exchange)?;
+            for pending in pending_welcomes.welcomes {
+                if Self::sendable_sibling_welcome(&pending.welcome, exchange, &excluded).is_none() {
+                    continue;
+                }
+                note_expiry(pending.expires_at);
+            }
+        }
+
+        let account = self.app.account_storage(&self.state.label)?;
+        let storage = account.app_storage();
+        let now_ms = now.saturating_mul(1_000);
+        let mut device_group_hold = None;
+        for owed in storage.unsent_history_deliveries()? {
+            evaluated_against_now = true;
+            if history_delivery_is_expired(owed.owed_at, now) {
+                continue;
+            }
+            let Some(hold_until) = self.history_destination_valid_for_pending(
+                exchange,
+                &owed.receiver_slot_hex,
+                &owed.group_id_hex,
+                &mut device_group_hold,
+                now_ms,
+            )?
+            else {
+                continue;
+            };
+            let expires_at = Timestamp(history_delivery_expires_at(owed.owed_at));
+            note_expiry(hold_until.map_or(expires_at, |hold| expires_at.min(hold)));
+        }
+        for add in account.sibling_adds()? {
+            evaluated_against_now = true;
+            if history_delivery_is_expired(add.added_at, now) {
+                continue;
+            }
+            let receiver_slot_hex = hex::encode(add.slot);
+            let group_id_hex = hex::encode(add.group_id.as_slice());
+            let Some(hold_until) = self.history_destination_valid_for_pending(
+                exchange,
+                &receiver_slot_hex,
+                &group_id_hex,
+                &mut device_group_hold,
+                now_ms,
+            )?
+            else {
+                continue;
+            };
+            let expires_at = Timestamp(history_delivery_expires_at(add.added_at));
+            note_expiry(hold_until.map_or(expires_at, |hold| expires_at.min(hold)));
+        }
+
+        // `mark_history_delivery_sent` marks `sent_at` as soon as
+        // `send_history_delivery` returns `Ok(true)`, which includes both
+        // unresolved (`RetryableUnavailable`) fanouts and intents queued behind
+        // a pending device-group commit (`ResolvingLocalPublish`). Keep any
+        // still-retrying or queued carrier counted until a relay accepts it or
+        // it fails terminally, and keep any terminal 0-ack carrier awaiting
+        // restart replay or retained `history_delivery_failed` handoff counted
+        // while its owed row remains unexpired.
+        let tracked = self.tracked_history_delivery_sends(&exchange.group_id)?;
+        for app_event_id in tracked.live_in_flight {
+            let Some((group_id_hex, receiver_slot_hex)) =
+                storage.history_delivery_send_destination(&app_event_id)?
+            else {
+                continue;
+            };
+            let Some(hold_until) = self.history_destination_valid_for_pending(
+                exchange,
+                &receiver_slot_hex,
+                &group_id_hex,
+                &mut device_group_hold,
+                now_ms,
+            )?
+            else {
+                continue;
+            };
+            if let Some(hold) = hold_until {
+                evaluated_against_now = true;
+                note_expiry(hold);
+            } else {
+                has_unbounded_work = true;
+            }
+        }
+        for app_event_id in tracked.failed_handoff {
+            let Some((group_id_hex, receiver_slot_hex, owed_at)) =
+                storage.history_delivery_send_owed_row(&app_event_id)?
+            else {
+                continue;
+            };
+            evaluated_against_now = true;
+            if history_delivery_is_expired(owed_at, now) {
+                continue;
+            }
+            let Some(hold_until) = self.history_destination_valid_for_pending(
+                exchange,
+                &receiver_slot_hex,
+                &group_id_hex,
+                &mut device_group_hold,
+                now_ms,
+            )?
+            else {
+                continue;
+            };
+            let expires_at = Timestamp(history_delivery_expires_at(owed_at));
+            note_expiry(hold_until.map_or(expires_at, |hold| expires_at.min(hold)));
+        }
+
+        // Keep any still-running detached Blossom history upload counted until
+        // it stops, without mutating cancellation state inside this read-only
+        // snapshot. If unexpired, bound `account_window` by its retention
+        // deadline so the worker's `read_state_deadline` arm wakes to cancel it
+        // promptly at expiry.
+        if let Some(owed_at) = active_upload_owed_at {
+            evaluated_against_now = true;
+            has_unbounded_work = true;
+            if !history_delivery_is_expired(owed_at, now) {
+                active_upload_expiry = Some(Timestamp(history_delivery_expires_at(owed_at)));
+            }
+        }
+
+        let has_pending_work = has_unbounded_work || latest_expiry.is_some();
+        let until = if has_unbounded_work {
+            active_upload_expiry
+        } else {
+            latest_expiry
+        };
+        let window = if evaluated_against_now || device_group_hold.is_some() || until.is_some() {
+            WallClockWindow {
+                from: Timestamp(now),
+                until,
+            }
+        } else {
+            WallClockWindow::ALWAYS
+        };
+        Ok((has_pending_work, window))
+    }
+
+    /// Active `app_event_id`s whose `history_delivery_sends` mapping must be
+    /// preserved across retention cleanup because their carrier is still
+    /// retrying, queued, or awaiting `history_delivery_failed` handoff.
+    fn active_history_delivery_send_event_ids(&self) -> Result<Vec<String>, AppError> {
+        let Some(source) = self.history_source()? else {
+            return Ok(Vec::new());
+        };
+        let Ok(group_bytes) = hex::decode(&source.group_id_hex) else {
+            return Ok(Vec::new());
+        };
+        let device_group_id = GroupId::new(group_bytes);
+        let tracked = self.tracked_history_delivery_sends(&device_group_id)?;
+        let mut ids: Vec<String> = tracked
+            .live_in_flight
+            .into_iter()
+            .chain(tracked.failed_handoff)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    fn tracked_history_delivery_sends(
+        &self,
+        device_group_id: &GroupId,
+    ) -> Result<TrackedHistoryDeliverySends, AppError> {
+        let mut live_in_flight: HashSet<String> = HashSet::new();
+        let mut failed_handoff: HashSet<String> = HashSet::new();
+        let mut settled_queued_intent_ids: HashSet<MessageId> = HashSet::new();
+        for fanout in self
+            .engine_storage
+            .list_outbound_fanouts_for_group(device_group_id)?
+        {
+            let outcome = fanout.outcome();
+            if outcome.accepted_targets == 0 {
+                if outcome.outstanding_targets > 0 {
+                    if let Some(application) = fanout.application_message() {
+                        live_in_flight.insert(application.app_event_id.clone());
+                    }
+                } else {
+                    if let Some(application) = fanout.application_message() {
+                        failed_handoff.insert(application.app_event_id.clone());
+                    }
+                    if let Some(intent_id) = fanout.queued_intent_id() {
+                        settled_queued_intent_ids.insert(intent_id.clone());
+                    }
+                }
+            } else if let Some(intent_id) = fanout.queued_intent_id() {
+                settled_queued_intent_ids.insert(intent_id.clone());
+            }
+        }
+        for queued in self
+            .engine_storage
+            .list_queued_outbound_intents(device_group_id)?
+        {
+            if settled_queued_intent_ids.contains(&queued.id) {
+                continue;
+            }
+            if let SendIntent::AppMessage { payload, .. } = &queued.intent
+                && let Ok(event) = MarmotAppEvent::decode(payload)
+                && event.kind == KIND_HISTORY_DELIVERY
+            {
+                live_in_flight.insert(event.id);
+            }
+        }
+        for app_event_id in self.pending_failed_history_delivery_event_ids(device_group_id) {
+            failed_handoff.insert(app_event_id.to_owned());
+        }
+        Ok(TrackedHistoryDeliverySends {
+            live_in_flight,
+            failed_handoff,
+        })
+    }
+
+    /// Whether the most recently published `ReadState` holds a valid,
+    /// wall-clock-current `pending_post_link_sender_work` boolean that differs
+    /// from the last announced value (or the initial worker-open notice is
+    /// still pending), updating the baseline if so. Strictly O(1) with zero
+    /// storage reads, evaluated from `pending_post_link_sender_work`'s own
+    /// validity even when an unrelated account read is unsettled, and always
+    /// `false` while device groups are off or `pending_post_link_sender_work`
+    /// itself is unsettled.
+    pub(crate) fn take_published_pending_post_link_sender_work_changed(&mut self) -> bool {
+        if !self.app.device_groups_enabled() {
+            self.pending_post_link_sender_work_changed = false;
+            return false;
+        }
+        let Some(work) = self.clean_read_state_pending_post_link_sender_work() else {
+            return false;
+        };
+        let opened = std::mem::take(&mut self.pending_post_link_sender_work_changed);
+        let changed = self.last_pending_post_link_sender_work != Some(work);
+        self.last_pending_post_link_sender_work = Some(work);
+        changed || opened
+    }
+
+    /// Whether to announce `PendingPostLinkSenderWorkChanged`: once as the
+    /// client opens, then whenever [`Self::pending_post_link_sender_work`]
+    /// changes. Never while device groups are off.
+    pub(crate) fn take_pending_post_link_sender_work_changed(&mut self) -> bool {
+        let opened = std::mem::take(&mut self.pending_post_link_sender_work_changed);
+        if !self.app.device_groups_enabled() {
+            return false;
+        }
+        let answer = self
+            .clean_read_state_pending_post_link_sender_work()
+            .map_or_else(|| self.pending_post_link_sender_work(), Ok);
+        match answer {
+            Ok(work) => {
+                let changed = self.last_pending_post_link_sender_work != Some(work);
+                self.last_pending_post_link_sender_work = Some(work);
+                changed || opened
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target: TRACE_TARGET,
+                    method = "take_pending_post_link_sender_work_changed",
+                    error_kind = error.privacy_safe_kind(),
+                    "pending post-link sender work not compared"
+                );
+                opened
+            }
+        }
     }
 }

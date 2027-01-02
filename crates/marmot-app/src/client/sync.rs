@@ -1673,6 +1673,28 @@ impl AppClient {
         !self.pending_applied_effects.is_empty()
     }
 
+    /// `app_event_id`s of failed application messages in `group_id` whose
+    /// `history_delivery_failed` handoff has not yet succeeded in retained
+    /// projection bookkeeping.
+    pub(super) fn pending_failed_history_delivery_event_ids(
+        &self,
+        group_id: &GroupId,
+    ) -> impl Iterator<Item = &str> {
+        self.pending_applied_effects
+            .iter()
+            .flat_map(move |pending| {
+                let skip = pending.failed_message_cursor
+                    + usize::from(pending.failed_message_update.is_some());
+                pending
+                    .effects
+                    .failed_app_messages
+                    .iter()
+                    .skip(skip)
+                    .filter(move |failed| &failed.group_id == group_id)
+                    .map(|failed| failed.app_event_id.as_str())
+            })
+    }
+
     /// A live receive may finish its event queue before its state checkpoint.
     /// Keep that client and arm repair while it still owns one-shot output or writes.
     pub(crate) fn arm_failed_receive_projection_retry(&mut self) -> bool {
@@ -2689,7 +2711,11 @@ impl AppClient {
             .get(pending.failed_message_cursor)
         {
             if pending.failed_message_update.is_none() {
-                self.history_delivery_failed(&failed.app_event_id)?;
+                if let Err(error) = self.history_delivery_failed(&failed.app_event_id) {
+                    self.pending_convergence_groups
+                        .insert(failed.group_id.clone());
+                    return Err(error);
+                }
                 pending.failed_message_update = Some(
                     self.app
                         .account_storage(&self.state.label)?
@@ -2705,6 +2731,19 @@ impl AppClient {
                 pending.leading_updates.push(
                     self.app
                         .app_projection_update(&self.state.label, update.clone())?,
+                );
+            }
+            if let Err(error) = self
+                .runtime
+                .acknowledge_failed_app_messages(std::slice::from_ref(failed))
+            {
+                self.pending_convergence_groups
+                    .insert(failed.group_id.clone());
+                tracing::warn!(
+                    target: "marmot_app::client::sync",
+                    method = "project_retained_bookkeeping",
+                    error_kind = AppError::from(error).privacy_safe_kind(),
+                    "failed application-message cleanup deferred",
                 );
             }
             pending.failed_message_cursor += 1;

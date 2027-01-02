@@ -940,7 +940,7 @@ async fn an_expired_delivery_leaves_the_list_and_says_so() {
 
     // The maintenance pass's expiry, a week on.
     alice_storage(&devices.laptop_app)
-        .expire_history_deliveries(crate::unix_now_seconds() + 8 * 24 * 60 * 60)
+        .expire_history_deliveries_keeping_sends(crate::unix_now_seconds() + 8 * 24 * 60 * 60, &[])
         .unwrap();
     assert!(device_group_seam(&mut devices.laptop));
     assert!(history_state(&devices.laptop, &chat).is_empty());

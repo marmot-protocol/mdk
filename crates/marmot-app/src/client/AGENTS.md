@@ -234,12 +234,15 @@ Nested and sibling module rules:
   (`publish_before_unit`), and what it answers meanwhile comes from that version.
   `read_state_tests::every_reply_and_event_leaves_the_worker_through_a_named_exit` fails on a new raw send.
   A publish reads only what is marked (mdk#3805). The worker loop closes its unit and publishes at the top of each
-  turn, and also flushes pending marks via `publish_pending_read_state()` before native admission and before
+  turn, flushes pending marks via `publish_pending_read_state()` before native admission and before
   `read_state_deadline`/`select!` so pre-select marks do not spill into plain deliveries or pure wakes (skipping when
-  only `dirty.recovery` is set and the kept recovery read still holds). Once runtime shutdown begins
-  (`lifecycle.is_stopping()`), those direct worker-loop publishes are skipped so a full rebuild cannot block shutdown
-  behind a held WAL read-only companion (mdk#5380); explicit `reply` and `Emit::Quiescent` exits still publish before
-  answering or emitting. Every pre-select step and select arm that may
+  only `dirty.recovery` is set and the kept recovery read still holds); the `read_state_deadline` arm itself simply
+  continues to the loop top, which publishes the expired window. Whenever those loop-top or pre-select publishes move a
+  settled `pending_post_link_sender_work` boolean answer, the worker emits `PendingPostLinkSenderWorkChanged` in O(1)
+  via `Emit::Unpublished(Unpublished::ReadStateJustPublished)` independent of which `select!` arm woke the turn
+  (mdk#5232). Once runtime shutdown begins (`lifecycle.is_stopping()`), those direct worker-loop publishes are skipped
+  so a full rebuild cannot block shutdown behind a held WAL read-only companion (mdk#5380); explicit `reply` and
+  `Emit::Quiescent` exits still publish before answering or emitting. Every pre-select step and select arm that may
   write opens a unit first (`open_read_state_unit`, which marks every answer and keeps the marks through the unit's own
   publishes), with two narrower paths: input admission and recovery runner turns (`RunnerTurnKind`, mdk#3941). Input
   marks narrower: a delivery or admitted native input marks a recheck (`mark_read_state_recheck`), a batch of
@@ -284,8 +287,9 @@ Nested and sibling module rules:
   check that disagrees with that reading. `ReadState::valid_until` is the earliest window end;
   a change of it alone publishes a version, and the worker loop wakes when it passes
   (`AppClient::read_state_deadline`, each bound on its own clock, capped at `LONGEST_WALL_SLEEP`) or on an exponential
-  retry (`15 s` doubling to `LONGEST_WALL_SLEEP`) while `unsettled` or `unsettled_account` is set, and publishes at
-  the loop top. A rebuilt entry
+  retry (`15 s` doubling to `LONGEST_WALL_SLEEP`) while `unsettled` or `unsettled_account` is set, to publish it and
+  announce any sender-work change (if another ready `select!` arm runs first, the loop-top and pre-select publish seams
+  announce the change too). A rebuilt entry
   whose answers equal the published ones (`GroupAnswers::same_as`, which destructures every field) keeps the
   published entry and the version. A new input of a reused answer must be in its validity or move one of
   its counts (a new table needs a `storage-sqlite` `cross/group_writes.rs` trigger). While a worker runs, write

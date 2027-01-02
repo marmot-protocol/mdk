@@ -225,6 +225,7 @@ async fn reads_from_published_state(
     ));
     answers!(started_fresh).unwrap();
     answers!(chat_history_imports).unwrap();
+    answers!(pending_post_link_sender_work).unwrap();
     answers!(peer_pq_key_alerts).unwrap();
     answers!(history_notices).unwrap();
     answers!(account_recovery_status).unwrap();

@@ -610,6 +610,11 @@ pub enum SendResult {
         /// ([`OutboundApplicationMessage::gives_way`](crate::OutboundApplicationMessage::gives_way)).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         gives_way: bool,
+        /// Terminal 0-ack publication failure keeps its durable fanout until
+        /// the app acknowledges handling the failure
+        /// ([`OutboundApplicationMessage::await_failure_projection`](crate::OutboundApplicationMessage::await_failure_projection)).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        await_failure_projection: bool,
     },
     /// The engine accepted the local intent but did not publish anything
     /// yet because the group has unresolved convergence input, or an earlier

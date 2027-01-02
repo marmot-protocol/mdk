@@ -463,6 +463,11 @@ where
                     || matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
                     || !fanout.pending_post_confirmation_welcomes().is_empty()
                     || (outcome.accepted_targets > 0 && fanout.application_message().is_some())
+                    || matches!(
+                        fanout_retirement(fanout, &outcome),
+                        FanoutRetirement::AwaitProjection(_)
+                            | FanoutRetirement::AwaitFailureProjection(_)
+                    )
             }))
     }
 
@@ -538,10 +543,10 @@ where
         let mut earliest = None;
         for fanout in self.outbound_fanouts_in_send_order(Some(group_id))? {
             let outcome = fanout.outcome();
-            if outcome.accepted_targets > 0
-                && outcome.fanout_complete
-                && fanout.application_message().is_some()
-            {
+            if matches!(
+                fanout_retirement(&fanout, &outcome),
+                FanoutRetirement::AwaitProjection(_) | FanoutRetirement::AwaitFailureProjection(_)
+            ) {
                 // Local projection acknowledgement cleanup should not wait
                 // behind an unrelated transport backoff in the same group.
                 return Ok(None);
@@ -689,6 +694,45 @@ where
                     fanout_retirement(&fanout, &outcome)
                     && publications
                         .contains(&(application.app_event_id.as_str(), &outcome.message_id))
+                    && !self.names_unretired_queued_intent(&fanout)?
+                {
+                    self.session.delete_outbound_fanout(fanout.message_id())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Retire terminal 0-ack application fanouts that opted into
+    /// `await_failure_projection` only after the app has durably recorded
+    /// their failure handoff.
+    ///
+    /// Until this acknowledgement arrives, restart drains replay the same
+    /// `FailedApplicationMessage` without republishing any network bytes.
+    /// A fanout whose queued intent has not retired stays too, for the pass
+    /// that retires it.
+    pub fn acknowledge_failed_app_messages(
+        &self,
+        failed_messages: &[FailedApplicationMessage],
+    ) -> AccountResult<()> {
+        let mut groups = Vec::new();
+        let mut failures: HashMap<_, HashSet<_>> = HashMap::new();
+        for failed in failed_messages {
+            if !failures.contains_key(&failed.group_id) {
+                groups.push(&failed.group_id);
+            }
+            failures
+                .entry(&failed.group_id)
+                .or_default()
+                .insert((failed.app_event_id.as_str(), &failed.message_id));
+        }
+        for group_id in groups {
+            let failures = &failures[group_id];
+            for fanout in self.session.outbound_fanouts_for_group(group_id)? {
+                let outcome = fanout.outcome();
+                if let FanoutRetirement::AwaitFailureProjection(application) =
+                    fanout_retirement(&fanout, &outcome)
+                    && failures.contains(&(application.app_event_id.as_str(), &outcome.message_id))
                     && !self.names_unretired_queued_intent(&fanout)?
                 {
                     self.session.delete_outbound_fanout(fanout.message_id())?;
@@ -899,6 +943,25 @@ where
                 // intent was retired (mdk#2332).
                 self.retire_drained_queued_intent(&fanout);
                 self.record_published_application_fanout(&fanout, &mut output);
+                output.fanout.push(outcome);
+            } else if matches!(retirement, FanoutRetirement::AwaitFailureProjection(_)) {
+                // A crash or app projection failure after the terminal
+                // rejection was saved, before the app acknowledged handling
+                // the failure. Preserve the PublishFailure classification for
+                // callers without replaying network publishes.
+                self.retire_drained_queued_intent(&fanout);
+                let reason = "insufficient publish acknowledgements".to_owned();
+                let limits = self.adapter.event_size_limits();
+                output.failures.push(PublishFailure {
+                    oversized: OversizedEvent::of_fanout(&fanout, limits.as_ref()),
+                    no_usable_relay: has_no_usable_relay(&fanout),
+                    message_id: fanout
+                        .published_message_id()
+                        .unwrap_or_else(|| fanout.message_id())
+                        .clone(),
+                    reason: reason.clone(),
+                });
+                record_failed_application_fanout(&fanout, reason, &mut output);
                 output.fanout.push(outcome);
             } else if !self.retire_drained_queued_intent(&fanout) {
                 // Kept, still naming its intent, for the next pass.
@@ -2653,6 +2716,7 @@ fn unsent_commit_recovery(fanout: &OutboundFanout, now_ms: u64) -> UnsentCommitR
 pub(super) enum FanoutRetirement<'a> {
     Keep,
     AwaitProjection(&'a OutboundApplicationMessage),
+    AwaitFailureProjection(&'a OutboundApplicationMessage),
     Retire,
 }
 
@@ -2680,10 +2744,14 @@ pub(super) fn fanout_retirement<'a>(
             && !fanout.pending_post_confirmation_welcomes().is_empty())
     {
         FanoutRetirement::Keep
-    } else if outcome.accepted_targets > 0
-        && let Some(application) = fanout.application_message()
-    {
-        FanoutRetirement::AwaitProjection(application)
+    } else if let Some(application) = fanout.application_message() {
+        if outcome.accepted_targets > 0 {
+            FanoutRetirement::AwaitProjection(application)
+        } else if application.await_failure_projection {
+            FanoutRetirement::AwaitFailureProjection(application)
+        } else {
+            FanoutRetirement::Retire
+        }
     } else {
         FanoutRetirement::Retire
     }

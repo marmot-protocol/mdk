@@ -130,6 +130,16 @@ where
         Ok(self.session.peek_owed_sibling_welcomes(now)?)
     }
 
+    /// Strictly read-only inspection of outbound sibling Welcomes for
+    /// post-link sender work tracking. See
+    /// [`cgka_engine::Engine::pending_post_link_sibling_welcomes`].
+    pub fn pending_post_link_sibling_welcomes(
+        &self,
+        now: Timestamp,
+    ) -> AccountResult<cgka_engine::PendingPostLinkSiblingWelcomes> {
+        Ok(self.session.pending_post_link_sibling_welcomes(now)?)
+    }
+
     /// Re-owe an exact delivered carrier after the host's durable activity wait.
     pub fn rearm_sibling_welcome(
         &self,

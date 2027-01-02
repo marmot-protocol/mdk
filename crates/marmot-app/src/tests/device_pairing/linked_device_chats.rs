@@ -6065,3 +6065,3322 @@ async fn linked_chat_scans_observe_hold_recorded_after_pass_snapshot() {
         assert_eq!(leaves_of(&phone, &laptop, &chat, &group), 1);
     }
 }
+
+/// After the approving device's MLS Adds confirm and `LinkChatProgress.remaining`
+/// reaches `0`, `pending_post_link_sender_work` stays active while owed sibling
+/// Welcomes (`kind:461`) and outbound `history_deliveries_owed` (including
+/// in-flight Blossom uploads) remain unsettled, then clears cleanly once both
+/// settle (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_post_link_sender_work_stays_active_after_link_progress_zero_until_settled() {
+    use crate::tests::device_group::history_delivery::{local_blossom, send_text, use_blossom};
+    use cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1;
+
+    // Device groups disabled: always false and silent.
+    let disabled_dir = tempfile::tempdir().unwrap();
+    AccountHome::open(disabled_dir.path())
+        .create_account("alice")
+        .unwrap();
+    let disabled_app = MarmotApp::with_relay_and_config(
+        disabled_dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise().with_device_groups(false),
+    )
+    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let mut disabled_client = disabled_app.client("alice").await.unwrap();
+    assert!(!disabled_client.take_pending_post_link_sender_work_changed());
+    assert!(!disabled_client.pending_post_link_sender_work().unwrap());
+    drop(disabled_client);
+
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    phone.app.inner_mut().config.allow_loopback_blob_endpoints = true;
+    phone = crate::client::boxed(|| reopen(phone)).await;
+
+    let server = local_blossom();
+    let chat = create_chat(&mut phone.client, "blossom-chat", &[]).await;
+    crate::client::boxed(|| {
+        use_blossom(
+            &mut phone.client,
+            &chat,
+            BLOSSOM_LOCATOR_KIND_V1,
+            &server.url,
+        )
+    })
+    .await;
+    send_text(&mut phone.client, &chat, &"history".repeat(20_000)).await;
+
+    let _group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+
+    // Initial seam emits once and reports idle before any post-link Add.
+    assert!(phone.client.take_pending_post_link_sender_work_changed());
+    assert!(!phone.client.take_pending_post_link_sender_work_changed());
+    assert!(!phone.client.pending_post_link_sender_work().unwrap());
+
+    // Run only the post-link Add pass so the MLS Add confirms and
+    // `LinkChatProgress.remaining` reaches 0 while 461 and history remain owed.
+    relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
+    assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+    phone.client.sibling_welcome_retry_at.clear();
+    let progress = phone.op(DeviceLinkOp::Read).await.chat_progress;
+    assert_eq!(
+        progress,
+        vec![LinkChatProgress {
+            slot_id_hex: laptop.slot_hex(),
+            on_new_device: false,
+            total: 1,
+            remaining: 0,
+            closed: 0,
+        }]
+    );
+
+    assert!(phone.client.pending_post_link_sender_work().unwrap());
+    assert!(phone.client.take_pending_post_link_sender_work_changed());
+
+    // Simulate maintenance paused: sender work stays active rather than clearing.
+    phone.client.pause_maintenance();
+    assert!(phone.client.pending_post_link_sender_work().unwrap());
+    phone.client.resume_maintenance();
+
+    // A failed 461 send keeps the sibling Welcome owed.
+    relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 1);
+    crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+    phone.client.sibling_welcome_retry_at.clear();
+    assert!(phone.client.pending_post_link_sender_work().unwrap());
+    assert!(!phone.client.take_pending_post_link_sender_work_changed());
+
+    // Send and settle the owed sibling Welcome (kind:461). Because outbound
+    // history is still owed, sender work stays `true` (active -> active) and
+    // does NOT emit an intermediate change notification.
+    crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+    assert!(
+        phone
+            .client
+            .runtime
+            .owed_sibling_welcomes(Timestamp(phone.client.wall_now_seconds()))
+            .unwrap()
+            .is_empty(),
+        "owed sibling Welcome settled"
+    );
+    assert!(phone.client.pending_post_link_sender_work().unwrap());
+    assert!(
+        !phone.client.take_pending_post_link_sender_work_changed(),
+        "intermediate count decrement while staying active must not emit a change"
+    );
+
+    // Turn the confirmed sibling add into a Blossom history upload and hold
+    // the upload in flight on the Blossom server.
+    crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+    let mut hold = server.hold_upload();
+    let upload = phone
+        .client
+        .prepare_history_upload()
+        .unwrap()
+        .expect("oversized chat history prepares a Blossom upload");
+    let upload_task = tokio::spawn(upload.run());
+    hold.entered().await;
+
+    // While the Blossom upload is in flight, sender work must stay active.
+    assert!(phone.client.pending_post_link_sender_work().unwrap());
+    assert!(!phone.client.take_pending_post_link_sender_work_changed());
+
+    // Release the upload and finish sending kind:473; sender work now clears
+    // cleanly and emits the active -> idle transition notification.
+    hold.release_and_wait_stored().await;
+    let outcome = upload_task.await.unwrap();
+    assert!(crate::client::boxed(|| phone.client.finish_history_upload(outcome)).await);
+    assert!(!phone.client.pending_post_link_sender_work().unwrap());
+    assert!(phone.client.take_pending_post_link_sender_work_changed());
+    assert!(!phone.client.take_pending_post_link_sender_work_changed());
+}
+
+/// On the account worker runtime, `PendingPostLinkSenderWorkChanged` wakes
+/// host apps when post-link sender work is active after `LinkChatProgress.remaining`
+/// reaches `0`, and again once owed sibling Welcomes and Blossom history
+/// deliveries finish so the host can safely re-pause maintenance (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_pending_post_link_sender_work_notifies_and_clears_after_add_confirms() {
+    use crate::tests::device_group::history_delivery::{local_blossom, send_text, use_blossom};
+    use cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1;
+
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    phone.app.inner_mut().config.allow_loopback_blob_endpoints = true;
+    phone = crate::client::boxed(|| reopen(phone)).await;
+
+    let server = local_blossom();
+    let chat = create_chat(&mut phone.client, "runtime-blossom-chat", &[]).await;
+    crate::client::boxed(|| {
+        use_blossom(
+            &mut phone.client,
+            &chat,
+            BLOSSOM_LOCATOR_KIND_V1,
+            &server.url,
+        )
+    })
+    .await;
+    send_text(&mut phone.client, &chat, &"history".repeat(20_000)).await;
+
+    let _group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+    relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
+    assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+    phone.client.sibling_welcome_retry_at.clear();
+
+    // Move the confirmed sibling add into `history_deliveries_owed` (Blossom)
+    // while keeping the Blossom upload held so the runtime stays active on open.
+    crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+    assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+    let account_id_hex = hex::encode(phone.client.runtime.self_id().as_slice());
+    let mut hold = server.hold_upload();
+    let Device {
+        _dir: _phone_dir,
+        app: phone_app,
+        client: phone_client,
+        ..
+    } = phone;
+    drop(phone_client);
+
+    let runtime = crate::MarmotAppRuntime::new(phone_app);
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+
+    // Confirm the Blossom upload actually entered off-worker HTTP flight and
+    // verify the runtime reports pending sender work even with `remaining == 0`.
+    tokio::time::timeout(Duration::from_secs(30), hold.entered())
+        .await
+        .expect("worker starts the Blossom history upload");
+    let snapshot = runtime.device_link_snapshot("alice").await.unwrap();
+    assert!(
+        snapshot
+            .chat_progress
+            .iter()
+            .all(|progress| progress.remaining == 0),
+        "LinkChatProgress.remaining must already be 0 while sender work is in flight: {:?}",
+        snapshot.chat_progress
+    );
+    assert!(
+        runtime
+            .pending_post_link_sender_work("alice")
+            .await
+            .unwrap(),
+        "runtime must report active pending post-link sender work while Blossom upload is held"
+    );
+
+    // Consume and assert the active-state startup notification BEFORE
+    // releasing the upload so the subsequent idle check cannot pass on a stale
+    // startup event.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match events.recv().await {
+                Ok(crate::MarmotAppEvent::PendingPostLinkSenderWorkChanged {
+                    account_id_hex: changed_account,
+                    ..
+                }) if changed_account == account_id_hex => {
+                    assert!(
+                        runtime
+                            .pending_post_link_sender_work("alice")
+                            .await
+                            .unwrap(),
+                        "startup notification while Blossom upload is held must report active work"
+                    );
+                    break;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .expect("runtime emits active-state PendingPostLinkSenderWorkChanged before upload settles");
+    // While the Blossom upload stays held (even after the sibling Welcome
+    // settles independently), sender work stays `true` so no extra
+    // intermediate `PendingPostLinkSenderWorkChanged` event is emitted.
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .unwrap();
+    loop {
+        match events.try_recv() {
+            Ok(crate::MarmotAppEvent::PendingPostLinkSenderWorkChanged {
+                account_id_hex: changed_account,
+                ..
+            }) if changed_account == account_id_hex => {
+                panic!(
+                    "unexpected intermediate PendingPostLinkSenderWorkChanged while sender work remained active"
+                );
+            }
+            Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => panic!("events closed"),
+        }
+    }
+
+    // Release the upload and require a subsequent
+    // `PendingPostLinkSenderWorkChanged` notification showing idle work.
+    hold.release_and_wait_stored().await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match events.recv().await {
+                Ok(crate::MarmotAppEvent::PendingPostLinkSenderWorkChanged {
+                    account_id_hex: changed_account,
+                    ..
+                }) if changed_account == account_id_hex => {
+                    assert!(
+                        !runtime
+                            .pending_post_link_sender_work("alice")
+                            .await
+                            .unwrap(),
+                        "transition notification after upload settles must report idle"
+                    );
+                    break;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .expect("runtime emits PendingPostLinkSenderWorkChanged once sender work settles");
+
+    runtime.shutdown().await;
+}
+
+/// On the account worker runtime, when an owed sibling Welcome expires past its
+/// `deliver_until` bound and an unrelated `select!` arm (such as a benign
+/// command that replies without calling `publish_device_group_changes`) runs
+/// instead of the deadline arm, the worker's published read-state transition
+/// still emits `PendingPostLinkSenderWorkChanged` so event-driven hosts
+/// transition to idle (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_pending_post_link_sender_work_announces_expiry_when_another_arm_wins_select() {
+    use cgka_traits::StoredMessagePayload;
+    use cgka_traits::storage::MessageStorage as _;
+
+    let clock = ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+    let _chat = create_chat(&mut phone.client, "runtime-expiry-chat", &[]).await;
+    let _group = link_with(
+        &relay,
+        &mut phone,
+        &mut laptop,
+        DeviceLinkChoices {
+            bring_history: false,
+            ..DeviceLinkChoices::new("Laptop")
+        },
+    )
+    .await;
+    crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+    relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
+    assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+    phone.client.sibling_welcome_retry_at.clear();
+
+    let owed = phone
+        .client
+        .runtime
+        .owed_sibling_welcomes(Timestamp(phone.client.wall_now_seconds()))
+        .unwrap();
+    assert_eq!(owed.len(), 1);
+    let original_record = phone
+        .client
+        .engine_storage
+        .get_message(&owed[0].id)
+        .unwrap();
+    let StoredMessagePayload::OutboundSiblingWelcome { deliver_until, .. } =
+        StoredMessagePayload::decode(&original_record.payload).unwrap()
+    else {
+        panic!("expected OutboundSiblingWelcome payload");
+    };
+
+    let account_id_hex = hex::encode(phone.client.runtime.self_id().as_slice());
+    // Keep the relay unavailable so startup maintenance cannot publish and
+    // settle the owed sibling Welcome before the manual clock expires it.
+    relay.make_endpoints_unavailable(&["wss://relay.example"]);
+    let Device {
+        _dir: _phone_dir,
+        app: phone_app,
+        client: phone_client,
+        ..
+    } = phone;
+    drop(phone_client);
+
+    let runtime = crate::MarmotAppRuntime::new(phone_app);
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.pause_maintenance("alice").await.unwrap();
+
+    // Consume the active-state startup notification and drain any buffered
+    // pre-expiry events before advancing the manual clock.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match events.recv().await {
+                Ok(crate::MarmotAppEvent::PendingPostLinkSenderWorkChanged {
+                    account_id_hex: changed_account,
+                    ..
+                }) if changed_account == account_id_hex => {
+                    assert!(
+                        runtime
+                            .pending_post_link_sender_work("alice")
+                            .await
+                            .unwrap()
+                    );
+                    break;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .expect("runtime emits active-state PendingPostLinkSenderWorkChanged on open");
+    loop {
+        match events.try_recv() {
+            Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => panic!("events closed"),
+        }
+    }
+
+    // Advance the manual clock past `deliver_until` while the deadline arm's
+    // real-time sleep is still days away, then wake the worker via an
+    // unrelated benign command (`PauseMaintenance`, which calls `reply` without
+    // calling `publish_device_group_changes`). The loop-top read-state publish
+    // seam must still emit `PendingPostLinkSenderWorkChanged` with idle work.
+    clock.advance_secs(deliver_until.0.saturating_sub(clock.wall_secs()));
+    runtime.pause_maintenance("alice").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match events.recv().await {
+                Ok(crate::MarmotAppEvent::PendingPostLinkSenderWorkChanged {
+                    account_id_hex: changed_account,
+                    ..
+                }) if changed_account == account_id_hex => {
+                    assert!(
+                        !runtime
+                            .pending_post_link_sender_work("alice")
+                            .await
+                            .unwrap()
+                    );
+                    break;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .expect("runtime emits PendingPostLinkSenderWorkChanged when expiry rides an unrelated wake");
+
+    runtime.shutdown().await;
+}
+
+/// Outbound `KIND_HISTORY_DELIVERY` sends stay counted in
+/// `pending_post_link_sender_work` after `mark_history_delivery_sent` empties
+/// `unsent_history_deliveries()` whenever their carrier is still queued behind
+/// a pending local device-group commit (`ResolvingLocalPublish`) or retrying
+/// in an unresolved outbound fanout (`RetryableUnavailable`), then clear once
+/// published and settled (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_post_link_sender_work_counts_queued_and_retryably_unavailable_history_deliveries()
+{
+    use crate::tests::device_group::history_delivery::send_text;
+    use cgka_traits::SendIntent;
+    use cgka_traits::storage::OutboundFanoutStorage as _;
+
+    // 1. History delivery queued behind a pending local device-group commit
+    // (`ResolvingLocalPublish`) stays counted until drained and published.
+    {
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        let chat = create_chat(&mut phone.client, "queued-history-chat", &[]).await;
+        send_text(&mut phone.client, &chat, "hello queued history").await;
+
+        let device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+        crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+        assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+        // Stage a possibly-exposed local device-group SelfUpdate commit so the
+        // device group enters `ResolvingLocalPublish`.
+        relay.fail_publishes_as_possibly_exposed();
+        let _ = crate::client::boxed(|| {
+            phone.client.runtime.send(SendIntent::SelfUpdate {
+                group_id: device_group.clone(),
+            })
+        })
+        .await
+        .unwrap();
+        relay.allow_publishes();
+        assert!(
+            phone
+                .client
+                .runtime
+                .epoch_state(&device_group)
+                .is_some_and(|state| state.is_resolving_local_publish()),
+            "device group must enter ResolvingLocalPublish after unresolved SelfUpdate"
+        );
+
+        // Driving history deliveries queues `KIND_HISTORY_DELIVERY` behind the
+        // pending commit and sets `sent_at`, emptying `unsent_history_deliveries()`.
+        crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+        assert!(
+            phone
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .unsent_history_deliveries()
+                .unwrap()
+                .is_empty(),
+            "mark_history_delivery_sent empties unsent_history_deliveries()"
+        );
+        assert!(
+            phone
+                .client
+                .runtime
+                .has_queued_outbound_intents(&device_group)
+                .unwrap(),
+            "history delivery must be queued in cgka_queued_intents"
+        );
+
+        assert!(
+            phone.client.pending_post_link_sender_work().unwrap(),
+            "queued history delivery must stay active until drained and published"
+        );
+        assert_eq!(
+            phone
+                .client
+                .pending_post_link_sender_work_with_window()
+                .unwrap()
+                .0,
+            Some(true)
+        );
+
+        // Advance past fanout retry backoff and settle the pending commit and
+        // queued history delivery; sender work clears once published.
+        clock.advance_secs(60);
+        let resumed = crate::client::boxed(|| phone.client.runtime.resume_outbound_fanouts())
+            .await
+            .unwrap();
+        crate::client::boxed(|| phone.client.observe_drained_session_events(&resumed))
+            .await
+            .unwrap();
+        crate::client::boxed(|| {
+            phone
+                .client
+                .advance_convergence_after_runtime_sync(&device_group)
+        })
+        .await
+        .unwrap();
+        assert!(
+            !phone
+                .client
+                .runtime
+                .has_queued_outbound_intents(&device_group)
+                .unwrap(),
+            "queued history delivery must drain once device-group commit confirms"
+        );
+        assert!(
+            !phone.client.pending_post_link_sender_work().unwrap(),
+            "sender work must clear once queued history delivery publishes and settles"
+        );
+    }
+
+    // 2. History delivery sent while every relay is retryably unavailable
+    // (`RetryableUnavailable`) stays active until published and settled.
+    {
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        let chat = create_chat(&mut phone.client, "unavailable-history-chat", &[]).await;
+        send_text(&mut phone.client, &chat, "hello unavailable history").await;
+
+        let device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+        crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+        assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+        // Make every relay retryably unavailable before sending history.
+        relay.make_endpoints_unavailable(&["wss://relay.example"]);
+        crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+        assert!(
+            phone
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .unsent_history_deliveries()
+                .unwrap()
+                .is_empty(),
+            "mark_history_delivery_sent empties unsent_history_deliveries()"
+        );
+        let unresolved_fanouts = phone
+            .client
+            .engine_storage
+            .list_outbound_fanouts_for_group(&device_group)
+            .unwrap();
+        assert!(
+            unresolved_fanouts.iter().any(|fanout| {
+                let outcome = fanout.outcome();
+                outcome.accepted_targets == 0 && outcome.outstanding_targets > 0
+            }),
+            "history delivery must leave an unresolved outbound fanout"
+        );
+
+        assert!(
+            phone.client.pending_post_link_sender_work().unwrap(),
+            "retryably unavailable history delivery must stay active until published"
+        );
+        assert_eq!(
+            phone
+                .client
+                .pending_post_link_sender_work_with_window()
+                .unwrap()
+                .0,
+            Some(true)
+        );
+
+        // Restore the relay, advance past retry backoff, and settle the fanout.
+        relay.make_endpoints_unavailable(&[]);
+        clock.advance_secs(60);
+        let resumed = crate::client::boxed(|| phone.client.runtime.resume_outbound_fanouts())
+            .await
+            .unwrap();
+        crate::client::boxed(|| phone.client.observe_drained_session_events(&resumed))
+            .await
+            .unwrap();
+        assert!(
+            phone
+                .client
+                .engine_storage
+                .list_outbound_fanouts_for_group(&device_group)
+                .unwrap()
+                .is_empty(),
+            "settled history-delivery fanout must be acknowledged and deleted"
+        );
+        assert!(
+            !phone.client.pending_post_link_sender_work().unwrap(),
+            "sender work must clear once retryably unavailable history delivery publishes"
+        );
+    }
+}
+
+/// Outbound history rows for a sibling with `bring_history = false`, a deleted
+/// chat, or a removed sibling must be filtered out of
+/// `pending_post_link_sender_work` rather than pinning it `true`
+/// (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_post_link_sender_work_filters_unwanted_history_deleted_chat_and_removed_sibling() {
+    // 1. `bring_history = false`: confirmed sibling add and raw owed history
+    // row must not keep `pending_post_link_sender_work` active once the
+    // sibling Welcome settles.
+    {
+        let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+        let chat = create_chat(&mut phone.client, "no-history-chat", &[]).await;
+        let _group = link_with(
+            &relay,
+            &mut phone,
+            &mut laptop,
+            DeviceLinkChoices {
+                bring_history: false,
+                ..DeviceLinkChoices::new("Laptop")
+            },
+        )
+        .await;
+        crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
+        assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+        phone.client.sibling_welcome_retry_at.clear();
+
+        assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+        phone
+            .app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .owe_history_delivery(
+                &hex::encode(chat.as_slice()),
+                &laptop.slot_hex(),
+                phone.client.wall_now_seconds(),
+            )
+            .unwrap();
+        assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+        crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+        assert!(!phone.client.pending_post_link_sender_work().unwrap());
+    }
+
+    // 2. Deleted chat: owed history rows for a locally deleted chat must not
+    // count as pending sender work.
+    {
+        let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+        let chat = create_chat(&mut phone.client, "deleted-chat", &[]).await;
+        let _group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+        phone
+            .app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .owe_history_delivery(
+                &hex::encode(chat.as_slice()),
+                &laptop.slot_hex(),
+                phone.client.wall_now_seconds(),
+            )
+            .unwrap();
+        crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+        assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+        assert!(
+            crate::client::boxed(|| phone.client.delete_group_local(&chat))
+                .await
+                .unwrap()
+        );
+        assert!(!phone.client.pending_post_link_sender_work().unwrap());
+    }
+
+    // 3. Removed sibling: once removed, both owed sibling Welcomes and owed
+    // history rows for that sibling drop out of pending sender work.
+    {
+        let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+        let chat = create_chat(&mut phone.client, "removed-sibling-chat", &[]).await;
+        let _group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
+        assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+        phone.client.sibling_welcome_retry_at.clear();
+        phone
+            .app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .owe_history_delivery(
+                &hex::encode(chat.as_slice()),
+                &laptop.slot_hex(),
+                phone.client.wall_now_seconds(),
+            )
+            .unwrap();
+        assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+        let laptop_slot = laptop.slot_hex();
+        crate::client::boxed(|| phone.client.remove_linked_device(&laptop_slot))
+            .await
+            .unwrap();
+        assert!(!phone.client.pending_post_link_sender_work().unwrap());
+    }
+}
+
+/// Expired sibling Welcomes (including `WallClockWindow` rollback tracking on
+/// expired-only rows), condemned ratchet-tree blobs, and withdrawn Welcomes
+/// drop out of `pending_post_link_sender_work` while keeping the read strictly
+/// read-only with zero SQLite mutations (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_post_link_sender_work_handles_expired_condemned_and_withdrawn_welcomes_read_only()
+{
+    use cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1;
+    use cgka_traits::message::SiblingWelcomeOrigin;
+    use cgka_traits::ratchet_tree_reference::{
+        OutboundRatchetTreeBlob, OutboundRatchetTreeBlobState, RATCHET_TREE_REFERENCE_VERSION,
+        RatchetTreeLocator, RatchetTreeReference,
+    };
+    use cgka_traits::storage::{MessageStorage as _, RatchetTreeCustodyStorage as _};
+    use cgka_traits::{MessageState, StoredMessagePayload};
+
+    let clock = ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+    let _chat = create_chat(&mut phone.client, "expiry-chat", &[]).await;
+    let _group = link_with(
+        &relay,
+        &mut phone,
+        &mut laptop,
+        DeviceLinkChoices {
+            bring_history: false,
+            ..DeviceLinkChoices::new("Laptop")
+        },
+    )
+    .await;
+    crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+    relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
+    assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+    phone.client.sibling_welcome_retry_at.clear();
+
+    let owed = phone
+        .client
+        .runtime
+        .owed_sibling_welcomes(Timestamp(phone.client.wall_now_seconds()))
+        .unwrap();
+    assert_eq!(owed.len(), 1);
+    let owed_welcome = &owed[0];
+    let original_record = phone
+        .client
+        .engine_storage
+        .get_message(&owed_welcome.id)
+        .unwrap();
+    let StoredMessagePayload::OutboundSiblingWelcome {
+        welcome: welcome_bytes,
+        key_package_ref,
+        deliver_until,
+        carrier,
+        origin,
+    } = StoredMessagePayload::decode(&original_record.payload).unwrap()
+    else {
+        panic!("expected OutboundSiblingWelcome payload");
+    };
+    let SiblingWelcomeOrigin::ConfirmedCommit(origin_id) = origin.clone() else {
+        panic!("expected ConfirmedCommit origin");
+    };
+
+    // 1. Before expiry: active with exact expiry bound.
+    let (work, window) = phone
+        .client
+        .pending_post_link_sender_work_with_window()
+        .unwrap();
+    assert_eq!(work, Some(true));
+    assert_eq!(window.until, Some(deliver_until));
+
+    // 2. Past `deliver_until`: clears to `false` and `WallClockWindow` retains
+    // `from: Timestamp(now)` so a wall-clock rollback invalidates the cache.
+    let before_advance_ms = clock.wall_ms();
+    clock.advance_secs(deliver_until.0.saturating_sub(clock.wall_secs()));
+    let expired_now = Timestamp(phone.client.wall_now_seconds());
+    let (expired_work, expired_window) = phone
+        .client
+        .pending_post_link_sender_work_with_window()
+        .unwrap();
+    assert_eq!(expired_work, Some(false));
+    assert_eq!(
+        expired_window,
+        marmot_session::WallClockWindow {
+            from: expired_now,
+            until: None,
+        }
+    );
+    assert!(!expired_window.contains(Timestamp(expired_now.0.saturating_sub(1))));
+
+    // Rolling clock back restores the unexpired Welcome (read did not retire it).
+    clock.set_wall_ms(before_advance_ms);
+    assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+    // 3. Condemned ratchet-tree blob expires the sibling Welcome immediately.
+    let blob_sha256 = [0xAB; 32];
+    let mut decoded_welcome = marmot_session::SiblingWelcome::decode(&welcome_bytes).unwrap();
+    decoded_welcome.ratchet_tree = Some(RatchetTreeReference {
+        version: RATCHET_TREE_REFERENCE_VERSION,
+        blob_sha256,
+        blob_size: 128,
+        available_until: deliver_until.0 + 1_000,
+        locators: vec![RatchetTreeLocator {
+            kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+            value: format!("https://blossom.example/{}", hex::encode(blob_sha256)),
+        }],
+    });
+    let mut condemned_record = original_record.clone();
+    condemned_record.payload = StoredMessagePayload::outbound_sibling_welcome(
+        decoded_welcome.encode().unwrap(),
+        key_package_ref,
+        deliver_until,
+        carrier,
+        origin,
+    )
+    .encode()
+    .unwrap();
+    phone
+        .client
+        .engine_storage
+        .put_message(&condemned_record)
+        .unwrap();
+    phone
+        .client
+        .engine_storage
+        .put_outbound_ratchet_tree_blob(&OutboundRatchetTreeBlob {
+            blob_sha256,
+            blob_size: 128,
+            group_id: original_record.group_id.clone(),
+            source_epoch: original_record.epoch,
+            target_epoch: original_record.epoch,
+            origin_commit_id: Some(origin_id.clone()),
+            ciphertext: Vec::new(),
+            upload_secret_key: [0x55; 32],
+            locators: Vec::new(),
+            attempted_locators: Vec::new(),
+            state: OutboundRatchetTreeBlobState::Condemned,
+            created_at: clock.wall_secs(),
+            uploaded_at: None,
+            available_until: Some(deliver_until.0 + 1_000),
+            last_verified_at: None,
+            repair_attempts: 0,
+            delete_attempts: 0,
+            next_retry_at: None,
+            condemn_reason: Some("test_condemned".into()),
+        })
+        .unwrap();
+    assert!(!phone.client.pending_post_link_sender_work().unwrap());
+    phone
+        .client
+        .engine_storage
+        .put_message(&original_record)
+        .unwrap();
+    assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+    // 4. Read-only guarantee: a withdrawn Welcome (even with a persisted
+    // carrier) is excluded without mutating `cgka_messages`.
+    assert!(
+        phone
+            .client
+            .runtime
+            .carry_sibling_welcome(&owed_welcome.id, &[0xCC; 32])
+            .unwrap()
+    );
+    phone
+        .client
+        .engine_storage
+        .update_message_state(&origin_id, MessageState::EpochInvalidated)
+        .unwrap();
+    {
+        let connection = account_database(&phone.app);
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_cgka_messages_update_on_read BEFORE UPDATE ON cgka_messages
+                 BEGIN SELECT RAISE(ABORT, 'read must not mutate cgka_messages'); END;",
+            )
+            .unwrap();
+    }
+    let (withdrawn_work, _) = phone
+        .client
+        .pending_post_link_sender_work_with_window()
+        .unwrap();
+    assert_eq!(withdrawn_work, Some(false));
+    assert!(!phone.client.pending_post_link_sender_work().unwrap());
+    assert_eq!(
+        phone
+            .client
+            .engine_storage
+            .get_message(&owed_welcome.id)
+            .unwrap()
+            .state,
+        MessageState::Sent,
+        "read must leave withdrawn Welcome state untouched in storage"
+    );
+}
+
+/// After a restart with deferred hydration, an unhydrated device group leaves
+/// `ReadState` unsettled/absent (so host reads fall back to the hydrating
+/// worker command rather than falsely reporting `false`), and unhydrated chats
+/// with confirmed origins or persisted carriers still count as pending sender
+/// work (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_post_link_sender_work_survives_restart_with_unhydrated_device_group_and_chats() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let chat_uncarried = create_chat(&mut phone.client, "unhydrated-uncarried", &[]).await;
+    let chat_carried = create_chat(&mut phone.client, "unhydrated-carried", &[]).await;
+    let _group = link_with(
+        &relay,
+        &mut phone,
+        &mut laptop,
+        DeviceLinkChoices {
+            bring_history: false,
+            ..DeviceLinkChoices::new("Laptop")
+        },
+    )
+    .await;
+    crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+    relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
+    assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+    phone.client.link_chat_add_due_at = None;
+    relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
+    assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+    phone.client.sibling_welcome_retry_at.clear();
+
+    // Carry one sibling Welcome durably before restart; in-memory carrier
+    // state will be gone after reopen.
+    let owed = phone
+        .client
+        .runtime
+        .owed_sibling_welcomes(Timestamp(phone.client.wall_now_seconds()))
+        .unwrap();
+    assert_eq!(owed.len(), 2);
+    let uncarried_welcome_id = owed
+        .iter()
+        .find(|welcome| welcome.group_id == chat_uncarried)
+        .expect("uncarried chat has an owed sibling Welcome")
+        .id
+        .clone();
+    let carried_welcome_id = owed
+        .iter()
+        .find(|welcome| welcome.group_id == chat_carried)
+        .expect("carried chat has an owed sibling Welcome")
+        .id
+        .clone();
+    assert!(
+        phone
+            .client
+            .runtime
+            .carry_sibling_welcome(&carried_welcome_id, &[0xDD; 32])
+            .unwrap()
+    );
+
+    let Device {
+        _dir: _phone_dir,
+        app: phone_app,
+        client: phone_client,
+        ..
+    } = phone;
+    drop(phone_client);
+
+    // Reopen with deferred hydration so neither the device group nor either
+    // chat is hydrated yet.
+    let plane = MarmotRelayPlane::new(None, relay.clone());
+    let mut deferred = phone_app
+        .local_client_with_relay_plane_and_hydration("alice", &plane, None, true, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        deferred.loaded_device_group_exchange().unwrap(),
+        crate::client::device_group::LoadedExchange::Unhydrated
+    ));
+    for chat in [&chat_uncarried, &chat_carried] {
+        assert!(matches!(
+            deferred.runtime.group_record(chat),
+            Err(marmot_session::AccountError::Session(
+                marmot_session::SessionError::Engine(
+                    cgka_traits::error::EngineError::GroupNotHydrated(_)
+                )
+            ))
+        ));
+    }
+
+    // Read-only view stays absent (`None`) instead of falsely reporting idle,
+    // keeping `ReadState` unsettled so host reads fall back to the worker.
+    assert_eq!(
+        deferred
+            .pending_post_link_sender_work_with_window()
+            .unwrap(),
+        (None, marmot_session::WallClockWindow::ALWAYS)
+    );
+    let (sender, reader) = crate::client::read_state::read_state_channel();
+    deferred.start_read_state(sender, Arc::default());
+    // Close the initial unit and publish while the device group is still
+    // unhydrated so `dirty.all` is consumed while `unsettled_account` stays true.
+    deferred.close_read_state_unit();
+    deferred.publish_read_state();
+    assert!(
+        reader
+            .subscribe()
+            .borrow()
+            .pending_post_link_sender_work()
+            .is_none(),
+        "unhydrated device group must keep ReadState absent so host reads fall back to worker"
+    );
+    assert!(
+        deferred
+            .clean_read_state_pending_post_link_sender_work()
+            .is_none()
+    );
+
+    // The hydrating worker read hydrates only the device group while both
+    // chats remain unhydrated, and reports active pending sender work.
+    assert!(deferred.pending_post_link_sender_work().unwrap());
+    for chat in [&chat_uncarried, &chat_carried] {
+        assert!(matches!(
+            deferred.runtime.group_record(chat),
+            Err(marmot_session::AccountError::Session(
+                marmot_session::SessionError::Engine(
+                    cgka_traits::error::EngineError::GroupNotHydrated(_)
+                )
+            ))
+        ));
+    }
+
+    // Because `unsettled_account` stayed true while unhydrated, the next
+    // publish settles `ReadState` automatically with no extra dirty mark.
+    deferred.publish_read_state();
+    let published = reader
+        .subscribe()
+        .borrow()
+        .pending_post_link_sender_work()
+        .expect("hydrated device group settles ReadState");
+    assert!(published.unwrap());
+    assert_eq!(
+        deferred.clean_read_state_pending_post_link_sender_work(),
+        Some(true)
+    );
+
+    // When an origin commit is Held (either not yet `Processed` or missing
+    // from `cgka_messages`), a Welcome with `carrier.is_some()` stays counted
+    // while one with `carrier.is_none()` is excluded.
+    use cgka_traits::message::SiblingWelcomeOrigin;
+    use cgka_traits::storage::MessageStorage as _;
+    use cgka_traits::{MessageId, MessageRecord, MessageState, StoredMessagePayload};
+
+    let uncarried_record = deferred
+        .engine_storage
+        .get_message(&uncarried_welcome_id)
+        .unwrap();
+    let carried_record = deferred
+        .engine_storage
+        .get_message(&carried_welcome_id)
+        .unwrap();
+    let extract_origin = |record: &MessageRecord| {
+        let StoredMessagePayload::OutboundSiblingWelcome {
+            origin: SiblingWelcomeOrigin::ConfirmedCommit(origin_id),
+            ..
+        } = StoredMessagePayload::decode(&record.payload).unwrap()
+        else {
+            panic!("expected ConfirmedCommit OutboundSiblingWelcome payload");
+        };
+        origin_id
+    };
+    let uncarried_origin_id = extract_origin(&uncarried_record);
+    let carried_origin_id = extract_origin(&carried_record);
+
+    deferred
+        .engine_storage
+        .update_message_state(&uncarried_origin_id, MessageState::Sent)
+        .unwrap();
+    deferred
+        .engine_storage
+        .update_message_state(&carried_origin_id, MessageState::Sent)
+        .unwrap();
+    assert!(
+        deferred.pending_post_link_sender_work().unwrap(),
+        "Held (non-Processed) origin commit must still count carrier.is_some()"
+    );
+
+    let rewrite_missing_origin = |mut record: MessageRecord, missing_byte: u8| {
+        let StoredMessagePayload::OutboundSiblingWelcome {
+            welcome,
+            key_package_ref,
+            deliver_until,
+            carrier,
+            ..
+        } = StoredMessagePayload::decode(&record.payload).unwrap()
+        else {
+            panic!("expected OutboundSiblingWelcome payload");
+        };
+        record.payload = StoredMessagePayload::outbound_sibling_welcome(
+            welcome,
+            key_package_ref,
+            deliver_until,
+            carrier,
+            SiblingWelcomeOrigin::ConfirmedCommit(MessageId::new(vec![missing_byte; 32])),
+        )
+        .encode()
+        .unwrap();
+        deferred.engine_storage.put_message(&record).unwrap();
+    };
+    rewrite_missing_origin(uncarried_record.clone(), 0xE1);
+    rewrite_missing_origin(carried_record, 0xE2);
+    assert!(
+        deferred.pending_post_link_sender_work().unwrap(),
+        "Held (missing) origin commit must still count carrier.is_some()"
+    );
+
+    // Once the carried Welcome settles, the remaining uncarried Welcome with
+    // a Held (missing or non-Processed) origin commit must NOT keep sender work
+    // active; confirming its origin commit makes it active again.
+    deferred
+        .engine_storage
+        .update_message_state(&carried_welcome_id, MessageState::Processed)
+        .unwrap();
+    assert!(
+        !deferred.pending_post_link_sender_work().unwrap(),
+        "Held (missing) origin commit must exclude carrier.is_none()"
+    );
+    deferred
+        .engine_storage
+        .put_message(&uncarried_record)
+        .unwrap();
+    assert!(
+        !deferred.pending_post_link_sender_work().unwrap(),
+        "Held (non-Processed) origin commit must exclude carrier.is_none()"
+    );
+    deferred
+        .engine_storage
+        .update_message_state(&uncarried_origin_id, MessageState::Processed)
+        .unwrap();
+    assert!(
+        deferred.pending_post_link_sender_work().unwrap(),
+        "confirmed origin commit on an unhydrated chat must count carrier.is_none()"
+    );
+}
+
+/// History expiry uses one decision across counting, detached Blossom upload
+/// preparation/completion, per-carrier multi-bundle sends, withdrawal/failure
+/// handoff, and retention cleanup (mdk#5232):
+/// 1. A detached Blossom upload that finishes past the retention boundary does
+///    not publish a carrier and settles the expired owed row, matching the
+///    getter's idle report.
+/// 2. Maintenance retention cleanup preserves the send-to-destination mapping
+///    for a still-retrying carrier past retention so the getter stays active
+///    until the carrier actually settles, and does not resurrect an expired
+///    owed row if that carrier later fails terminally.
+/// 3. Direct expiry guards without prior maintenance cleanup forget unpruned
+///    expired rows on terminal failure, `prepare_history_upload`, and
+///    `history_delivery_withdrawn`.
+/// 4. A multi-bundle history whose clock crosses the retention boundary during
+///    bundle 1's publish stops before bundle 2, forgets the expired owed row,
+///    and preserves bundle 1's send mapping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_post_link_sender_work_aligns_history_expiry_across_uploads_and_retrying_sends() {
+    use crate::tests::device_group::history_delivery::{local_blossom, send_text, use_blossom};
+    use cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1;
+    use cgka_traits::storage::OutboundFanoutStorage as _;
+
+    // 1. Detached Blossom upload finishing past expiry refuses to publish.
+    {
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        phone.app.inner_mut().config.allow_loopback_blob_endpoints = true;
+        phone = crate::client::boxed(|| reopen(phone)).await;
+
+        let server = local_blossom();
+        let chat = create_chat(&mut phone.client, "expired-upload-chat", &[]).await;
+        crate::client::boxed(|| {
+            use_blossom(
+                &mut phone.client,
+                &chat,
+                BLOSSOM_LOCATOR_KIND_V1,
+                &server.url,
+            )
+        })
+        .await;
+        send_text(&mut phone.client, &chat, &"history".repeat(20_000)).await;
+
+        let _group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+        crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+        crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+
+        let mut hold = server.hold_upload();
+        let upload = phone
+            .client
+            .prepare_history_upload()
+            .unwrap()
+            .expect("oversized chat history prepares a Blossom upload");
+        let upload_task = tokio::spawn(upload.run());
+        hold.entered().await;
+
+        assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+        // Cross the retention boundary while the upload is held off-worker and
+        // before maintenance has pruned `history_deliveries_owed`. The
+        // read-only getter must keep the running HTTP job reported as active
+        // without cancelling it; cancellation runs on the explicit worker /
+        // maintenance seam.
+        clock.advance_secs(storage_sqlite::HISTORY_DELIVERY_RETENTION_SECS + 1);
+        let storage = phone.app.account_storage("alice").unwrap().app_storage();
+        assert_eq!(
+            storage.unsent_history_deliveries().unwrap().len(),
+            1,
+            "owed row is still unpruned before maintenance runs"
+        );
+        assert!(
+            phone.client.pending_post_link_sender_work().unwrap(),
+            "expired upload must stay reported active while its detached HTTP job is still running"
+        );
+        assert!(
+            !upload_task.is_finished(),
+            "read-only pending_post_link_sender_work must not cancel an active upload"
+        );
+        phone
+            .client
+            .cancel_expired_or_invalid_active_history_upload();
+
+        let outcome = upload_task.await.unwrap();
+        drop(hold);
+        assert!(
+            !phone.client.pending_post_link_sender_work().unwrap(),
+            "getter clears once the expired detached HTTP job has stopped"
+        );
+        let published_before = relay.published_event_ids().len();
+        assert!(
+            crate::client::boxed(|| phone.client.finish_history_upload(outcome)).await,
+            "expired upload completion settles cleanly"
+        );
+        assert_eq!(
+            relay.published_event_ids().len(),
+            published_before,
+            "expired detached upload must not publish a kind:473 carrier"
+        );
+        assert!(
+            storage.unsent_history_deliveries().unwrap().is_empty(),
+            "expired owed row must be forgotten instead of remaining queued"
+        );
+        assert!(!phone.client.pending_post_link_sender_work().unwrap());
+    }
+
+    // 2. Maintenance retention cleanup preserves the send-to-destination
+    // mapping for a still-retrying carrier until it settles.
+    {
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        let chat = create_chat(&mut phone.client, "retrying-expired-chat", &[]).await;
+        send_text(&mut phone.client, &chat, "hello retrying past retention").await;
+
+        let device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+        crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+
+        relay.make_endpoints_unavailable(&["wss://relay.example"]);
+        crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+        assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+        // Advance past retention and run maintenance while the carrier fanout
+        // is still retrying: the send mapping and active state must survive.
+        clock.advance_secs(storage_sqlite::HISTORY_DELIVERY_RETENTION_SECS + 1);
+        crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+        assert!(
+            !phone
+                .client
+                .engine_storage
+                .list_outbound_fanouts_for_group(&device_group)
+                .unwrap()
+                .is_empty(),
+            "carrier fanout is still retrying"
+        );
+        assert!(
+            phone.client.pending_post_link_sender_work().unwrap(),
+            "retention cleanup must not drop the mapping of a still-retrying carrier"
+        );
+
+        // When the carrier later fails terminally after expiry, it settles to
+        // idle without resurrecting the expired owed row, retires its durable
+        // fanout, and consumes its send mapping immediately.
+        relay.make_endpoints_unavailable(&[]);
+        relay.reject_publishes_of_kind_as_too_large(
+            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
+        );
+        clock.advance_secs(60);
+        let resumed = crate::client::boxed(|| phone.client.runtime.resume_outbound_fanouts())
+            .await
+            .unwrap();
+        assert_eq!(resumed.failed_app_messages.len(), 1);
+        let failed_event_id = resumed.failed_app_messages[0].app_event_id.clone();
+        let err = crate::client::boxed(|| phone.client.observe_drained_session_events(&resumed))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::AppError::EventTooLarge { .. }),
+            "unexpected terminal failure outcome: {err:?}"
+        );
+
+        let storage = phone.app.account_storage("alice").unwrap().app_storage();
+        assert!(
+            storage.unsent_history_deliveries().unwrap().is_empty(),
+            "expired owed history must not be restored on terminal failure"
+        );
+        assert!(
+            phone
+                .client
+                .engine_storage
+                .list_outbound_fanouts_for_group(&device_group)
+                .unwrap()
+                .is_empty(),
+            "acknowledged terminal failure fanout must be retired"
+        );
+        assert_eq!(
+            storage
+                .history_delivery_send_destination(&failed_event_id)
+                .unwrap(),
+            None,
+            "handled terminal failure consumes its send mapping atomically"
+        );
+        assert!(
+            !phone.client.pending_post_link_sender_work().unwrap(),
+            "sender work clears once the still-retrying carrier settles"
+        );
+    }
+
+    // 3. Direct expiry guards without prior maintenance cleanup:
+    //    (a) terminal failure deletes an unpruned expired owed row instead of restoring it,
+    //    (b) `prepare_history_upload` returns `None` and forgets an expired Blossom row,
+    //    (c) `history_delivery_withdrawn` forgets an expired owed row instead of restoring it.
+    {
+        // 3a. Terminal failure after expiry while `history_deliveries_owed` still holds the row.
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        let chat = create_chat(&mut phone.client, "direct-expired-failure-chat", &[]).await;
+        send_text(&mut phone.client, &chat, "hello unpruned expired failure").await;
+
+        let device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+        crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+
+        relay.make_endpoints_unavailable(&["wss://relay.example"]);
+        crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+        let storage = phone.app.account_storage("alice").unwrap().app_storage();
+        let carrier_event_id = storage
+            .device_group_messages()
+            .unwrap()
+            .into_iter()
+            .rfind(|(.., kind)| *kind == crate::history_delivery::KIND_HISTORY_DELIVERY)
+            .map(|(_, app_event_id, _, _)| app_event_id)
+            .expect("kind:473 send is recorded");
+
+        // Advance past retention WITHOUT running `drive_history_deliveries()`
+        // so the expired `history_deliveries_owed` row is still unpruned.
+        clock.advance_secs(storage_sqlite::HISTORY_DELIVERY_RETENTION_SECS + 1);
+        assert!(
+            storage
+                .history_delivery_send_owed_row(&carrier_event_id)
+                .unwrap()
+                .is_some(),
+            "expired owed row must still be present before history_delivery_failed runs"
+        );
+
+        relay.make_endpoints_unavailable(&[]);
+        relay.reject_publishes_of_kind_as_too_large(
+            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
+        );
+        let resumed = crate::client::boxed(|| phone.client.runtime.resume_outbound_fanouts())
+            .await
+            .unwrap();
+        assert_eq!(resumed.failed_app_messages.len(), 1);
+        let err = crate::client::boxed(|| phone.client.observe_drained_session_events(&resumed))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::AppError::EventTooLarge { .. }));
+        assert!(
+            storage.unsent_history_deliveries().unwrap().is_empty(),
+            "history_delivery_failed must not restore an expired owed row"
+        );
+        assert_eq!(
+            storage
+                .history_delivery_send_owed_row(&carrier_event_id)
+                .unwrap(),
+            None,
+            "history_delivery_failed must delete the expired owed row"
+        );
+        assert!(
+            phone
+                .client
+                .engine_storage
+                .list_outbound_fanouts_for_group(&device_group)
+                .unwrap()
+                .is_empty(),
+            "expired terminal failure fanout must retire once handled"
+        );
+        assert!(!phone.client.pending_post_link_sender_work().unwrap());
+    }
+    {
+        // 3b. `prepare_history_upload` forgets an expired Blossom-owed row directly.
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        phone.app.inner_mut().config.allow_loopback_blob_endpoints = true;
+        phone = crate::client::boxed(|| reopen(phone)).await;
+
+        let server = local_blossom();
+        let chat = create_chat(&mut phone.client, "expired-prepare-upload-chat", &[]).await;
+        crate::client::boxed(|| {
+            use_blossom(
+                &mut phone.client,
+                &chat,
+                BLOSSOM_LOCATOR_KIND_V1,
+                &server.url,
+            )
+        })
+        .await;
+        send_text(&mut phone.client, &chat, &"history".repeat(20_000)).await;
+
+        let _group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+        crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+        crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+
+        let storage = phone.app.account_storage("alice").unwrap().app_storage();
+        clock.advance_secs(storage_sqlite::HISTORY_DELIVERY_RETENTION_SECS + 1);
+        assert_eq!(storage.unsent_history_deliveries().unwrap().len(), 1);
+        assert!(
+            phone.client.prepare_history_upload().unwrap().is_none(),
+            "prepare_history_upload must skip and forget an expired Blossom row"
+        );
+        assert!(
+            storage.unsent_history_deliveries().unwrap().is_empty(),
+            "prepare_history_upload must delete the expired owed row"
+        );
+    }
+    {
+        // 3c. `history_delivery_withdrawn` forgets an unpruned expired owed row.
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        let chat = create_chat(&mut phone.client, "expired-withdrawn-chat", &[]).await;
+        send_text(&mut phone.client, &chat, "hello expired withdrawal").await;
+
+        let device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+        crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+        crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+
+        let storage = phone.app.account_storage("alice").unwrap().app_storage();
+        let (_, app_event_id, message_id_hex, _) = storage
+            .device_group_messages()
+            .unwrap()
+            .into_iter()
+            .rfind(|(.., kind)| *kind == crate::history_delivery::KIND_HISTORY_DELIVERY)
+            .expect("sent kind:473 is recorded");
+        let message_id = cgka_traits::MessageId::new(hex::decode(message_id_hex.unwrap()).unwrap());
+
+        clock.advance_secs(storage_sqlite::HISTORY_DELIVERY_RETENTION_SECS + 1);
+        assert!(
+            storage
+                .history_delivery_send_owed_row(&app_event_id)
+                .unwrap()
+                .is_some(),
+            "expired owed row must still be present before withdrawal runs"
+        );
+        phone
+            .client
+            .history_delivery_withdrawn(&device_group, &message_id)
+            .unwrap();
+        assert!(
+            storage.unsent_history_deliveries().unwrap().is_empty(),
+            "withdrawing an expired history delivery must not restore it"
+        );
+        assert_eq!(
+            storage
+                .history_delivery_send_owed_row(&app_event_id)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            storage
+                .history_delivery_send_destination(&app_event_id)
+                .unwrap(),
+            None
+        );
+    }
+
+    // 4. Multi-bundle history crossing the retention boundary during bundle 1's
+    // publish stops before bundle 2, forgets the expired owed row, and preserves
+    // bundle 1's send mapping.
+    {
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        let chat = create_chat(&mut phone.client, "multi-bundle-expiry-chat", &[]).await;
+        let chat_hex = hex::encode(chat.as_slice());
+        // Two 15 KB messages exceed one inline bundle so delivery splits into 2 bundles.
+        let body = "x".repeat(15_000);
+        for index in 0..2 {
+            send_text(&mut phone.client, &chat, &format!("{index}{body}")).await;
+        }
+
+        let _device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+        crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+
+        let published_before = relay.published_event_ids().len();
+        let (first_bundle_entered, release_first_bundle) =
+            relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
+        let clock_for_publish = clock.clone();
+        let advance_during_first_publish = async move {
+            first_bundle_entered.notified().await;
+            clock_for_publish.advance_secs(storage_sqlite::HISTORY_DELIVERY_RETENTION_SECS + 1);
+            release_first_bundle.notify_one();
+        };
+        tokio::join!(
+            crate::client::boxed(|| phone.client.drive_history_deliveries()),
+            advance_during_first_publish,
+        );
+
+        assert_eq!(
+            relay.published_event_ids().len(),
+            published_before + 1,
+            "second bundle must not publish after clock crosses retention during first bundle"
+        );
+        let storage = phone.app.account_storage("alice").unwrap().app_storage();
+        assert!(
+            storage.unsent_history_deliveries().unwrap().is_empty(),
+            "expired multi-bundle owed row must be forgotten when stopping mid-send"
+        );
+        let sent_deliveries: Vec<String> = storage
+            .device_group_messages()
+            .unwrap()
+            .into_iter()
+            .filter(|(.., kind)| *kind == crate::history_delivery::KIND_HISTORY_DELIVERY)
+            .map(|(_, app_event_id, _, _)| app_event_id)
+            .collect();
+        assert_eq!(
+            sent_deliveries.len(),
+            1,
+            "only the first bundle's carrier should be recorded"
+        );
+        assert_eq!(
+            storage
+                .history_delivery_send_destination(&sent_deliveries[0])
+                .unwrap()
+                .map(|(group_hex, _)| group_hex),
+            Some(chat_hex),
+            "already-handed-off first bundle must retain its send mapping"
+        );
+        assert!(!phone.client.pending_post_link_sender_work().unwrap());
+    }
+}
+
+/// A failed history-delivery send stays visible in `pending_post_link_sender_work`
+/// across the handoff back to `history_deliveries_owed`, covering both:
+/// 1. Restart replay when a terminal 0-ack fanout (`outstanding_targets == 0`)
+///    is still stored before `resume_outbound_fanouts` runs.
+/// 2. A storage error in `history_delivery_failed` followed by a process restart
+///    (`reopen`): the terminal 0-ack fanout remains durable until storage heals
+///    and replay restores the unsent row and retries delivery (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_post_link_sender_work_keeps_failed_send_visible_across_restart_and_restore_error()
+{
+    use crate::tests::device_group::history_delivery::send_text;
+    use cgka_traits::storage::OutboundFanoutStorage as _;
+    use cgka_traits::{
+        TransportEndpointFailure, TransportEndpointFailureKind, TransportEndpointRejectionCategory,
+    };
+
+    // 1. Terminal 0-ack fanout stays active across restart until replayed and
+    // restored back to owed work.
+    {
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        let chat = create_chat(&mut phone.client, "restart-terminal-fanout-chat", &[]).await;
+        send_text(&mut phone.client, &chat, "hello terminal restart replay").await;
+
+        let device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+        crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+
+        relay.make_endpoints_unavailable(&["wss://relay.example"]);
+        crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+
+        // Model a crash after persisting terminal target rejection (0 acks,
+        // 0 outstanding) before `retire_outbound_fanout_if_settled` deletes it.
+        let mut fanouts = phone
+            .client
+            .engine_storage
+            .list_outbound_fanouts_for_group(&device_group)
+            .unwrap();
+        assert_eq!(fanouts.len(), 1);
+        let mut fanout = fanouts.remove(0);
+        let endpoint = fanout.request().target.endpoints()[0].clone();
+        fanout
+            .mark_attempt_started_at(0, clock.wall_secs() * 1_000)
+            .unwrap();
+        fanout
+            .record_target_failure(
+                0,
+                TransportEndpointFailure {
+                    pre_send: false,
+                    size_class: None,
+                    required_pow_difficulty: None,
+                    endpoint,
+                    reason: "relay terminally rejected history delivery".into(),
+                    kind: TransportEndpointFailureKind::TerminalRejected,
+                    rejection_category: Some(TransportEndpointRejectionCategory::Blocked),
+                },
+            )
+            .unwrap();
+        let outcome = fanout.outcome();
+        assert_eq!(outcome.accepted_targets, 0);
+        assert_eq!(outcome.outstanding_targets, 0);
+        assert!(outcome.fanout_complete);
+        phone
+            .client
+            .engine_storage
+            .put_outbound_fanout(&fanout)
+            .unwrap();
+
+        // Reopen the client to simulate restart before replay runs.
+        phone = crate::client::boxed(|| reopen(phone)).await;
+        let storage = phone.app.account_storage("alice").unwrap().app_storage();
+        assert!(
+            storage.unsent_history_deliveries().unwrap().is_empty(),
+            "owed row is still marked sent before replay runs"
+        );
+        assert!(
+            phone.client.pending_post_link_sender_work().unwrap(),
+            "terminal 0-ack fanout must stay active across restart before replay"
+        );
+        assert_eq!(
+            phone
+                .client
+                .pending_post_link_sender_work_with_window()
+                .unwrap()
+                .0,
+            Some(true)
+        );
+
+        // Replay hands the terminal 0-ack fanout back to `history_deliveries_owed`
+        // without republishing and retires the durable fanout once acknowledged.
+        assert!(
+            phone
+                .client
+                .runtime
+                .has_pending_outbound_fanouts(&device_group)
+                .unwrap()
+        );
+        assert_eq!(
+            phone
+                .client
+                .runtime
+                .outbound_fanout_retry_delay_ms(&device_group)
+                .unwrap(),
+            None
+        );
+        relay.make_endpoints_unavailable(&[]);
+        let published_before_replay = relay.published_event_ids().len();
+        let resumed = crate::client::boxed(|| phone.client.runtime.resume_outbound_fanouts())
+            .await
+            .unwrap();
+        assert_eq!(resumed.failed_app_messages.len(), 1);
+        assert_eq!(resumed.failures.len(), 1);
+        assert!(!resumed.failures[0].reason.is_empty());
+        assert_eq!(relay.published_event_ids().len(), published_before_replay);
+        let replay_err =
+            crate::client::boxed(|| phone.client.observe_drained_session_events(&resumed))
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(replay_err, crate::AppError::Publish(_)),
+            "expected preserved publish failure on replay, got {replay_err:?}"
+        );
+        assert!(
+            phone
+                .client
+                .engine_storage
+                .list_outbound_fanouts_for_group(&device_group)
+                .unwrap()
+                .is_empty(),
+            "durable terminal failure fanout must be retired once acknowledged"
+        );
+        assert_eq!(
+            storage.unsent_history_deliveries().unwrap().len(),
+            1,
+            "replay restores the unsent owed row"
+        );
+        assert!(
+            phone.client.pending_post_link_sender_work().unwrap(),
+            "pending state stays continuous across handoff back to owed work"
+        );
+
+        // Driving history deliveries now publishes and clears sender work.
+        crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+        assert!(!phone.client.pending_post_link_sender_work().unwrap());
+    }
+
+    // 2. Storage error in `history_delivery_failed` keeps the terminal 0-ack
+    // fanout durable across a process restart (`reopen`) until storage heals,
+    // replay restores the unsent row and retires the fanout, and delivery
+    // eventually retries.
+    {
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        let chat = create_chat(&mut phone.client, "restore-error-chat", &[]).await;
+        send_text(&mut phone.client, &chat, "hello restore error").await;
+
+        let device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+        crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+
+        relay.make_endpoints_unavailable(&["wss://relay.example"]);
+        crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+
+        // Fail `history_delivery_failed`'s UPDATE on `history_deliveries_owed`
+        // while keeping reads operational, then force terminal fanout failure.
+        let storage = phone.app.account_storage("alice").unwrap().app_storage();
+        storage
+            .execute_batch_for_test(
+                "CREATE TRIGGER fail_restore_owed BEFORE UPDATE ON history_deliveries_owed
+                 BEGIN SELECT RAISE(FAIL, 'injected history restore failure'); END;",
+            )
+            .unwrap();
+        relay.make_endpoints_unavailable(&[]);
+        relay.reject_publishes_of_kind_as_too_large(
+            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
+        );
+        clock.advance_secs(60);
+        let resumed = crate::client::boxed(|| phone.client.runtime.resume_outbound_fanouts())
+            .await
+            .unwrap();
+        assert_eq!(resumed.failed_app_messages.len(), 1);
+        assert_eq!(
+            phone
+                .client
+                .engine_storage
+                .list_outbound_fanouts_for_group(&device_group)
+                .unwrap()
+                .len(),
+            1,
+            "terminal 0-ack history-delivery fanout must stay durable until acknowledged"
+        );
+
+        let err = crate::client::boxed(|| phone.client.observe_drained_session_events(&resumed))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::AppError::EventTooLarge { .. }),
+            "expected primary publish error, got {err:?}"
+        );
+        // Retrying the retained projection directly while the trigger is active
+        // surfaces the injected restore failure without losing visibility or
+        // retiring the durable fanout.
+        let empty_effects = marmot_session::AccountDeviceEffects::default();
+        let retry_err =
+            crate::client::boxed(|| phone.client.observe_drained_session_events(&empty_effects))
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(&retry_err, crate::AppError::Storage(cgka_traits::StorageError::Backend(msg))
+                if msg.contains("injected history restore failure")),
+            "expected injected restore failure, got {retry_err:?}"
+        );
+        assert!(
+            storage.unsent_history_deliveries().unwrap().is_empty(),
+            "owed row remains marked sent after restore write error"
+        );
+        assert!(phone.client.has_pending_effect_projections());
+        assert_eq!(
+            phone
+                .client
+                .engine_storage
+                .list_outbound_fanouts_for_group(&device_group)
+                .unwrap()
+                .len(),
+            1,
+            "durable terminal fanout must remain stored while restore fails"
+        );
+        assert!(
+            phone.client.pending_post_link_sender_work().unwrap(),
+            "getter must keep retry visible while history_delivery_failed is retained for retry"
+        );
+        assert_eq!(
+            phone
+                .client
+                .pending_post_link_sender_work_with_window()
+                .unwrap()
+                .0,
+            Some(true)
+        );
+
+        // Reopen the client right after the injected storage failure to prove
+        // the failure does not depend on in-memory `pending_applied_effects`.
+        drop(storage);
+        phone = crate::client::boxed(|| reopen(phone)).await;
+        let storage = phone.app.account_storage("alice").unwrap().app_storage();
+        assert!(
+            !phone.client.has_pending_effect_projections(),
+            "in-memory retained effects are cleared across restart"
+        );
+        assert!(
+            storage.unsent_history_deliveries().unwrap().is_empty(),
+            "owed row is still marked sent before post-restart replay runs"
+        );
+        assert_eq!(
+            phone
+                .client
+                .engine_storage
+                .list_outbound_fanouts_for_group(&device_group)
+                .unwrap()
+                .len(),
+            1,
+            "durable terminal fanout must survive restart"
+        );
+        assert!(
+            phone
+                .client
+                .runtime
+                .has_pending_outbound_fanouts(&device_group)
+                .unwrap()
+        );
+        assert_eq!(
+            phone
+                .client
+                .runtime
+                .outbound_fanout_retry_delay_ms(&device_group)
+                .unwrap(),
+            None
+        );
+        assert!(
+            phone.client.pending_post_link_sender_work().unwrap(),
+            "post-restart getter must still report pending sender work"
+        );
+        assert_eq!(
+            phone
+                .client
+                .pending_post_link_sender_work_with_window()
+                .unwrap()
+                .0,
+            Some(true)
+        );
+
+        // Heal storage and replay post-restart: the owed row is restored with
+        // no network republish and the durable fanout retires, then delivery
+        // retries and settles to idle.
+        storage
+            .execute_batch_for_test("DROP TRIGGER fail_restore_owed;")
+            .unwrap();
+        relay.allow_all_publish_kinds();
+        let published_before_replay = relay.published_event_ids().len();
+        let replayed = crate::client::boxed(|| phone.client.runtime.resume_outbound_fanouts())
+            .await
+            .unwrap();
+        assert_eq!(replayed.failed_app_messages.len(), 1);
+        assert_eq!(replayed.failures.len(), 1);
+        assert!(replayed.failures[0].oversized.is_some());
+        assert_eq!(relay.published_event_ids().len(), published_before_replay);
+        let replay_err =
+            crate::client::boxed(|| phone.client.observe_drained_session_events(&replayed))
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(replay_err, crate::AppError::EventTooLarge { .. }),
+            "expected preserved EventTooLarge failure on post-restart replay, got {replay_err:?}"
+        );
+        assert!(!phone.client.has_pending_effect_projections());
+        assert!(
+            phone
+                .client
+                .engine_storage
+                .list_outbound_fanouts_for_group(&device_group)
+                .unwrap()
+                .is_empty(),
+            "durable terminal fanout must retire once post-restart restore succeeds"
+        );
+        assert_eq!(storage.unsent_history_deliveries().unwrap().len(), 1);
+        assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+        crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+        assert!(
+            relay.published_event_ids().len() > published_before_replay,
+            "restored history delivery must retry and publish once storage heals"
+        );
+        assert!(storage.unsent_history_deliveries().unwrap().is_empty());
+        assert!(!phone.client.pending_post_link_sender_work().unwrap());
+    }
+}
+
+/// Deadline publication of `pending_post_link_sender_work` must still emit
+/// `PendingPostLinkSenderWorkChanged` when an unrelated account read
+/// (`prepared_group_images`, leaving `unsettled_account == true`) fails,
+/// without re-running `publish_read_state()` / the failing unrelated read just
+/// to emit the event (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_pending_post_link_sender_work_emits_expiry_event_while_unrelated_read_fails() {
+    use crate::tests::device_group::history_delivery::send_text;
+    use cgka_traits::storage::SiblingAddStorage as _;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+
+    static EXPIRY_AT_SECS: AtomicU64 = AtomicU64::new(u64::MAX);
+    static PREPARED_IMAGE_READS_AFTER_EXPIRY: AtomicUsize = AtomicUsize::new(0);
+    fn trace_prepared_image_reads(event: rusqlite::trace::TraceEvent<'_>) {
+        if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event
+            && sql.contains("app_prepared_group_image_upload")
+            && !sql.contains("WHERE upload_id")
+            && crate::unix_now_seconds() >= EXPIRY_AT_SECS.load(AtomicOrdering::Acquire)
+        {
+            PREPARED_IMAGE_READS_AFTER_EXPIRY.fetch_add(1, AtomicOrdering::AcqRel);
+        }
+    }
+
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let chat = create_chat(&mut phone.client, "unsettled-account-expiry-chat", &[]).await;
+    send_text(&mut phone.client, &chat, "hello unsettled expiry").await;
+    let _group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+    assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+    crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+
+    // Move the sibling add into `history_deliveries_owed` and schedule it as a
+    // future Blossom upload so startup maintenance neither sends nor deletes it
+    // while we test deadline expiry on the account worker.
+    let account = phone.app.account_storage("alice").unwrap();
+    let app_storage = account.app_storage();
+    let now = crate::unix_now_seconds();
+    for add in account.sibling_adds().unwrap() {
+        app_storage
+            .owe_history_delivery(
+                &hex::encode(add.group_id.as_slice()),
+                &hex::encode(add.slot),
+                now,
+            )
+            .unwrap();
+        account.forget_sibling_add(&add).unwrap();
+    }
+    let owed = app_storage.unsent_history_deliveries().unwrap();
+    assert_eq!(owed.len(), 1);
+    app_storage
+        .send_history_delivery_by_blossom(&owed[0], now + 3_600)
+        .unwrap();
+
+    // Break an unrelated account read (`prepared_group_images`) with an
+    // unreadable negative timestamp row so the SQL statement executes (and is
+    // visible to SQLite statement tracing) and fails decoding, keeping
+    // `ReadStatePublisher::unsettled_account == true` across startup and
+    // deadline publication.
+    app_storage
+        .execute_batch_for_test(
+            "INSERT INTO app_prepared_group_image_upload
+                 (upload_id, state, component_data, encrypted_blob, upload_secret, recorded_at, updated_at)
+             VALUES ('broken-unrelated-read', 'staged', X'01', X'01', zeroblob(32), -1, 0);",
+        )
+        .unwrap();
+
+    let account_id_hex = hex::encode(phone.client.runtime.self_id().as_slice());
+    let Device {
+        _dir: _phone_dir,
+        app: phone_app,
+        client: phone_client,
+        ..
+    } = phone;
+    drop(phone_client);
+
+    let runtime = crate::MarmotAppRuntime::new(phone_app);
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.pause_maintenance("alice").await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match events.recv().await {
+                Ok(crate::MarmotAppEvent::PendingPostLinkSenderWorkChanged {
+                    account_id_hex: changed_account,
+                    ..
+                }) if changed_account == account_id_hex => {
+                    assert!(
+                        runtime
+                            .pending_post_link_sender_work("alice")
+                            .await
+                            .unwrap()
+                    );
+                    break;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .expect(
+        "runtime emits active-state PendingPostLinkSenderWorkChanged while unrelated read fails",
+    );
+    assert!(
+        runtime.prepared_group_images("alice").await.is_err(),
+        "unrelated prepared_group_images read must stay failing (unsettled_account = true)"
+    );
+    loop {
+        match events.try_recv() {
+            Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => panic!("events closed"),
+        }
+    }
+
+    // Backdate `owed_at` with enough headroom that `pause_maintenance` finishes
+    // and arms `read_state_deadline` strictly BEFORE `expiry_at`. Install
+    // statement tracing only AFTER `pause_maintenance` acknowledges so its own
+    // command read-state publish can never be counted into the post-expiry
+    // loop-top tally even on a slow runner.
+    let near_expiry = crate::unix_now_seconds()
+        .saturating_sub(storage_sqlite::HISTORY_DELIVERY_RETENTION_SECS)
+        .saturating_add(4);
+    let expiry_at = storage_sqlite::history_delivery_expires_at(near_expiry);
+    app_storage
+        .execute_batch_for_test(&format!(
+            "UPDATE history_deliveries_owed SET owed_at = {near_expiry};"
+        ))
+        .unwrap();
+    runtime.pause_maintenance("alice").await.unwrap();
+    assert!(
+        crate::unix_now_seconds() < expiry_at,
+        "pause_maintenance must acknowledge before expiry_at so only the deadline wake runs post-expiry queries"
+    );
+    PREPARED_IMAGE_READS_AFTER_EXPIRY.store(0, AtomicOrdering::Release);
+    EXPIRY_AT_SECS.store(expiry_at, AtomicOrdering::Release);
+    account
+        .trace_queries_for_test(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_prepared_image_reads),
+        )
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match events.recv().await {
+                Ok(crate::MarmotAppEvent::PendingPostLinkSenderWorkChanged {
+                    account_id_hex: changed_account,
+                    ..
+                }) if changed_account == account_id_hex => {
+                    assert!(
+                        !runtime
+                            .pending_post_link_sender_work("alice")
+                            .await
+                            .unwrap()
+                    );
+                    break;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .expect(
+        "deadline expiry must emit PendingPostLinkSenderWorkChanged while unrelated read fails",
+    );
+    // Let the loop-top publish finish cleanly before shutting down so the total
+    // post-expiry query count reflects:
+    //   2 on the loop-top publish after `read_state_deadline` wakes
+    //     (1 `account_answers` + 1 changed-publish oracle check)
+    // + 0 on `publish_published_pending_post_link_sender_work_change` = 2 total.
+    // An `Emit::Quiescent` regression would add an extra `publish_read_state()`
+    // query on event emission (3 total).
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while PREPARED_IMAGE_READS_AFTER_EXPIRY.load(AtomicOrdering::Acquire) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("post-deadline loop-top publish completes");
+    account
+        .trace_queries_for_test(rusqlite::trace::TraceEventCodes::empty(), None)
+        .unwrap();
+    let reads_after_expiry = PREPARED_IMAGE_READS_AFTER_EXPIRY.load(AtomicOrdering::Acquire);
+    assert_eq!(
+        reads_after_expiry, 2,
+        "emitting PendingPostLinkSenderWorkChanged must not re-run failing prepared_group_images (expected 2 post-expiry queries, got {reads_after_expiry})"
+    );
+    assert!(
+        runtime.prepared_group_images("alice").await.is_err(),
+        "unrelated prepared_group_images read is still failing after expiry event"
+    );
+    runtime.shutdown().await;
+
+    app_storage
+        .execute_batch_for_test(
+            "DELETE FROM app_prepared_group_image_upload
+             WHERE upload_id = 'broken-unrelated-read';",
+        )
+        .unwrap();
+    drop(app_storage);
+    drop(account);
+}
+
+/// A pre-change persisted history-delivery fanout whose serialized JSON omits
+/// `await_failure_projection` (deserializing it as `false`) is upgraded in
+/// place on open from `history_delivery_sends`, so a subsequent terminal
+/// failure + restore error keeps the fanout durable across restart and retries
+/// once storage heals (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_change_persisted_history_fanout_without_await_failure_projection_upgrades_and_survives_restore_error_across_restart()
+ {
+    use crate::tests::device_group::history_delivery::send_text;
+    use cgka_traits::storage::OutboundFanoutStorage as _;
+
+    let clock = ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+    let chat = create_chat(&mut phone.client, "legacy-history-fanout-chat", &[]).await;
+    send_text(&mut phone.client, &chat, "hello pre-upgrade history").await;
+
+    let device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+    assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+    crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+
+    relay.make_endpoints_unavailable(&["wss://relay.example"]);
+    crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+
+    // Rewrite the persisted fanout row to pre-change JSON with
+    // `await_failure_projection` completely absent.
+    let mut fanouts = phone
+        .client
+        .engine_storage
+        .list_outbound_fanouts_for_group(&device_group)
+        .unwrap();
+    assert_eq!(fanouts.len(), 1);
+    let fanout = fanouts.remove(0);
+    let mut value = serde_json::to_value(&fanout).unwrap();
+    value["application_message"]
+        .as_object_mut()
+        .expect("history fanout carries application_message")
+        .remove("await_failure_projection");
+    let pre_change_json = serde_json::to_string(&value).unwrap();
+    assert!(
+        !pre_change_json.contains("await_failure_projection"),
+        "pre-change serialized fanout must omit await_failure_projection"
+    );
+    phone
+        .client
+        .engine_storage
+        .execute_batch_for_test(&format!(
+            "UPDATE cgka_outbound_fanout SET record = X'{}' WHERE message_id = X'{}';",
+            hex::encode(pre_change_json.as_bytes()),
+            hex::encode(fanout.message_id().as_slice()),
+        ))
+        .unwrap();
+    let reloaded = phone
+        .client
+        .engine_storage
+        .list_outbound_fanouts_for_group(&device_group)
+        .unwrap();
+    assert_eq!(reloaded.len(), 1);
+    assert!(
+        !reloaded[0]
+            .application_message()
+            .unwrap()
+            .await_failure_projection,
+        "pre-change serialized fanout must deserialize with await_failure_projection = false"
+    );
+
+    // Inject a storage failure on `cgka_outbound_fanout` updates: account open
+    // must propagate the error instead of continuing with an un-upgraded
+    // legacy fanout, and the stored fanout row must remain intact.
+    phone
+        .client
+        .engine_storage
+        .execute_batch_for_test(
+            "CREATE TRIGGER fail_legacy_fanout_upgrade BEFORE UPDATE ON cgka_outbound_fanout
+             BEGIN SELECT RAISE(FAIL, 'injected legacy fanout upgrade failure'); END;",
+        )
+        .unwrap();
+    drop(phone.client);
+    let open_err = crate::client::boxed(|| phone.app.client("alice"))
+        .await
+        .err()
+        .expect("open_account must fail when legacy history fanout upgrade fails");
+    assert!(
+        matches!(
+            &open_err,
+            crate::AppError::Storage(cgka_traits::StorageError::Backend(msg))
+                if msg.contains("injected legacy fanout upgrade failure")
+        ),
+        "expected injected legacy fanout upgrade failure, got {open_err:?}"
+    );
+    let engine_storage = phone.app.account_storage("alice").unwrap();
+    let intact = engine_storage
+        .list_outbound_fanouts_for_group(&device_group)
+        .unwrap();
+    assert_eq!(
+        intact.len(),
+        1,
+        "failed open upgrade must leave the stored legacy fanout row intact"
+    );
+    assert!(
+        !intact[0]
+            .application_message()
+            .unwrap()
+            .await_failure_projection,
+        "failed open upgrade must leave await_failure_projection un-upgraded until healed"
+    );
+
+    // Drop the upgrade trigger and reopen cleanly: open must upgrade the
+    // persisted history fanout in place before any resume pass runs.
+    engine_storage
+        .execute_batch_for_test("DROP TRIGGER fail_legacy_fanout_upgrade;")
+        .unwrap();
+    drop(engine_storage);
+    phone.client = crate::client::boxed(|| phone.app.client("alice"))
+        .await
+        .unwrap();
+    let upgraded = phone
+        .client
+        .engine_storage
+        .list_outbound_fanouts_for_group(&device_group)
+        .unwrap();
+    assert_eq!(upgraded.len(), 1);
+    assert!(
+        upgraded[0]
+            .application_message()
+            .unwrap()
+            .await_failure_projection,
+        "reopen must upgrade pre-change persisted history fanout in place"
+    );
+
+    // Inject a restore error in `history_delivery_failed`, then trigger
+    // terminal fanout failure directly via `resume_outbound_fanouts()`.
+    let storage = phone.app.account_storage("alice").unwrap().app_storage();
+    storage
+        .execute_batch_for_test(
+            "CREATE TRIGGER fail_restore_owed BEFORE UPDATE ON history_deliveries_owed
+             BEGIN SELECT RAISE(FAIL, 'injected legacy restore failure'); END;",
+        )
+        .unwrap();
+    relay.make_endpoints_unavailable(&[]);
+    relay.reject_publishes_of_kind_as_too_large(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
+    clock.advance_secs(60);
+    let resumed = crate::client::boxed(|| phone.client.runtime.resume_outbound_fanouts())
+        .await
+        .unwrap();
+    assert_eq!(resumed.failed_app_messages.len(), 1);
+    assert_eq!(
+        phone
+            .client
+            .engine_storage
+            .list_outbound_fanouts_for_group(&device_group)
+            .unwrap()
+            .len(),
+        1,
+        "upgraded pre-change fanout must stay durable on terminal failure until acknowledged"
+    );
+    let err = crate::client::boxed(|| phone.client.observe_drained_session_events(&resumed))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::AppError::EventTooLarge { .. }),
+        "expected primary publish error, got {err:?}"
+    );
+    let empty_effects = marmot_session::AccountDeviceEffects::default();
+    let retry_err =
+        crate::client::boxed(|| phone.client.observe_drained_session_events(&empty_effects))
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(&retry_err, crate::AppError::Storage(cgka_traits::StorageError::Backend(msg))
+            if msg.contains("injected legacy restore failure")),
+        "expected injected restore failure, got {retry_err:?}"
+    );
+
+    // Restart again after the restore failure: the fanout must stay durable
+    // and visible in `pending_post_link_sender_work`.
+    drop(storage);
+    phone = crate::client::boxed(|| reopen(phone)).await;
+    let storage = phone.app.account_storage("alice").unwrap().app_storage();
+    assert!(storage.unsent_history_deliveries().unwrap().is_empty());
+    assert_eq!(
+        phone
+            .client
+            .engine_storage
+            .list_outbound_fanouts_for_group(&device_group)
+            .unwrap()
+            .len(),
+        1,
+        "upgraded pre-change fanout must survive restart after restore error"
+    );
+    assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+    // Heal storage, replay without republishing, verify owed row restored and
+    // fanout retired, then verify delivery retries and settles to idle.
+    storage
+        .execute_batch_for_test("DROP TRIGGER fail_restore_owed;")
+        .unwrap();
+    relay.allow_all_publish_kinds();
+    let published_before_replay = relay.published_event_ids().len();
+    let replayed = crate::client::boxed(|| phone.client.runtime.resume_outbound_fanouts())
+        .await
+        .unwrap();
+    assert_eq!(replayed.failed_app_messages.len(), 1);
+    assert_eq!(replayed.failures.len(), 1);
+    assert!(replayed.failures[0].oversized.is_some());
+    assert_eq!(relay.published_event_ids().len(), published_before_replay);
+    let replay_err =
+        crate::client::boxed(|| phone.client.observe_drained_session_events(&replayed))
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(replay_err, crate::AppError::EventTooLarge { .. }),
+        "expected preserved EventTooLarge failure on post-restart replay, got {replay_err:?}"
+    );
+    assert!(
+        phone
+            .client
+            .engine_storage
+            .list_outbound_fanouts_for_group(&device_group)
+            .unwrap()
+            .is_empty(),
+        "upgraded fanout must retire once post-restart restore succeeds"
+    );
+    assert_eq!(storage.unsent_history_deliveries().unwrap().len(), 1);
+    assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+    crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+    assert!(relay.published_event_ids().len() > published_before_replay);
+    assert!(storage.unsent_history_deliveries().unwrap().is_empty());
+    assert!(!phone.client.pending_post_link_sender_work().unwrap());
+}
+
+/// A multi-bundle Blossom upload whose clock crosses
+/// `HISTORY_DELIVERY_RETENTION_SECS` during bundle 1's publish stops before
+/// publishing bundle 2, forgets the expired owed row, and preserves bundle 1's
+/// send mapping (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blossom_multi_bundle_history_stops_before_second_bundle_when_clock_crosses_retention() {
+    use crate::tests::device_group::history_delivery::{local_blossom, send_text, use_blossom};
+    use crate::tests::reinit_continuity::record_and_stitch_reinit;
+    use cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1;
+
+    let clock = ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+    phone.app.inner_mut().config.allow_loopback_blob_endpoints = true;
+    phone = crate::client::boxed(|| reopen(phone)).await;
+
+    let server = local_blossom();
+    let old_chat = create_chat(&mut phone.client, "blossom-multi-old", &[]).await;
+    send_text(&mut phone.client, &old_chat, "before reinit").await;
+    let new_chat = create_chat(&mut phone.client, "blossom-multi-new", &[]).await;
+    let new_chat_hex = hex::encode(new_chat.as_slice());
+    crate::client::boxed(|| {
+        use_blossom(
+            &mut phone.client,
+            &new_chat,
+            BLOSSOM_LOCATOR_KIND_V1,
+            &server.url,
+        )
+    })
+    .await;
+    send_text(&mut phone.client, &new_chat, &"history".repeat(20_000)).await;
+    record_and_stitch_reinit(&mut phone.client, &old_chat, &new_chat, 0x0021);
+
+    let _device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+    assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+    crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+    crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+
+    let upload = phone
+        .client
+        .prepare_history_upload()
+        .unwrap()
+        .expect("reinit + oversized history prepares a multi-bundle Blossom upload");
+    let outcome = upload.run().await;
+    assert_eq!(
+        server.blobs.lock().unwrap().len(),
+        2,
+        "predecessor and successor segments should upload 2 Blossom bundles"
+    );
+
+    let published_before = relay.published_event_ids().len();
+    let (first_bundle_entered, release_first_bundle) =
+        relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
+    let clock_for_publish = clock.clone();
+    let advance_during_first_publish = async move {
+        first_bundle_entered.notified().await;
+        clock_for_publish.advance_secs(storage_sqlite::HISTORY_DELIVERY_RETENTION_SECS + 1);
+        release_first_bundle.notify_one();
+    };
+    let (finished, ()) = tokio::join!(
+        crate::client::boxed(|| phone.client.finish_history_upload(outcome)),
+        advance_during_first_publish,
+    );
+    assert!(finished, "expired multi-bundle upload finishes cleanly");
+
+    assert_eq!(
+        relay.published_event_ids().len(),
+        published_before + 1,
+        "second Blossom bundle must not publish after clock crosses retention during first bundle"
+    );
+    let storage = phone.app.account_storage("alice").unwrap().app_storage();
+    assert!(
+        storage.unsent_history_deliveries().unwrap().is_empty(),
+        "expired multi-bundle Blossom owed row must be forgotten"
+    );
+    let sent_deliveries: Vec<String> = storage
+        .device_group_messages()
+        .unwrap()
+        .into_iter()
+        .filter(|(.., kind)| *kind == crate::history_delivery::KIND_HISTORY_DELIVERY)
+        .map(|(_, app_event_id, _, _)| app_event_id)
+        .collect();
+    assert_eq!(
+        sent_deliveries.len(),
+        1,
+        "only the first Blossom bundle's carrier should be recorded"
+    );
+    assert_eq!(
+        storage
+            .history_delivery_send_destination(&sent_deliveries[0])
+            .unwrap()
+            .map(|(group_hex, _)| group_hex),
+        Some(new_chat_hex),
+        "already-handed-off first Blossom bundle must retain its send mapping"
+    );
+    assert!(!phone.client.pending_post_link_sender_work().unwrap());
+}
+
+/// An unreadable `cgka_outbound_fanout` record in an ordinary chat must never
+/// abort account open during `upgrade_legacy_history_delivery_fanouts`, even
+/// when `history_delivery_sends` is non-empty: healthy chats stay accessible,
+/// the device group's legacy history fanout still upgrades, and the corrupt
+/// ordinary chat remains isolated by per-group quarantine (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_open_legacy_history_fanout_upgrade_preserves_quarantine_for_corrupt_ordinary_chat()
+{
+    use crate::tests::device_group::history_delivery::send_text;
+    use cgka_traits::storage::OutboundFanoutStorage as _;
+
+    let clock = ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+    let healthy_chat = create_chat(&mut phone.client, "healthy-chat", &[]).await;
+    send_text(&mut phone.client, &healthy_chat, "history for healthy").await;
+
+    let device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+    assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+    crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+    let broken_chat = create_chat(&mut phone.client, "broken-chat", &[]).await;
+
+    // Make the device-group kind:473 send stay pending as an outbound fanout,
+    // downgrade it to a pre-change record (`await_failure_projection` absent),
+    // and inject an unreadable fanout record in `broken_chat`.
+    relay.make_endpoints_unavailable(&["wss://relay.example"]);
+    crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+    let mut fanouts = phone
+        .client
+        .engine_storage
+        .list_outbound_fanouts_for_group(&device_group)
+        .unwrap();
+    assert_eq!(fanouts.len(), 1);
+    let fanout = fanouts.remove(0);
+    let mut value = serde_json::to_value(&fanout).unwrap();
+    value["application_message"]
+        .as_object_mut()
+        .expect("history fanout carries application_message")
+        .remove("await_failure_projection");
+    let pre_change_json = serde_json::to_string(&value).unwrap();
+    let broken_hex = hex::encode(broken_chat.as_slice());
+    phone
+        .client
+        .engine_storage
+        .execute_batch_for_test(&format!(
+            "UPDATE cgka_outbound_fanout
+             SET record = X'{}'
+             WHERE message_id = X'{}';
+             INSERT INTO cgka_outbound_fanout (group_id, message_id, record, insert_order)
+             VALUES (X'{broken_hex}', X'0000000000000000000000000000000000000000000000000000000000000001', X'ff', 999999);",
+            hex::encode(pre_change_json.as_bytes()),
+            hex::encode(fanout.message_id().as_slice()),
+        ))
+        .unwrap();
+
+    // Account open must succeed despite the corrupt ordinary-chat fanout.
+    phone = crate::client::boxed(|| reopen(phone)).await;
+    let upgraded = phone
+        .client
+        .engine_storage
+        .list_outbound_fanouts_for_group(&device_group)
+        .unwrap();
+    assert!(!upgraded.is_empty());
+    assert!(
+        upgraded.iter().all(|fanout| {
+            fanout
+                .application_message()
+                .is_some_and(|app| app.await_failure_projection)
+        }),
+        "device-group legacy history fanouts must still upgrade on open"
+    );
+
+    // Healthy chat remains fully accessible while broken chat stays isolated.
+    relay.make_endpoints_unavailable(&[]);
+    send_text(&mut phone.client, &healthy_chat, "still works after reopen").await;
+    phone
+        .client
+        .runtime
+        .hydrate_next_groups(std::slice::from_ref(&broken_chat), 1)
+        .unwrap();
+    assert!(
+        phone
+            .client
+            .quarantined_groups()
+            .iter()
+            .any(|group| group.group_id_hex == broken_hex),
+        "broken ordinary chat must remain quarantined (got {:?})",
+        phone.client.quarantined_groups()
+    );
+}
+
+/// An expired multi-bundle Blossom `HistoryUpload` must stop before starting a
+/// second bundle upload both when bundle 1 completes after the retention
+/// boundary and when explicitly cancelled via the worker/maintenance seam,
+/// while staying reported active until the detached HTTP job actually stops
+/// (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_multi_bundle_blossom_upload_stops_before_second_bundle_and_stays_counted_until_stopped()
+ {
+    use crate::tests::device_group::history_delivery::{local_blossom, send_text, use_blossom};
+    use crate::tests::reinit_continuity::record_and_stitch_reinit;
+    use cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1;
+
+    // 1. Bundle 1 completes after clock crosses retention without calling any
+    // cancellation seam first: the upload loop stops before starting bundle 2.
+    {
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        phone.app.inner_mut().config.allow_loopback_blob_endpoints = true;
+        phone = crate::client::boxed(|| reopen(phone)).await;
+
+        let server = local_blossom();
+        let old_chat = create_chat(&mut phone.client, "exp-multi-old-a", &[]).await;
+        send_text(&mut phone.client, &old_chat, "before reinit").await;
+        let new_chat = create_chat(&mut phone.client, "exp-multi-new-a", &[]).await;
+        crate::client::boxed(|| {
+            use_blossom(
+                &mut phone.client,
+                &new_chat,
+                BLOSSOM_LOCATOR_KIND_V1,
+                &server.url,
+            )
+        })
+        .await;
+        send_text(&mut phone.client, &new_chat, &"history".repeat(20_000)).await;
+        record_and_stitch_reinit(&mut phone.client, &old_chat, &new_chat, 0x0021);
+
+        let _device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+        crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+        crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+
+        let mut hold = server.hold_upload();
+        let upload = phone
+            .client
+            .prepare_history_upload()
+            .unwrap()
+            .expect("multi-bundle Blossom upload prepared");
+        let upload_task = tokio::spawn(upload.run());
+        hold.entered().await;
+
+        // Cross expiry while bundle 1 is in flight, then let bundle 1 finish.
+        clock.advance_secs(storage_sqlite::HISTORY_DELIVERY_RETENTION_SECS + 1);
+        hold.release_and_wait_stored().await;
+        let outcome = upload_task.await.unwrap();
+        assert_eq!(
+            server.blobs.lock().unwrap().len(),
+            1,
+            "expired multi-bundle upload must stop before uploading bundle 2"
+        );
+        let published_before = relay.published_event_ids().len();
+        assert!(crate::client::boxed(|| phone.client.finish_history_upload(outcome)).await);
+        assert_eq!(relay.published_event_ids().len(), published_before);
+        assert!(!phone.client.pending_post_link_sender_work().unwrap());
+    }
+
+    // 2. Read-only getter called after expiry while bundle 1 is held keeps it
+    // reported active without cancelling; the explicit worker/maintenance seam
+    // cancels the in-flight HTTP job so it stops and never starts bundle 2.
+    {
+        let clock = ManualSessionClock::from_system_now();
+        let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+        phone.app.inner_mut().config.allow_loopback_blob_endpoints = true;
+        phone = crate::client::boxed(|| reopen(phone)).await;
+
+        let server = local_blossom();
+        let old_chat = create_chat(&mut phone.client, "exp-multi-old-b", &[]).await;
+        send_text(&mut phone.client, &old_chat, "before reinit").await;
+        let new_chat = create_chat(&mut phone.client, "exp-multi-new-b", &[]).await;
+        crate::client::boxed(|| {
+            use_blossom(
+                &mut phone.client,
+                &new_chat,
+                BLOSSOM_LOCATOR_KIND_V1,
+                &server.url,
+            )
+        })
+        .await;
+        send_text(&mut phone.client, &new_chat, &"history".repeat(20_000)).await;
+        record_and_stitch_reinit(&mut phone.client, &old_chat, &new_chat, 0x0021);
+
+        let _device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+        assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+        crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+        crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+
+        let mut hold = server.hold_upload();
+        let upload = phone
+            .client
+            .prepare_history_upload()
+            .unwrap()
+            .expect("multi-bundle Blossom upload prepared");
+        let upload_task = tokio::spawn(upload.run());
+        hold.entered().await;
+
+        clock.advance_secs(storage_sqlite::HISTORY_DELIVERY_RETENTION_SECS + 1);
+        assert!(
+            phone.client.pending_post_link_sender_work().unwrap(),
+            "expired upload must stay reported active until the HTTP job stops"
+        );
+        assert!(
+            !upload_task.is_finished(),
+            "read-only pending_post_link_sender_work must not cancel the upload"
+        );
+        phone
+            .client
+            .cancel_expired_or_invalid_active_history_upload();
+        let outcome = upload_task.await.unwrap();
+        drop(hold);
+        assert!(
+            server.blobs.lock().unwrap().len() <= 1,
+            "cancelled expired multi-bundle upload must never start bundle 2"
+        );
+        assert!(!phone.client.pending_post_link_sender_work().unwrap());
+        let published_before = relay.published_event_ids().len();
+        assert!(crate::client::boxed(|| phone.client.finish_history_upload(outcome)).await);
+        assert_eq!(relay.published_event_ids().len(), published_before);
+        assert!(!phone.client.pending_post_link_sender_work().unwrap());
+    }
+}
+
+/// Maintenance with an unreadable/corrupt device-group `cgka_outbound_fanout`
+/// record still expires aged `history_deliveries_owed` and
+/// `history_deliveries_parked` rows while preserving all
+/// `history_delivery_sends` mappings via
+/// `expire_history_deliveries_preserving_all_sends` (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_delivery_maintenance_expires_owed_and_parked_rows_while_preserving_sends_when_device_group_fanout_is_corrupt()
+ {
+    use cgka_traits::storage::OutboundFanoutStorage as _;
+
+    let clock = ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+    let chat = create_chat(&mut phone.client, "corrupt-fanout-expiry-chat", &[]).await;
+    let device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    let storage = phone.app.account_storage("alice").unwrap().app_storage();
+
+    let now = phone.client.wall_now_seconds();
+    let chat_hex = hex::encode(chat.as_slice());
+    let parked_chat_hex = "ab".repeat(16);
+    let send_chat_hex = "cd".repeat(16);
+    let preserved_send_id = "preserved-send-event-id";
+
+    // Seed an owed row, a parked row, and a send mapping at `now`, plus an
+    // unreadable device-group outbound fanout row.
+    storage
+        .owe_history_delivery(&chat_hex, &laptop.slot_hex(), now)
+        .unwrap();
+    storage
+        .park_history_delivery(&storage_sqlite::ParkedHistoryDelivery {
+            app_event_id: "expired-parked-event-id".into(),
+            group_id_hex: parked_chat_hex.clone(),
+            sender_slot_hex: laptop.slot_hex(),
+            sealed: vec![0x11; 32],
+            bundle: storage_sqlite::ParkedBundle::Inline(vec![0x22; 16]),
+            received_at: now,
+        })
+        .unwrap();
+    storage
+        .record_history_delivery_send(preserved_send_id, &send_chat_hex, &laptop.slot_hex(), now)
+        .unwrap();
+
+    let device_group_hex = hex::encode(device_group.as_slice());
+    phone
+        .client
+        .engine_storage
+        .execute_batch_for_test(&format!(
+            "INSERT INTO cgka_outbound_fanout (group_id, message_id, record, insert_order)
+             VALUES (X'{device_group_hex}', X'0000000000000000000000000000000000000000000000000000000000000002', X'ff', 999999);"
+        ))
+        .unwrap();
+    assert!(matches!(
+        phone
+            .client
+            .engine_storage
+            .list_outbound_fanouts_for_group(&device_group),
+        Err(cgka_traits::StorageError::Serialization(_))
+    ));
+
+    // Advance past retention and run history-delivery maintenance.
+    clock.advance_secs(storage_sqlite::HISTORY_DELIVERY_RETENTION_SECS + 1);
+    assert_eq!(storage.unsent_history_deliveries().unwrap().len(), 1);
+    assert_eq!(
+        storage
+            .parked_history_deliveries(&parked_chat_hex)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        storage
+            .history_delivery_send_destination(preserved_send_id)
+            .unwrap(),
+        Some((send_chat_hex.clone(), laptop.slot_hex()))
+    );
+
+    crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+
+    assert!(
+        storage.unsent_history_deliveries().unwrap().is_empty(),
+        "expired history_deliveries_owed row must be pruned even when device-group fanout cannot decode"
+    );
+    assert!(
+        storage
+            .parked_history_deliveries(&parked_chat_hex)
+            .unwrap()
+            .is_empty(),
+        "expired history_deliveries_parked row must be pruned even when device-group fanout cannot decode"
+    );
+    assert_eq!(
+        storage
+            .history_delivery_send_destination(preserved_send_id)
+            .unwrap(),
+        Some((send_chat_hex, laptop.slot_hex())),
+        "history_delivery_sends row must be preserved when active device-group fanouts cannot decode"
+    );
+}
+
+/// A blocked detached Blossom history upload preserved across worker relay
+/// reconnects stays reported as `true` until cancelled/settled, and once its
+/// retention window expires is cancelled promptly on reconnect so it aborts
+/// without starting further bundles or publishing carriers (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_detached_blossom_upload_survives_reconnect_and_cancels_on_expiry() {
+    use crate::tests::device_group::history_delivery::{local_blossom, send_text, use_blossom};
+    use crate::tests::reinit_continuity::record_and_stitch_reinit;
+    use cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1;
+
+    let clock = ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+    phone.app.inner_mut().config.allow_loopback_blob_endpoints = true;
+    phone = crate::client::boxed(|| reopen(phone)).await;
+
+    let server = local_blossom();
+    let old_chat = create_chat(&mut phone.client, "reconnect-blossom-old", &[]).await;
+    send_text(&mut phone.client, &old_chat, "before reinit").await;
+    let new_chat = create_chat(&mut phone.client, "reconnect-blossom-new", &[]).await;
+    crate::client::boxed(|| {
+        use_blossom(
+            &mut phone.client,
+            &new_chat,
+            BLOSSOM_LOCATOR_KIND_V1,
+            &server.url,
+        )
+    })
+    .await;
+    send_text(&mut phone.client, &new_chat, &"history".repeat(20_000)).await;
+    record_and_stitch_reinit(&mut phone.client, &old_chat, &new_chat, 0x0021);
+
+    let _device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+    assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+    crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+    crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+
+    let account_id_hex = hex::encode(phone.client.runtime.self_id().as_slice());
+    let mut hold = server.hold_upload();
+    let Device {
+        _dir: _phone_dir,
+        app: phone_app,
+        client: phone_client,
+        ..
+    } = phone;
+    drop(phone_client);
+
+    let runtime = crate::MarmotAppRuntime::new(phone_app.clone());
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+
+    // Wait for bundle 1's detached Blossom upload to block on the HTTP server.
+    tokio::time::timeout(Duration::from_secs(30), hold.entered())
+        .await
+        .expect("worker starts detached multi-bundle Blossom history upload");
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .pending_post_link_sender_work("alice")
+            .await
+            .unwrap()
+    );
+
+    // 1. Reconnect BEFORE retention expiry: the replacement client preserves
+    // `active_history_upload`, keeps reporting `true`, and does not start a
+    // second upload while bundle 1 stays blocked.
+    runtime.pause_maintenance("alice").await.unwrap();
+    crate::runtime::tests::trigger_worker_reconnect(&runtime, &account_id_hex).await;
+    assert!(
+        runtime
+            .pending_post_link_sender_work("alice")
+            .await
+            .unwrap(),
+        "blocked detached Blossom upload must remain active across relay reconnect"
+    );
+    assert!(
+        server.blobs.lock().unwrap().is_empty(),
+        "bundle 1 is still blocked and no duplicate upload stored a blob"
+    );
+
+    // Drain pre-expiry notifications, then cross retention expiry while
+    // bundle 1 is STILL blocked at `hold` and maintenance is paused (so no
+    // ordinary worker turn runs before Reconnect 2).
+    loop {
+        match events.try_recv() {
+            Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => panic!("events closed"),
+        }
+    }
+    clock.advance_secs(storage_sqlite::HISTORY_DELIVERY_RETENTION_SECS + 1);
+
+    // 2. Reconnect AFTER retention expiry while `hold` is STILL NOT released:
+    // the reopened client preserves `active_history_upload` and immediately
+    // cancels it, aborting bundle 1 and releasing the single-flight
+    // `HistoryBlobFlights.upload` slot without releasing `hold`, and
+    // transitioning sender work cleanly to `false`.
+    crate::runtime::tests::trigger_worker_reconnect(&runtime, &account_id_hex).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match events.recv().await {
+                Ok(crate::MarmotAppEvent::PendingPostLinkSenderWorkChanged {
+                    account_id_hex: changed_account,
+                    ..
+                }) if changed_account == account_id_hex => {
+                    if !runtime
+                        .pending_post_link_sender_work("alice")
+                        .await
+                        .unwrap()
+                    {
+                        break;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .expect("cancelled expired upload must settle to idle across reconnect without releasing hold");
+
+    let storage = phone_app.account_storage("alice").unwrap().app_storage();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !storage.unsent_history_deliveries().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expired owed row must be forgotten once finish_history_upload settles");
+    assert!(
+        server.blobs.lock().unwrap().is_empty(),
+        "cancelled expired upload must abort bundle 1 and never start bundle 2"
+    );
+    assert!(
+        !storage.has_history_delivery_sends().unwrap(),
+        "cancelled expired upload must not record any kind:473 send"
+    );
+
+    crate::client::boxed(|| laptop.client.sync()).await.unwrap();
+    let laptop_storage = laptop.app.account_storage("alice").unwrap().app_storage();
+    assert!(
+        laptop_storage
+            .parked_history_delivery_chats()
+            .unwrap()
+            .is_empty(),
+        "cancelled expired upload must not publish any kind:473 carrier to the device group"
+    );
+
+    // Prove the reopened client carried `active_history_upload` forward,
+    // cancelled the expired upload, and released the single-flight
+    // `HistoryBlobFlights.upload` transfer slot WHILE `hold` IS STILL HELD:
+    // re-owe a fresh non-expired Blossom history delivery for `new_chat`, arm a
+    // second HTTP gate (`fresh_hold`), resume maintenance, and wait for
+    // `fresh_hold.entered()` while `hold` remains held.
+    let fresh_now = clock.wall_secs();
+    let new_chat_hex = hex::encode(new_chat.as_slice());
+    let laptop_slot_hex = laptop.slot_hex();
+    storage
+        .owe_history_delivery(&new_chat_hex, &laptop_slot_hex, fresh_now)
+        .unwrap();
+    let fresh_owed = storage
+        .unsent_history_deliveries()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.group_id_hex == new_chat_hex && row.receiver_slot_hex == laptop_slot_hex)
+        .expect("fresh owed history delivery stored");
+    storage
+        .send_history_delivery_by_blossom(&fresh_owed, fresh_now)
+        .unwrap();
+    let mut fresh_hold = server.hold_upload();
+    runtime.resume_maintenance("alice").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), fresh_hold.entered())
+        .await
+        .expect("fresh Blossom history upload must acquire the freed transfer slot while original HTTP hold is still held");
+
+    runtime.shutdown().await;
+    drop(fresh_hold);
+    drop(hold);
+}
+
+/// A cold `MarmotAppRuntime::pending_post_link_sender_work` read (before any
+/// worker has reconciled or published `ReadState`) answers promptly during
+/// startup hydration (`handle_startup_hydration_command`) even while hydration
+/// batches are delayed, and a `DeviceSyncCommand::PendingPostLinkSenderWork`
+/// sent directly on the worker lane while startup sync is held at the barrier
+/// answers immediately via `acknowledge_from_published` (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_runtime_pending_post_link_sender_work_answers_while_startup_sync_is_held() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let _chat = create_chat(&mut phone.client, "cold-startup-sync-chat", &[]).await;
+    let _group = link_with(
+        &relay,
+        &mut phone,
+        &mut laptop,
+        DeviceLinkChoices {
+            bring_history: false,
+            ..DeviceLinkChoices::new("Laptop")
+        },
+    )
+    .await;
+    crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+    relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
+    assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+    phone.client.sibling_welcome_retry_at.clear();
+    assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+    // Keep the relay unavailable so startup cannot settle the owed Welcome.
+    relay.make_endpoints_unavailable(&["wss://relay.example"]);
+    let Device {
+        _dir: _phone_dir,
+        app: mut phone_app,
+        client: phone_client,
+        ..
+    } = phone;
+    drop(phone_client);
+
+    // 1. Hold startup hydration batches for 60 s so `ReadState` is guaranteed
+    //    to remain `Ok(None)` while the cold read runs, deterministically
+    //    exercising `handle_startup_hydration_command`.
+    phone_app
+        .inner_mut()
+        .config
+        .dev_startup_hydration_batch_delay_ms = Some(60_000);
+    let hydrating_runtime = crate::MarmotAppRuntime::new(phone_app.clone());
+    let cold_active = tokio::time::timeout(
+        Duration::from_secs(30),
+        hydrating_runtime.pending_post_link_sender_work("alice"),
+    )
+    .await
+    .expect("cold pending_post_link_sender_work must answer via handle_startup_hydration_command")
+    .unwrap();
+    assert!(
+        cold_active,
+        "cold read must report active pending post-link sender work during startup hydration"
+    );
+    hydrating_runtime.shutdown().await;
+
+    // 2. With normal hydration and startup sync held at the barrier, send
+    //    `DeviceSyncCommand::PendingPostLinkSenderWork` directly down the
+    //    worker's command lane (bypassing caller-side `answer_from_state`) to
+    //    deterministically exercise `acknowledge_from_published`.
+    phone_app
+        .inner_mut()
+        .config
+        .dev_startup_hydration_batch_delay_ms = None;
+    let runtime = crate::MarmotAppRuntime::new(phone_app);
+    let startup = Arc::new(tokio::sync::Barrier::new(2));
+    runtime
+        .shared_services()
+        .set_next_startup_sync_barrier(startup.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), startup.wait())
+        .await
+        .expect("worker reaches held startup sync barrier");
+
+    let lane = runtime.accounts().worker_lane("alice").await.unwrap();
+    let (respond, response) = crate::runtime::account_worker::ReadReply::unobserved();
+    lane.commands
+        .send(
+            crate::runtime::account_worker::DeviceSyncCommand::PendingPostLinkSenderWork {
+                respond,
+            }
+            .into(),
+        )
+        .await
+        .unwrap();
+    let while_held = tokio::time::timeout(Duration::from_secs(30), response)
+        .await
+        .expect("direct worker command must answer via acknowledge_from_published while startup sync is held")
+        .unwrap()
+        .unwrap();
+    assert!(while_held);
+
+    startup.wait().await;
+    runtime.shutdown().await;
+}
+
+/// Cancelling a running detached Blossom history upload when its destination
+/// becomes invalid before retention expiry (e.g. chat deleted locally) stops
+/// the in-flight upload task immediately without advancing the clock (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn active_blossom_upload_cancels_promptly_when_chat_deleted_before_expiry() {
+    use crate::tests::device_group::history_delivery::{local_blossom, send_text, use_blossom};
+    use cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1;
+
+    let clock = ManualSessionClock::from_system_now();
+    let (relay, [mut phone, mut laptop]) = alice_devices_with_clock::<2>(clock.clone()).await;
+    phone.app.inner_mut().config.allow_loopback_blob_endpoints = true;
+    phone = crate::client::boxed(|| reopen(phone)).await;
+
+    let server = local_blossom();
+    let chat = create_chat(&mut phone.client, "cancel-invalid-dest-chat", &[]).await;
+    crate::client::boxed(|| {
+        use_blossom(
+            &mut phone.client,
+            &chat,
+            BLOSSOM_LOCATOR_KIND_V1,
+            &server.url,
+        )
+    })
+    .await;
+    send_text(&mut phone.client, &chat, &"history".repeat(20_000)).await;
+
+    let _device_group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+    assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+    crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+    crate::client::boxed(|| phone.client.drive_history_deliveries()).await;
+
+    let mut hold = server.hold_upload();
+    let upload = phone
+        .client
+        .prepare_history_upload()
+        .unwrap()
+        .expect("Blossom history upload prepared");
+    let handle = tokio::spawn(upload.run());
+    tokio::time::timeout(Duration::from_secs(30), hold.entered())
+        .await
+        .expect("upload reaches held Blossom server");
+    assert!(
+        phone.client.pending_post_link_sender_work().unwrap(),
+        "running upload keeps pending_post_link_sender_work active"
+    );
+
+    // Delete the chat locally while the clock has not reached retention expiry,
+    // then run the explicit cancellation seam: the task must abort promptly
+    // while the HTTP server hold is still active.
+    assert!(
+        crate::client::boxed(|| phone.client.delete_group_local(&chat))
+            .await
+            .unwrap()
+    );
+    phone
+        .client
+        .cancel_expired_or_invalid_active_history_upload();
+    let outcome = tokio::time::timeout(Duration::from_secs(30), handle)
+        .await
+        .expect("invalid-destination upload must cancel promptly without releasing HTTP hold")
+        .unwrap();
+    assert!(
+        server.blobs.lock().unwrap().is_empty(),
+        "cancelled upload must not store a blob on the Blossom server"
+    );
+    let _ = crate::client::boxed(|| phone.client.finish_history_upload(outcome)).await;
+    assert!(!phone.client.pending_post_link_sender_work().unwrap());
+    drop(hold);
+}
+
+/// An uncarried `OutboundSiblingWelcome` (`carrier: None`) whose ordinary chat
+/// is quarantined into per-group isolation has no runnable maintenance work and
+/// must not pin `pending_post_link_sender_work` to `true` (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quarantined_chat_uncarried_sibling_welcome_does_not_pin_pending_post_link_sender_work() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let broken_chat = create_chat(&mut phone.client, "quarantined-welcome-chat", &[]).await;
+    let _device_group = link_with(
+        &relay,
+        &mut phone,
+        &mut laptop,
+        DeviceLinkChoices {
+            bring_history: false,
+            ..DeviceLinkChoices::new("Laptop")
+        },
+    )
+    .await;
+    crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+    // Reject the Welcome carrier publish so the `OutboundSiblingWelcome` stays
+    // persisted in `MessageState::Sent` with `carrier: None`.
+    relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
+    assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+    phone.client.sibling_welcome_retry_at.clear();
+    assert!(phone.client.pending_post_link_sender_work().unwrap());
+
+    let broken_hex = hex::encode(broken_chat.as_slice());
+    phone
+        .client
+        .engine_storage
+        .execute_batch_for_test(&format!(
+            "INSERT INTO cgka_outbound_fanout (group_id, message_id, record, insert_order)
+             VALUES (X'{broken_hex}', X'0000000000000000000000000000000000000000000000000000000000000001', X'ff', 999999);"
+        ))
+        .unwrap();
+
+    phone = crate::client::boxed(|| reopen(phone)).await;
+    phone
+        .client
+        .runtime
+        .hydrate_next_groups(std::slice::from_ref(&broken_chat), 1)
+        .unwrap();
+    assert!(
+        phone
+            .client
+            .quarantined_groups()
+            .iter()
+            .any(|group| group.group_id_hex == broken_hex),
+        "broken ordinary chat must be quarantined"
+    );
+    assert!(
+        !phone.client.pending_post_link_sender_work().unwrap(),
+        "uncarried OutboundSiblingWelcome on a quarantined chat must not pin pending_post_link_sender_work"
+    );
+}
+
+/// When a sibling has `bring_history = false` in the settled roster and a local
+/// `bring_history = true` edit has not yet settled, `pending_post_link_sender_work`
+/// must count both owed history deliveries and `sibling_adds` (matching
+/// `history_settings_ready` in the send loop), while a settled disable must
+/// still report idle (mdk#5232).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_post_link_sender_work_counts_unsettled_bring_history_enable_and_ignores_settled_disable()
+ {
+    use cgka_traits::app_components::DeviceSettingsV1;
+    use cgka_traits::storage::SiblingAddStorage as _;
+    use storage_sqlite::DeviceRenameRecord;
+
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let chat = create_chat(&mut phone.client, "unsettled-bring-history-chat", &[]).await;
+    let device_group = link_with(
+        &relay,
+        &mut phone,
+        &mut laptop,
+        DeviceLinkChoices {
+            bring_history: false,
+            ..DeviceLinkChoices::new("Laptop")
+        },
+    )
+    .await;
+    crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
+    assert_eq!(phone.add_linked_devices_to_chats().await, 1);
+    crate::client::boxed(|| phone.client.send_owed_sibling_welcomes(&[])).await;
+
+    let slot_hex = laptop.slot_hex();
+    let slot: [u8; 32] = hex::decode(&slot_hex).unwrap().try_into().unwrap();
+    let chat_hex = hex::encode(chat.as_slice());
+    let now = phone.client.wall_now_seconds();
+
+    // 1. Settled `bring_history = false`: neither `sibling_adds` nor owed
+    //    history deliveries count as pending sender work.
+    assert!(
+        !phone.roster(&device_group).devices[&slot]
+            .settings
+            .bring_history
+    );
+    assert!(
+        !phone.client.pending_post_link_sender_work().unwrap(),
+        "settled bring_history = false must not count sibling_adds as pending"
+    );
+
+    // 2. Record an unsettled local `bring_history = true` edit while the device
+    //    group is epoch-gap held: `sibling_adds` must now count as pending.
+    let dg_epoch = phone
+        .client
+        .runtime
+        .group_record(&device_group)
+        .unwrap()
+        .epoch
+        .0;
+    let app_storage = phone.app.account_storage("alice").unwrap().app_storage();
+    app_storage
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(device_group.as_slice()),
+            stalled_epoch: dg_epoch,
+        }])
+        .unwrap();
+    let mut desired_settings = phone.roster(&device_group).devices[&slot].settings;
+    desired_settings.bring_history = true;
+    app_storage
+        .put_device_rename(&DeviceRenameRecord {
+            slot_id_hex: slot_hex.clone(),
+            label: "Laptop".to_owned(),
+            settings: Some(DeviceSettingsV1 {
+                bring_history: true,
+                ..desired_settings
+            }),
+            written: vec![[0xAA; 16]],
+            replaced: vec![phone.roster(&device_group).devices[&slot].rename_id],
+        })
+        .unwrap();
+
+    assert!(
+        phone.client.pending_post_link_sender_work().unwrap(),
+        "unsettled bring_history = true edit must count sibling_adds as pending"
+    );
+
+    // 3. Move the sibling add into `history_deliveries_owed`: still counted
+    //    while the `bring_history = true` edit remains unsettled.
+    let account_storage = phone.app.account_storage("alice").unwrap();
+    for add in account_storage.sibling_adds().unwrap() {
+        account_storage.forget_sibling_add(&add).unwrap();
+    }
+    app_storage
+        .owe_history_delivery(&chat_hex, &slot_hex, now)
+        .unwrap();
+    assert!(
+        phone.client.pending_post_link_sender_work().unwrap(),
+        "unsettled bring_history = true edit must count owed history deliveries as pending"
+    );
+
+    // 4. Forgotten/unknown chat must NOT count as pending even while an
+    //    unsettled `bring_history = true` edit is held.
+    let unknown_chat_hex = "fe".repeat(16);
+    app_storage
+        .owe_history_delivery(&unknown_chat_hex, &slot_hex, now)
+        .unwrap();
+    let owed_chat = app_storage
+        .unsent_history_deliveries()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.group_id_hex == chat_hex)
+        .unwrap();
+    app_storage.forget_history_delivery(&owed_chat).unwrap();
+    assert!(
+        !phone.client.pending_post_link_sender_work().unwrap(),
+        "unknown/forgotten chat must not count as pending even with an unsettled bring_history = true edit"
+    );
+
+    // 5. Re-owe the live chat and verify `Standing::Replaced` with an active
+    //    device-group epoch-gap hold tightens `WallClockWindow.until` to the
+    //    24 h hold expiry (well below the 7 d delivery expiry), and that
+    //    dropping the unsettled edit clears back to idle.
+    let owed_unknown = app_storage
+        .unsent_history_deliveries()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.group_id_hex == unknown_chat_hex)
+        .unwrap();
+    app_storage.forget_history_delivery(&owed_unknown).unwrap();
+    app_storage
+        .owe_history_delivery(&chat_hex, &slot_hex, now)
+        .unwrap();
+    app_storage
+        .put_device_rename(&DeviceRenameRecord {
+            slot_id_hex: slot_hex.clone(),
+            label: "Laptop".to_owned(),
+            settings: Some(DeviceSettingsV1 {
+                bring_history: true,
+                ..desired_settings
+            }),
+            written: vec![[0xBB; 16]],
+            // `replaced` does not match `entry.rename_id` -> `Standing::Replaced`.
+            replaced: vec![Some([0xCC; 16])],
+        })
+        .unwrap();
+    let (work_with_hold, window_with_hold) = phone
+        .client
+        .pending_post_link_sender_work_with_window()
+        .unwrap();
+    assert_eq!(work_with_hold, Some(true));
+    assert!(
+        window_with_hold
+            .until
+            .is_some_and(|until| until.0 < now + 2 * 24 * 60 * 60),
+        "Standing::Replaced held by 24 h device-group epoch gap must tighten window.until below 7 d: {window_with_hold:?}"
+    );
+
+    // Drop the unsettled edit (returning to settled `bring_history = false`):
+    // pending work must clear back to idle.
+    app_storage.drop_device_rename(&slot_hex).unwrap();
+    assert!(
+        !phone.client.pending_post_link_sender_work().unwrap(),
+        "settled bring_history = false must stop counting owed history deliveries as pending"
+    );
+}
