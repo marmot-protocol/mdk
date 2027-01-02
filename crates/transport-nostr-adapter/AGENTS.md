@@ -374,10 +374,13 @@ for reconnect/backoff and relay status mechanics.
   routes that a pending removal would restore on rollback) so advancing `sync.since` never resets spare counts and
   uncommitted dirty/removal/compacting repacks keep their relay spare capacity reserved until commit so a partial
   rollback cannot exceed the relay cap. Untouched partial batches still awaiting their first stored event/EOSE fold at
-  zero replay cost; when the spare partial budget would be exceeded, compaction prefers uniform settled partials
-  (smallest-first) and absorbable mixed-target partials at the target floor, then falls back to debt-preserving
-  compaction of unsettled/delegated partials or dirty same-family batches at the widest existing required floor (never
-  advancing an unsettled batch's floor). A replaced route keeps the floor it was issued at, or starts
+  zero replay cost; when the spare partial budget would be exceeded, compaction matches live partial batches in the
+  incoming batch's effective accounting family, prefers uniform settled partials (smallest-first) and absorbable
+  mixed-target partials at the target floor, and falls back to debt-preserving compaction of unsettled/delegated
+  partials or dirty same-family batches at the widest existing required floor (never advancing an unsettled batch's
+  floor), folding a victim only when its routes fit into the remaining space of the last issued batch
+  (`issued_count % GROUP_BATCH_ROUTES + victim_routes <= GROUP_BATCH_ROUTES`) so compaction never replays established
+  groups or raises peak REQs without saving a subscription. A replaced route keeps the floor it was issued at, or starts
   at the sync's floor only when its own batch is settled (`batch_settled`, which relies on `request_admitted`,
   including fence-held claims transferred into `ready_history` on retirement and `transport-nostr`'s fence-capped
   `sync.since`, never from wire EOSE alone); completed coverage alone repacks nothing. Connected dirty batches and target families form one
