@@ -148,11 +148,9 @@ jobs:
 
   lane:
     name: Wait for release lane
-    needs: [plan, simulator-nightly, convergence-hardening]
-    if: >-
-      always() && !inputs.dry_run &&
-      needs.plan.result == 'success' && needs.plan.outputs.skip != 'true' &&
-      (inputs.build_only || (needs.simulator-nightly.result == 'success' && needs.convergence-hardening.result == 'success'))
+    # Packaging overlaps verification and stages only drafts; publish requires every gate.
+    needs: [plan]
+    if: success() && needs.plan.outputs.skip != 'true' && !inputs.dry_run
     runs-on: ubuntu-latest
     # Formal releases, promotions, and snapshots wait for an RC only after this job succeeds
     # and only while packaging track jobs are active. The Ubuntu upgrade gate does not reserve the macOS lane.
@@ -366,11 +364,15 @@ jobs:
     # Run ONLY when publish was skipped (build or gate failed before publish started).
     # If publish itself started and failed mid-way, preserve remaining drafts so re-running
     # publish resumes without rebuilding. After draft cleanup, start a new workflow run.
+    # Also keep complete drafts when only verification failed: re-running the failed jobs
+    # repeats verification and then publishes them. Retention removes abandoned drafts.
+    # A run that never got the lane staged nothing, so it must not drop an earlier run's drafts.
     if: >-
       always() && !inputs.build_only && !inputs.dry_run &&
-      needs.plan.outputs.version != '' &&
+      needs.lane.outputs.lane_free == 'true' &&
       needs.publish.result == 'skipped' &&
-      (failure() || contains(needs.*.result, 'cancelled'))
+      (failure() || contains(needs.*.result, 'cancelled')) &&
+      !(needs.marmotkit.result == 'success' && needs.marmotc.result == 'success' && needs.stable-upgrade.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

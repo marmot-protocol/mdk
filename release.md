@@ -135,19 +135,22 @@ promote a verified RC directly via `.github/workflows/promote-release.yml` (`jus
   Breaking changes target `0.(X+1).0-rc.N`; compatible changes target `0.X.(Y+1)-rc.N`. Counter `N` (`>= 1`) increments
   monotonically across all tracks and deleted tag names are never reused. No version change is committed on
   `master` for an RC.
-- **Publication gates.** `simulator-nightly` and `convergence-hardening` run on the exact `origin/canary` commit
-  before acquiring the shared macOS `release-lane`. The nightly job runs the shared simulator suite once for both, so
-  the hardening gate runs only the public app catalogs. MarmotKit and Marmot C then build in parallel and stage draft
+- **Publication gates.** `simulator-nightly` and `convergence-hardening` run on the exact `origin/canary` commit. The
+  nightly job runs the shared simulator suite once for both, so the hardening gate runs only the public app catalogs.
+  At the same time, MarmotKit and Marmot C wait for the shared macOS `release-lane`, build in parallel and stage draft
   pre-releases. After the C bundle is ready, the upgrade gate pins the latest published Stable and uses the candidate
   Linux library to open its encrypted accounts. It checks queued delivery, sealed and unsealed Welcomes, and a commit
   the relay stored without acknowledging it to the writer. The publish job requires the upgrade result for the exact
-  draft C archive before publishing both pre-releases and advancing `rc-meta`.
+  draft C archive, and both verification gates to pass, before publishing both pre-releases and advancing `rc-meta`.
   The unsealed Welcome case pairs the Stable writer with a v0.23.0 recipient whose KeyPackage lacks the
   post-quantum wrapping key. This forces the writer to use the loopback NIP-46 signer. If the candidate asks for new permissions, the fixture
   approves them through the public signer API without replacing the stored pairing or retrying the invitation.
-- **Failed publication.** If a gate or build fails before publication starts, `cleanup-drafts` drops unpublished
-  drafts. Start a new workflow run after cleanup. If publication fails partway through, rerun the publish job;
-  the remaining drafts stay in place.
+- **Failed publication.** If a build or the upgrade gate fails before publication starts, `cleanup-drafts` drops
+  unpublished drafts. Start a new workflow run after cleanup. If only `simulator-nightly` or `convergence-hardening`
+  fails or is cancelled, the finished drafts stay: re-run the failed jobs to verify again and publish them, or start a
+  new run, which replaces drafts of the same version. The publish job refuses a candidate once a newer RC is
+  out. If publication fails partway through, rerun the publish job; the remaining
+  drafts stay in place.
 - **`rc-meta` branch.** After publishing, `rc_release.py publish` writes a GitHub-signed commit to the orphan `rc-meta`
   branch containing `rc/latest.json`, `rc/signature_delta.json`, `rc/impact_report.json`, `rc/integration-notes.md`, and
   `rc/releases/<rc_version>.json`. Client repositories consume `rc/latest.json` and `rc/signature_delta.json` for

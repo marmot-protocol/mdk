@@ -1035,6 +1035,18 @@ def publish_release(
     return release
 
 
+def check_not_superseded(gh: GitHub, latest: dict[str, Any] | None, version: str, source_sha: str) -> None:
+    """Refuse a late re-run that would move `rc/latest.json` back to older source or an older RC of the same source."""
+    if latest is None:
+        return
+    status = gh.get(gh.repo(f"compare/{latest['source_sha']}...{source_sha}?per_page=1"))["status"]
+    order, latest_order = (
+        tuple(int(part) for part in RC_VERSION.fullmatch(value).groups()) for value in (version, latest["version"])
+    )
+    if status != "ahead" and not (status == "identical" and order >= latest_order):
+        raise ReleaseError(f"RC {version} is superseded by published RC {latest['version']}")
+
+
 def publish_rc(
     gh: GitHub,
     version: str,
@@ -1056,6 +1068,7 @@ def publish_rc(
     """
     digest = upgrade_candidate_digest(upgrade_inputs, upgrade_evidence, version, source_sha)
     meta_gh = meta_gh or gh
+    check_not_superseded(gh, meta_gh.read_latest_rc(), version, source_sha)
     tags = track_tags(version)
     titles = dict(TRACKS)
     staged = {prefix: gh.release_for_tag(tag) for prefix, tag in tags.items()}

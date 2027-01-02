@@ -963,8 +963,12 @@ class RcReleasePolicyTests(unittest.TestCase):
         self.assertNotIn("pin-upgrade-inputs", workflow.split("\n  stable-upgrade:\n", 1)[0])
         self.assertIn('--upgrade-inputs "$RUNNER_TEMP/rc-upgrade/upgrade-inputs.json"', publish_job)
         self.assertIn("needs.stable-upgrade.result == 'success'", publish_job)
-        # Hardening/simulator gates run before acquiring the shared macOS release lane.
-        self.assertIn("    needs: [plan, simulator-nightly, convergence-hardening]\n", workflow)
+        # Packaging overlaps the hardening/simulator gates, which only publish waits for.
+        jobs = _load_workflow_yaml(".github/workflows/rc-releases.yml")["jobs"]
+        self.assertEqual(jobs["lane"]["needs"], ["plan"])
+        self.assertEqual(jobs["lane"]["if"], "success() && needs.plan.outputs.skip != 'true' && !inputs.dry_run")
+        self.assertEqual(jobs["marmotkit"]["needs"], ["plan", "lane"])
+        self.assertEqual(jobs["marmotc"]["needs"], ["plan", "lane"])
         self.assertEqual(workflow.count("    if: success() && needs.lane.outputs.lane_free == 'true'\n"), 2)
         self.assertEqual(
             workflow.count("    if: success() && needs.plan.outputs.skip != 'true' && !inputs.dry_run && !inputs.build_only\n"),
@@ -974,6 +978,14 @@ class RcReleasePolicyTests(unittest.TestCase):
         cleanup_block = workflow.split("\n  cleanup-drafts:\n", 1)[1].split("\n  retention:\n", 1)[0]
         self.assertIn("needs.publish.result == 'skipped'", cleanup_block)
         self.assertIn("marmotkit, marmotc, stable-upgrade, publish]\n", cleanup_block)
+        # A verification-only failure keeps complete drafts, so re-running the failed jobs can publish them.
+        self.assertIn(
+            "      !(needs.marmotkit.result == 'success' && needs.marmotc.result == 'success' && "
+            "needs.stable-upgrade.result == 'success')\n",
+            cleanup_block,
+        )
+        # A run that never got the lane must not drop an earlier run's drafts.
+        self.assertIn("      needs.lane.outputs.lane_free == 'true' &&\n", cleanup_block)
         # Never gate runner.temp uploads with hashFiles() (which only matches GITHUB_WORKSPACE).
         self.assertNotIn("hashFiles(", workflow)
         self.assertIn("uses: ./.github/workflows/simulator-nightly.yml", workflow)
@@ -1340,6 +1352,7 @@ class FakeRcGitHub:
         self.repository = "o/r"
         self.verified = verified
         self.fail_patch: set[str] = set()
+        self.compare_status = "ahead"
         self.tags: dict[str, str] = {}
         self.meta_head: str | None = None
         self.meta_files: dict[str, str] = {}
@@ -1385,6 +1398,13 @@ class FakeRcGitHub:
         if suffix.startswith("releases/"):
             release = next(r for r in self.releases.values() if r["id"] == int(suffix.split("/")[1]))
             return dict(release)
+        if suffix.startswith("compare/"):
+            base, head = suffix.removeprefix("compare/").removesuffix("?per_page=1").split("...")
+            if base == head:
+                return {"status": "identical"}
+            # compare_status describes the candidate relative to the latest RC, so swapped ends invert it.
+            swapped = {"ahead": "behind", "behind": "ahead"}
+            return {"status": self.compare_status if head == self.SHA else swapped[self.compare_status]}
         if suffix == f"git/ref/heads/{rc_release.META_BRANCH}":
             return {"object": {"sha": self.meta_head}} if self.meta_head else None
         if suffix.startswith("git/commits/"):
@@ -1557,11 +1577,12 @@ class RcPublishTests(unittest.TestCase):
 
     def test_a_failed_publication_resumes_after_cleanup_without_moving_latest_early(self):
         gh = FakeRcGitHub(self.VERSION)
-        gh.meta_files[rc_release.RC_LATEST_FILE] = json.dumps({"version": "0.19.1-rc.1"})
+        latest = {"version": "0.19.1-rc.1", "source_sha": "b" * 40}
+        gh.meta_files[rc_release.RC_LATEST_FILE] = json.dumps(latest)
         gh.fail_patch.add("marmotc-v" + self.VERSION)
         with self.assertRaisesRegex(rc_release.ReleaseError, "Published so far: marmotkit-v"):
             self.publish(gh)
-        self.assertEqual(gh.read_latest_rc(), {"version": "0.19.1-rc.1"})
+        self.assertEqual(gh.read_latest_rc(), latest)
         self.assertTrue(gh.releases["marmotkit-v" + self.VERSION]["immutable"])
         self.assertEqual(rc_release.cleanup_unpublished_drafts(gh, self.VERSION), [])
         self.publish(gh)
@@ -1571,6 +1592,32 @@ class RcPublishTests(unittest.TestCase):
         commits = len(gh.commits)
         self.assertIsNone(self.publish(gh))
         self.assertEqual(len(gh.commits), commits)
+
+    def test_a_superseded_candidate_publishes_nothing_and_keeps_latest(self):
+        for status, version, source_sha in (
+            ("behind", "0.19.1-rc.1", "b" * 40),
+            ("diverged", "0.19.1-rc.1", "b" * 40),
+            ("identical", "0.20.0-rc.2", FakeRcGitHub.SHA),
+            ("identical", "0.21.0-rc.1", FakeRcGitHub.SHA),
+        ):
+            with self.subTest(status=status, version=version):
+                latest = {"version": version, "source_sha": source_sha}
+                gh = FakeRcGitHub(self.VERSION)
+                gh.meta_files[rc_release.RC_LATEST_FILE] = json.dumps(latest)
+                gh.compare_status = status
+                with self.assertRaisesRegex(rc_release.ReleaseError, "is superseded"):
+                    self.publish(gh)
+                self.assertTrue(all(release["draft"] for release in gh.releases.values()))
+                self.assertEqual(gh.read_latest_rc(), latest)
+
+    def test_newer_source_or_a_forced_rebuild_replaces_latest(self):
+        # Newer source wins even with a lower version: reverting a breaking change lowers the base.
+        for version, source_sha in (("0.21.0-rc.1", "b" * 40), ("0.19.1-rc.9", FakeRcGitHub.SHA)):
+            with self.subTest(version=version):
+                gh = FakeRcGitHub(self.VERSION)
+                gh.meta_files[rc_release.RC_LATEST_FILE] = json.dumps({"version": version, "source_sha": source_sha})
+                self.publish(gh)
+                self.assertEqual(gh.read_latest_rc()["version"], self.VERSION)
 
     def test_cleanup_drops_all_drafts_when_zero_tracks_were_published(self):
         gh = FakeRcGitHub(self.VERSION)
@@ -1614,6 +1661,12 @@ class RcPublishTests(unittest.TestCase):
             {"name": "Marmot C / Publish Marmot C", "status": "completed", "conclusion": "success"},
             {"name": "Stable-to-candidate upgrade gate", "status": "in_progress", "conclusion": None},
             {"name": "Publish SemVer RC and rc-meta", "status": "queued", "conclusion": None},
+        ]))
+        # Verification can outlast packaging, and does not hold the lane either.
+        self.assertFalse(building([
+            {"name": lane, "status": "completed", "conclusion": "success"},
+            {"name": "Simulator Nightly gate / Full simulator, campaigns, and vectors", "status": "in_progress", "conclusion": None},
+            {"name": "MarmotKit / Create GitHub release", "status": "completed", "conclusion": "success"},
         ]))
         workflow = (ROOT / ".github/workflows/rc-releases.yml").read_text()
         self.assertIn(f"    name: {lane}\n", workflow)

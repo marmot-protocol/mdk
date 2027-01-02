@@ -1096,7 +1096,7 @@ jobs:
           if [[ "$IS_RC" == "true" ]]; then
             {
               echo "SemVer Release Candidate for staging and integration testing. Pin a formal \`marmotkit-v<version>\` release for production."
-              echo "Verified from \`origin/canary\` after Canary, simulator-nightly, and convergence-hardening passed."
+              echo "Built from \`origin/canary\`. Published only after Canary, simulator-nightly, and convergence-hardening pass."
               echo
               cat "$notes"
             } > "$notes.rc"
