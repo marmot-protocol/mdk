@@ -256,7 +256,7 @@ mod tests {
             choose_founding_ciphersuite(&preferred, &[&bob_multi]),
             DEFAULT_CIPHERSUITE_ID
         );
-        let chosen = select_packages_for_chosen_suite(bob_multi, DEFAULT_CIPHERSUITE_ID);
+        let chosen = select_packages_for_chosen_suite(&bob_multi, DEFAULT_CIPHERSUITE_ID);
         assert_eq!(chosen.len(), 2);
 
         // Fresh 0x0001 + stale PQ_128 on Bob -> selects 0x0001 (freshness parity).
@@ -269,8 +269,8 @@ mod tests {
             DEFAULT_CIPHERSUITE_ID
         );
 
-        // Bob has fresh PQ_128 + stale 0x0001, Carol has fresh 0x0001 only ->
-        // Pass 2 falls back to 0x0001 and keeps Bob's stale 0x0001 candidate.
+        // Bob has fresh PQ_128 + stale 0x0001, Erin has fresh 0x0001 only ->
+        // the stale fallback picks 0x0001 and keeps Bob's stale 0x0001 candidate.
         let erin_classical_only = vec![founding_candidate(
             DEFAULT_CIPHERSUITE_ID,
             "p:e1",
@@ -290,9 +290,9 @@ mod tests {
             DEFAULT_CIPHERSUITE_ID
         );
         let bob_selected =
-            select_packages_for_chosen_suite(bob_fresh_pq_stale_classical, DEFAULT_CIPHERSUITE_ID);
+            select_packages_for_chosen_suite(&bob_fresh_pq_stale_classical, DEFAULT_CIPHERSUITE_ID);
         assert_eq!(bob_selected.len(), 1);
-        assert_eq!(bob_selected[0].key_package_id, "b1");
+        assert_eq!(bob_selected[0].fetched.key_package_id, "b1");
 
         // Stale-only PQ_128 + stale-only 0x0001 -> selects PQ_128.
         let bob_all_stale = vec![
@@ -304,72 +304,6 @@ mod tests {
             PQ_128
         );
 
-        // Mixed-freshness multi-device across separate accounts (Pass 2):
-        // Bob d1 has stale PQ_128 + fresh 0x0001 and d2 has fresh 0x0001-only,
-        // while Carol c1 has fresh PQ_128 + stale 0x0001. Selects 0x0001 so
-        // Bob d1+d2 and Carol c1 are all preserved rather than dropping Bob d2.
-        let bob_mixed = vec![
-            founding_candidate(PQ_128, "p:b1", false, 10, "b1-128"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", true, 100, "b1"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b2", true, 90, "b2"),
-        ];
-        let carol_fresh_pq_stale_classical = vec![
-            founding_candidate(PQ_128, "p:c1", true, 100, "c1-128"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:c1", false, 10, "c1"),
-        ];
-        assert_eq!(
-            choose_founding_ciphersuite(&preferred, &[&bob_mixed, &carol_fresh_pq_stale_classical],),
-            DEFAULT_CIPHERSUITE_ID
-        );
-        assert_eq!(
-            select_packages_for_chosen_suite(bob_mixed, DEFAULT_CIPHERSUITE_ID).len(),
-            2
-        );
-        assert_eq!(
-            select_packages_for_chosen_suite(
-                carol_fresh_pq_stale_classical,
-                DEFAULT_CIPHERSUITE_ID,
-            )
-            .len(),
-            1
-        );
-
-        // Same-account mixed-freshness regression (codex Finding 1):
-        // Bob d1 has fresh PQ_128 + stale 0x0001, d2 has fresh 0x0001-only,
-        // and d3 has only a stale 0x0001 package. Pass 2 picks 0x0001 and must
-        // keep BOTH d1 (stale 0x0001) and d2 (fresh 0x0001), while still
-        // excluding stale-only d3 because fresh devices exist for Bob.
-        let bob_same_acct_mixed = vec![
-            founding_candidate(PQ_128, "p:b1", true, 110, "b1-128"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b2", true, 100, "b2"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b1", false, 20, "b1"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b3", false, 10, "b3"),
-        ];
-        assert_eq!(
-            choose_founding_ciphersuite(&preferred, &[&bob_same_acct_mixed]),
-            DEFAULT_CIPHERSUITE_ID
-        );
-        let kept_same_acct: Vec<String> =
-            select_packages_for_chosen_suite(bob_same_acct_mixed, DEFAULT_CIPHERSUITE_ID)
-                .into_iter()
-                .map(|pkg| pkg.key_package_id)
-                .collect();
-        assert_eq!(kept_same_acct, vec!["b2", "b1"]);
-
-        // Same-account disjoint-device regression (codex Finding 2):
-        // Bob d1 has PQ_128-only and d2 has 0x0001-only. No suite covers both
-        // devices; final selection for the fallback suite must return empty
-        // rather than silently omitting one of Bob's reachable devices.
-        let bob_disjoint_devices = vec![
-            founding_candidate(PQ_128, "p:b1", true, 100, "b1-128"),
-            founding_candidate(DEFAULT_CIPHERSUITE_ID, "p:b2", true, 90, "b2"),
-        ];
-        let disjoint_chosen = choose_founding_ciphersuite(&preferred, &[&bob_disjoint_devices]);
-        assert!(
-            select_packages_for_chosen_suite(bob_disjoint_devices, disjoint_chosen).is_empty(),
-            "must refuse partial same-account coverage instead of silently omitting a device"
-        );
-
         // Multi-account disjoint suites (PQ-only vs 0x0001-only) -> fallback picks 0x0001;
         // Erin succeeds under 0x0001 while Dave yields empty (IncompatibleKeyPackage).
         let dave_pq_only = vec![founding_candidate(PQ_128, "p:d1", true, 100, "d1-128")];
@@ -377,9 +311,9 @@ mod tests {
             choose_founding_ciphersuite(&preferred, &[&dave_pq_only, &erin_classical_only]),
             DEFAULT_CIPHERSUITE_ID
         );
-        assert!(select_packages_for_chosen_suite(dave_pq_only, DEFAULT_CIPHERSUITE_ID).is_empty());
+        assert!(select_packages_for_chosen_suite(&dave_pq_only, DEFAULT_CIPHERSUITE_ID).is_empty());
         assert_eq!(
-            select_packages_for_chosen_suite(erin_classical_only, DEFAULT_CIPHERSUITE_ID).len(),
+            select_packages_for_chosen_suite(&erin_classical_only, DEFAULT_CIPHERSUITE_ID).len(),
             1
         );
     }
@@ -460,19 +394,19 @@ mod tests {
             proof_candidate(DEFAULT_CIPHERSUITE_ID, "p:d1", 90, "d1-v2", true, false),
         ];
         let chosen_v2 = select_packages_for_chosen_suite_and_proof(
-            split_slots.clone(),
+            &split_slots,
             DEFAULT_CIPHERSUITE_ID,
             FoundingProofPreference::V2,
         );
         assert_eq!(chosen_v2.len(), 1);
-        assert_eq!(chosen_v2[0].key_package_id, "d1-v2");
+        assert_eq!(chosen_v2[0].fetched.key_package_id, "d1-v2");
         let chosen_v3 = select_packages_for_chosen_suite_and_proof(
-            split_slots,
+            &split_slots,
             DEFAULT_CIPHERSUITE_ID,
             FoundingProofPreference::V3,
         );
         assert_eq!(chosen_v3.len(), 1);
-        assert_eq!(chosen_v3[0].key_package_id, "d1-v3");
+        assert_eq!(chosen_v3[0].fetched.key_package_id, "d1-v3");
 
         // Disjoint V3-only vs V2-only accounts never select both under one proof set:
         // fallback prefers the coherent proof covering more accounts (or V3 on 1-vs-1).
@@ -510,13 +444,225 @@ mod tests {
             (DEFAULT_CIPHERSUITE_ID, FoundingProofPreference::V2)
         );
         assert!(
-            select_packages_for_chosen_suite_and_proof(erin_v3_only, suite_2v1, pref_2v1)
+            select_packages_for_chosen_suite_and_proof(&erin_v3_only, suite_2v1, pref_2v1)
                 .is_empty(),
             "V3-only account must be filtered out when V2 coherent subset is chosen"
         );
         assert_eq!(
-            select_packages_for_chosen_suite_and_proof(frank_v2_only, suite_2v1, pref_2v1).len(),
+            select_packages_for_chosen_suite_and_proof(&frank_v2_only, suite_2v1, pref_2v1).len(),
             1
+        );
+    }
+
+    /// foundation/key-packages.md, "Selection and lifecycle", step 3: the first
+    /// tier that any suite passes decides, and the chosen suite's own fresh
+    /// packages (or its single best stale one) are what each account joins with.
+    #[test]
+    fn founding_tiers_leave_out_devices_before_accounts() {
+        const PQ_128: u16 = 0x0020;
+        const PQ_192: u16 = 0x0021;
+        const CLASSICAL: u16 = DEFAULT_CIPHERSUITE_ID;
+        // (suite, device, fresh), best-ranked first, as the ranking yields them.
+        type Packages = &'static [(u16, &'static str, bool)];
+        // (name, each account's packages, chosen suite, each account's joined devices).
+        type Case = (
+            &'static str,
+            &'static [Packages],
+            u16,
+            &'static [&'static [&'static str]],
+        );
+        let cases: [Case; 9] = [
+            (
+                "full coverage wins over a preferred suite that leaves a device out",
+                &[&[
+                    (PQ_128, "d1", true),
+                    (CLASSICAL, "d1", true),
+                    (CLASSICAL, "d2", true),
+                ]],
+                CLASSICAL,
+                &[&["d1", "d2"]],
+            ),
+            (
+                "no suite covers both devices: the covered one still joins",
+                &[
+                    &[(PQ_128, "d1", true), (CLASSICAL, "d2", true)],
+                    &[(PQ_128, "c1", true), (CLASSICAL, "c1", true)],
+                ],
+                PQ_128,
+                &[&["d1"], &["c1"]],
+            ),
+            (
+                "the other account decides which device is covered",
+                &[
+                    &[(PQ_128, "d1", true), (CLASSICAL, "d2", true)],
+                    &[(CLASSICAL, "c1", true)],
+                ],
+                CLASSICAL,
+                &[&["d2"], &["c1"]],
+            ),
+            (
+                "fresh partial coverage wins over full coverage with a stale package",
+                &[&[
+                    (PQ_128, "d1", true),
+                    (CLASSICAL, "d2", true),
+                    (CLASSICAL, "d1", false),
+                ]],
+                PQ_128,
+                &[&["d1"]],
+            ),
+            (
+                "a stale package does not join beside the account's fresh one",
+                &[
+                    &[
+                        (PQ_128, "d1", true),
+                        (CLASSICAL, "d2", true),
+                        (CLASSICAL, "d1", false),
+                    ],
+                    &[(CLASSICAL, "c1", true)],
+                ],
+                CLASSICAL,
+                &[&["d2"], &["c1"]],
+            ),
+            (
+                "the stale fallback reaches a device that has nothing fresh",
+                &[
+                    &[
+                        (PQ_128, "d1", true),
+                        (CLASSICAL, "d2", false),
+                        (CLASSICAL, "d3", false),
+                    ],
+                    &[(CLASSICAL, "c1", true)],
+                ],
+                CLASSICAL,
+                &[&["d2"], &["c1"]],
+            ),
+            (
+                "the stale fallback takes the preferred suite that reaches every account",
+                &[
+                    &[
+                        (CLASSICAL, "d1", true),
+                        (CLASSICAL, "d2", true),
+                        (PQ_128, "d1", false),
+                    ],
+                    &[(PQ_128, "c1", true), (CLASSICAL, "c1", false)],
+                ],
+                PQ_128,
+                &[&["d1"], &["c1"]],
+            ),
+            (
+                "no common suite: the account left out is the only one not covered",
+                &[
+                    &[(PQ_128, "d1", true), (CLASSICAL, "d2", true)],
+                    &[(PQ_128, "c1", true)],
+                    &[(CLASSICAL, "e1", true)],
+                    &[(PQ_128, "f1", true)],
+                ],
+                PQ_128,
+                &[&["d1"], &["c1"], &[], &["f1"]],
+            ),
+            (
+                "selection runs again over the accounts that remain",
+                &[
+                    &[(PQ_192, "d1", true)],
+                    &[(PQ_128, "c1", true), (CLASSICAL, "c1", true)],
+                    &[(PQ_128, "e1", true), (CLASSICAL, "e1", true)],
+                ],
+                PQ_128,
+                &[&[], &["c1"], &["e1"]],
+            ),
+        ];
+        for (name, accounts, suite, joined) in cases {
+            let accounts: Vec<Vec<FoundingCandidate>> = accounts
+                .iter()
+                .map(|packages| {
+                    packages
+                        .iter()
+                        .map(|&(suite, device, fresh)| {
+                            founding_candidate(suite, device, fresh, 100, device)
+                        })
+                        .collect()
+                })
+                .collect();
+            let borrowed: Vec<&[FoundingCandidate]> = accounts.iter().map(Vec::as_slice).collect();
+            let chosen = choose_founding_ciphersuite(&[PQ_192, PQ_128, CLASSICAL], &borrowed);
+            assert_eq!(chosen, suite, "{name}");
+            let selected: Vec<Vec<&str>> = accounts
+                .iter()
+                .map(|candidates| {
+                    select_packages_for_chosen_suite(candidates, chosen)
+                        .into_iter()
+                        .map(|candidate| candidate.logical_device_key.as_str())
+                        .collect()
+                })
+                .collect();
+            assert_eq!(selected, joined, "{name}");
+        }
+    }
+
+    #[test]
+    fn founding_selection_keeps_the_best_ranked_devices_up_to_the_cap() {
+        let devices: Vec<String> = (0..=MAX_KEY_PACKAGES_PER_ACCOUNT)
+            .map(|index| format!("d{index}"))
+            .collect();
+        let candidates: Vec<FoundingCandidate> = devices
+            .iter()
+            .map(|device| founding_candidate(DEFAULT_CIPHERSUITE_ID, device, true, 100, device))
+            .collect();
+        let selected: Vec<&str> =
+            select_packages_for_chosen_suite(&candidates, DEFAULT_CIPHERSUITE_ID)
+                .into_iter()
+                .map(|candidate| candidate.logical_device_key.as_str())
+                .collect();
+        assert_eq!(selected, devices[..MAX_KEY_PACKAGES_PER_ACCOUNT]);
+    }
+
+    /// The suite's tier comes first; inside that suite the group requires one
+    /// proof set, v3 unless v2 keeps more fresh devices.
+    #[test]
+    fn partial_coverage_keeps_one_proof_set_and_its_devices() {
+        const PQ_128: u16 = 0x0020;
+        const CLASSICAL: u16 = DEFAULT_CIPHERSUITE_ID;
+        let package = |suite, device: &str, v2, v3| {
+            founding_candidate_with_proofs(suite, device, true, 100, device, v2, v3)
+        };
+        let choose = |accounts: &[&[FoundingCandidate]]| {
+            choose_founding_suite_and_proof(&[PQ_128, CLASSICAL], accounts, true)
+        };
+
+        let v2_keeps_more = [
+            package(PQ_128, "d1", true, true),
+            package(PQ_128, "d2", true, false),
+            package(CLASSICAL, "d3", true, true),
+        ];
+        let (suite, proof) = choose(&[&v2_keeps_more]);
+        assert_eq!((suite, proof), (PQ_128, FoundingProofPreference::V2));
+        let joined: Vec<&str> =
+            select_packages_for_chosen_suite_and_proof(&v2_keeps_more, suite, proof)
+                .into_iter()
+                .map(|candidate| candidate.logical_device_key.as_str())
+                .collect();
+        assert_eq!(joined, ["d1", "d2"]);
+        let v3_keeps_as_many = [
+            package(PQ_128, "d1", true, true),
+            package(CLASSICAL, "d3", true, true),
+        ];
+        assert_eq!(
+            choose(&[&v3_keeps_as_many]),
+            (PQ_128, FoundingProofPreference::V3)
+        );
+
+        // PQ_128 reaches both accounts, but only with different proof sets.
+        let bob = [
+            package(PQ_128, "d1", false, true),
+            package(CLASSICAL, "d2", true, false),
+        ];
+        let carol = [
+            package(PQ_128, "c1", true, false),
+            package(CLASSICAL, "c1", true, false),
+        ];
+        assert_eq!(
+            choose(&[&bob, &carol]),
+            (CLASSICAL, FoundingProofPreference::V2)
         );
     }
 
@@ -1170,8 +1316,8 @@ pub struct ResolvedMemberKeyPackages {
 }
 
 pub struct ResolvedFoundingMemberKeyPackages {
-    /// Selected ciphersuite id covering every selected logical device of
-    /// every resolved invitee account (falling back cleanly toward `0x0001`).
+    /// The one ciphersuite every package in `key_packages` uses. A device
+    /// without a usable package in it is left out of its account's packages.
     pub ciphersuite: u16,
     /// Each account's selected KeyPackages matching `ciphersuite`, best first,
     /// accounts in input order.
@@ -1200,8 +1346,9 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
 
     /// Resolve founding group invitees across `preferred_ciphersuites`
     /// (`foundation/key-packages.md#selection-and-lifecycle` step 3) in one
-    /// set lookup and select the highest-preference suite covering every
-    /// selected logical device across all resolved accounts.
+    /// set lookup. The chosen suite covers every selected logical device if one
+    /// can, otherwise every account. An account no common suite reaches is
+    /// not selected.
     pub async fn resolve_founding_member_key_packages(
         &self,
         member_refs: Vec<String>,
@@ -1491,11 +1638,15 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                         let LookupPayload::Founding(candidates) = selection.payload else {
                             unreachable!("founding lookup always returns founding candidates");
                         };
-                        let packages = select_packages_for_chosen_suite_and_proof(
-                            candidates,
-                            selected_ciphersuite,
-                            selected_proof,
-                        );
+                        let packages: Vec<FetchedKeyPackage> =
+                            select_packages_for_chosen_suite_and_proof(
+                                &candidates,
+                                selected_ciphersuite,
+                                selected_proof,
+                            )
+                            .into_iter()
+                            .map(|candidate| candidate.fetched.clone())
+                            .collect();
                         if packages.is_empty() {
                             return downgrade_unconfirmed_incompatibility(
                                 target,
@@ -2644,6 +2795,15 @@ fn candidate_matches_proof(candidate: &FoundingCandidate, proof: FoundingProofPr
     }
 }
 
+/// Choose the ciphersuite and account-proof set a founding group uses, by the
+/// tiers of the spec's foundation/key-packages.md, "Selection and lifecycle",
+/// step 3. The tiers rank suites; the proof set is chosen within the suite,
+/// because a group requires v3 only when every selected member carries it.
+///
+/// When no suite reaches every account, the accounts outside the largest group
+/// one suite and proof set reaches are left out, and selection runs again over
+/// the rest. [`select_packages_for_chosen_suite_and_proof`] then finds nothing
+/// for the accounts left out.
 fn choose_founding_suite_and_proof(
     preferred_ciphersuites: &[u16],
     accounts: &[&[FoundingCandidate]],
@@ -2657,91 +2817,75 @@ fn choose_founding_suite_and_proof(
     if accounts.is_empty() {
         return (preferred_ciphersuites[0], proof_order[0]);
     }
-    let account_targets: Vec<(BTreeSet<&str>, bool)> = accounts
-        .iter()
-        .map(|candidates| founding_account_device_targets(candidates))
-        .collect();
 
-    let covers = |candidates: &[FoundingCandidate],
-                  devices: &BTreeSet<&str>,
-                  suite,
-                  proof,
-                  fresh_only: bool| {
+    // Tier 1: every selected device of every account.
+    let covers_every_device = |candidates: &[FoundingCandidate], suite, proof| {
+        let (devices, has_fresh) = founding_account_device_targets(candidates);
         devices.iter().all(|&device| {
             candidates.iter().any(|candidate| {
                 candidate.ciphersuite == suite
                     && candidate_matches_proof(candidate, proof)
                     && candidate.logical_device_key == device
-                    && (!fresh_only || candidate.fresh)
+                    && (candidate.fresh || !has_fresh)
             })
         })
     };
-    // Pass 1: highest-preference (ciphersuite, proof_set) covering EVERY selected
-    // logical device with freshness parity (`!*has_fresh || candidate.fresh`) across all accounts.
-    // Pass 2: highest-preference (ciphersuite, proof_set) covering EVERY selected
-    // logical device across all accounts, allowing valid (stale) packages when an
-    // account's fresh package was in another suite or proof set.
+    for &suite in preferred_ciphersuites {
+        for &proof in proof_order {
+            if accounts
+                .iter()
+                .all(|candidates| covers_every_device(candidates, suite, proof))
+            {
+                return (suite, proof);
+            }
+        }
+    }
+
+    // How many fresh devices join, if every account joins.
+    let fresh_devices = |suite, proof, require_fresh: bool| {
+        accounts.iter().try_fold(0, |total, candidates| {
+            let selected = select_packages_for_chosen_suite_and_proof(candidates, suite, proof);
+            let fresh = selected.iter().filter(|candidate| candidate.fresh).count();
+            let qualifies = fresh > 0
+                || !selected.is_empty()
+                    && !(require_fresh && candidates.iter().any(|candidate| candidate.fresh));
+            qualifies.then_some(total + fresh)
+        })
+    };
+    // Tier 2: every account, with a fresh package if it has one in any suite.
+    // Tier 3: every account, with a stale package if the suite has no fresh one.
     for require_fresh in [true, false] {
         for &suite in preferred_ciphersuites {
-            for &proof in proof_order {
-                if accounts.iter().zip(&account_targets).all(
-                    |(candidates, (devices, has_fresh))| {
-                        covers(
-                            candidates,
-                            devices,
-                            suite,
-                            proof,
-                            require_fresh && *has_fresh,
-                        )
-                    },
-                ) {
-                    return (suite, proof);
-                }
+            let best = proof_order
+                .iter()
+                .filter_map(|&proof| Some((fresh_devices(suite, proof, require_fresh)?, proof)))
+                .reduce(|best, next| if next.0 > best.0 { next } else { best });
+            if let Some((_, proof)) = best {
+                return (suite, proof);
             }
         }
     }
 
-    // Fallback (no single (suite, proof) covers every selected logical device across all
-    // surviving accounts): default toward `0x0001` so compliant classical peers
-    // stay reachable while partial/atomic handlers surface incompatibility. When
-    // coherent proof selection is active, pick the `(suite, proof)` covering the
-    // largest coherent subset (ties broken by V3 > V2 and default-suite preference).
-    if require_coherent_proof {
-        let mut fallback_suites = Vec::with_capacity(preferred_ciphersuites.len());
-        if preferred_ciphersuites.contains(&DEFAULT_CIPHERSUITE_ID) {
-            fallback_suites.push(DEFAULT_CIPHERSUITE_ID);
-        }
-        for &suite_id in preferred_ciphersuites {
-            if !fallback_suites.contains(&suite_id) {
-                fallback_suites.push(suite_id);
-            }
-        }
-        let mut best: Option<(usize, u16, FoundingProofPreference)> = None;
-        for suite_id in fallback_suites {
-            for &proof in proof_order {
-                let covered_accounts = accounts
-                    .iter()
-                    .zip(&account_targets)
-                    .filter(|(candidates, (devices, _))| {
-                        !devices.is_empty() && covers(candidates, devices, suite_id, proof, false)
-                    })
-                    .count();
-                if best.is_none_or(|(best_count, _, _)| covered_accounts > best_count) {
-                    best = Some((covered_accounts, suite_id, proof));
-                }
-            }
-        }
-        if let Some((_, suite_id, proof)) = best {
-            return (suite_id, proof);
-        }
-    }
-
-    let fallback_suite = if preferred_ciphersuites.contains(&DEFAULT_CIPHERSUITE_ID) {
-        DEFAULT_CIPHERSUITE_ID
-    } else {
-        preferred_ciphersuites[0]
-    };
-    (fallback_suite, proof_order[0])
+    // `0x0001` wins ties, so that classical-only peers stay reachable.
+    let (default_suite, other_suites): (Vec<u16>, Vec<u16>) = preferred_ciphersuites
+        .iter()
+        .partition(|&&suite| suite == DEFAULT_CIPHERSUITE_ID);
+    let remaining = default_suite
+        .into_iter()
+        .chain(other_suites)
+        .flat_map(|suite| proof_order.iter().map(move |&proof| (suite, proof)))
+        .map(|(suite, proof)| {
+            accounts
+                .iter()
+                .copied()
+                .filter(|candidates| {
+                    !select_packages_for_chosen_suite_and_proof(candidates, suite, proof).is_empty()
+                })
+                .collect::<Vec<_>>()
+        })
+        .reduce(|best, next| if next.len() > best.len() { next } else { best })
+        .unwrap_or_default();
+    choose_founding_suite_and_proof(preferred_ciphersuites, &remaining, require_coherent_proof)
 }
 
 #[cfg(test)]
@@ -2754,9 +2898,9 @@ fn choose_founding_ciphersuite(
 
 #[cfg(test)]
 fn select_packages_for_chosen_suite(
-    candidates: Vec<FoundingCandidate>,
+    candidates: &[FoundingCandidate],
     selected_ciphersuite: u16,
-) -> Vec<FetchedKeyPackage> {
+) -> Vec<&FoundingCandidate> {
     select_packages_for_chosen_suite_and_proof(
         candidates,
         selected_ciphersuite,
@@ -2764,36 +2908,36 @@ fn select_packages_for_chosen_suite(
     )
 }
 
+/// The packages an account joins with once the suite and proof set are fixed:
+/// its fresh ones, one per device, or the best-ranked stale one if none is
+/// fresh. `candidates` come best-ranked first. A device without such a package
+/// is left out.
 fn select_packages_for_chosen_suite_and_proof(
-    candidates: Vec<FoundingCandidate>,
+    candidates: &[FoundingCandidate],
     selected_ciphersuite: u16,
     proof_pref: FoundingProofPreference,
-) -> Vec<FetchedKeyPackage> {
-    let target_devices: BTreeSet<String> = founding_account_device_targets(&candidates)
-        .0
-        .into_iter()
-        .map(str::to_owned)
+) -> Vec<&FoundingCandidate> {
+    let usable: Vec<_> = candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.ciphersuite == selected_ciphersuite
+                && candidate_matches_proof(candidate, proof_pref)
+        })
         .collect();
-    if target_devices.is_empty() {
-        return Vec::new();
-    }
+    let has_fresh = usable.iter().any(|candidate| candidate.fresh);
+    let device_cap = if has_fresh {
+        MAX_KEY_PACKAGES_PER_ACCOUNT
+    } else {
+        1
+    };
     let mut devices = BTreeSet::new();
-    let mut selected = Vec::new();
-    for candidate in candidates {
-        if candidate.ciphersuite != selected_ciphersuite
-            || !candidate_matches_proof(&candidate, proof_pref)
-            || !target_devices.contains(candidate.logical_device_key.as_str())
-        {
-            continue;
-        }
-        if devices.insert(candidate.logical_device_key) {
-            selected.push(candidate.fetched);
-        }
-    }
-    if devices.len() < target_devices.len() {
-        return Vec::new();
-    }
-    selected
+    usable
+        .into_iter()
+        .filter(|candidate| {
+            candidate.fresh == has_fresh && devices.insert(candidate.logical_device_key.as_str())
+        })
+        .take(device_cap)
+        .collect()
 }
 
 /// The relays a list names, compared as relays: an optional trailing slash
