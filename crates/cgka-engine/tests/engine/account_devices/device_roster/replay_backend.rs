@@ -2,9 +2,7 @@
 
 use super::*;
 use cgka_engine::{ConvergenceClock, openmls_projection::OpenMlsProjectionError};
-use cgka_traits::app_components::DeviceStatusV1;
 use cgka_traits::convergence_pass::{ConvergencePassPhase, ConvergencePassStep};
-use cgka_traits::group::DeviceRosterDepartureCause;
 use cgka_traits::{ConvergencePassStorage, EpochId, MessageState};
 use rusqlite::{Connection, types::Value};
 use std::collections::BTreeMap;
@@ -187,8 +185,11 @@ fn roster_departure_backend_read_failure_retains_public_apply_for_retry() {
     phone_storage.close().unwrap();
 }
 
+#[cfg(feature = "test-policy-overrides")]
 #[test]
 fn own_commit_checkpoint_replay_preserves_device_roster_departures() {
+    use cgka_traits::app_components::DeviceStatusV1;
+    use cgka_traits::group::DeviceRosterDepartureCause;
     let dir = tempfile::tempdir().unwrap();
     let phone_path = dir.path().join("phone-own-checkpoint.sqlite");
     let laptop_path = dir.path().join("laptop-own-checkpoint.sqlite");
@@ -256,6 +257,7 @@ fn own_commit_checkpoint_replay_preserves_device_roster_departures() {
         .unwrap()
         .clone();
     watch_moved.status = DeviceStatusV1::Moved;
+    phone.engine.write_moved_status_for_tests();
     let moved = send_commit(
         &mut phone,
         roster_update(

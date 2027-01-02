@@ -1506,6 +1506,5 @@ pub(super) fn supports_deferred_commit_publish(intent: &SendIntent) -> bool {
             | SendIntent::UnlinkDevice { .. }
             | SendIntent::RecordRemovedSlot { .. }
             | SendIntent::ImportDeviceGroupRejections { .. }
-            | SendIntent::MarkDeviceGroupMoved { .. }
     )
 }

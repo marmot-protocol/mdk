@@ -233,6 +233,7 @@ async fn a_paused_run_commits_nothing_to_the_device_group() {
     } = devices;
     let (phone_slot, laptop_slot) = (slot_of(&phone), slot_of(&laptop));
     let entries = roster(&phone, &group).devices;
+    phone.runtime.session().write_moved_status_for_tests();
     let moved = DeviceEntryV1 {
         status: DeviceStatusV1::Moved,
         ..entries[&laptop_slot].clone()

@@ -11,7 +11,7 @@ const CHILD_DIR_ENV: &str = "MDK_DEVICE_LINK_SIGKILL_DIR";
 const CHILD_TEST_NAME: &str = "tests::device_pairing::sigkill_recovery::device_link_sigkill_child";
 const RELAY_EVENTS_FILE: &str = "sigkill_relay_events.json";
 
-fn pairing_app_at(dir: &Path, relay: Arc<ScriptedPushRelayClient>) -> MarmotApp {
+pub(super) fn pairing_app_at(dir: &Path, relay: Arc<ScriptedPushRelayClient>) -> MarmotApp {
     MarmotApp::with_relay_and_config(
         dir,
         "wss://relay.example",

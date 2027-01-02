@@ -418,6 +418,9 @@ pub struct Engine<S: StorageProvider> {
     /// Production construction cannot set it.
     #[cfg(feature = "test-policy-overrides")]
     pub(crate) replay_probe_budget_override: Option<u64>,
+    /// Lets a test write the `moved` entries that older versions left.
+    #[cfg(feature = "test-policy-overrides")]
+    pub(crate) writes_moved_status: std::sync::atomic::AtomicBool,
     #[cfg(feature = "test-conformance-snapshot")]
     pub(crate) conformance_replay_probe_count: u64,
     pub(crate) convergence_clock: Arc<dyn ConvergenceClock>,
@@ -1032,6 +1035,8 @@ impl<S: StorageProvider> EngineBuilder<S> {
             admit_app_witnesses: self.admit_app_witnesses,
             #[cfg(feature = "test-policy-overrides")]
             replay_probe_budget_override: self.replay_probe_budget_override,
+            #[cfg(feature = "test-policy-overrides")]
+            writes_moved_status: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-conformance-snapshot")]
             conformance_replay_probe_count: 0,
             convergence_clock: self.convergence_clock,
@@ -1151,6 +1156,14 @@ impl<S: StorageProvider> Engine<S> {
     #[cfg(feature = "test-policy-overrides")]
     pub fn set_replay_probe_budget_for_tests(&mut self, limit: Option<u64>) {
         self.replay_probe_budget_override = limit;
+    }
+
+    /// From now on, send Commits that set a device's roster entry to `moved`,
+    /// as older versions did after a move.
+    #[cfg(feature = "test-policy-overrides")]
+    pub fn write_moved_status_for_tests(&self) {
+        self.writes_moved_status
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Exercise scheduling boundaries without changing the cumulative replay ceiling.

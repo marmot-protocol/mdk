@@ -2086,6 +2086,12 @@ impl AccountDeviceSession {
         Ok(self.engine.member_add_leaf_not_afters(group_id)?)
     }
 
+    /// See [`cgka_engine::engine::Engine::write_moved_status_for_tests`].
+    #[cfg(feature = "test-policy-overrides")]
+    pub fn write_moved_status_for_tests(&self) {
+        self.engine.write_moved_status_for_tests();
+    }
+
     /// See [`cgka_engine::engine::Engine::set_device_tag_group`].
     pub fn set_device_tag_group(&mut self, group_id: Option<GroupId>) -> SessionResult<()> {
         Ok(self.engine.set_device_tag_group(group_id)?)
@@ -5096,7 +5102,6 @@ fn send_intent_kind(intent: &SendIntent) -> &'static str {
         SendIntent::LinkDevice { .. } => "link_device",
         SendIntent::UnlinkDevice { .. } => "unlink_device",
         SendIntent::ImportDeviceGroupRejections { .. } => "import_device_group_rejections",
-        SendIntent::MarkDeviceGroupMoved { .. } => "mark_device_group_moved",
         SendIntent::RecordRemovedSlot { .. } => "record_removed_slot",
         SendIntent::Disband { .. } => "disband",
     }

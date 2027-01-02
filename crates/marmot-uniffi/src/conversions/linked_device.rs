@@ -9,7 +9,8 @@ pub enum LinkedDeviceStatusFfi {
     Inactive,
     /// It recorded that it is signing out.
     Leaving,
-    /// It moved to another device group; old cleanup keeps its chats.
+    /// It moved to another device group with an older version, which set this;
+    /// the cleanup keeps its chats.
     Moved,
 }
 

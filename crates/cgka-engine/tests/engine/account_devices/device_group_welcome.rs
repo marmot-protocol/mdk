@@ -468,7 +468,6 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
         .set_device_tag_group(Some(original.clone()))
         .unwrap();
     use super::device_roster::roster_of;
-    use super::send_intents::pending_proposals;
     super::device_tag::set_own_key(
         &mut moving,
         slot(2),
@@ -672,60 +671,9 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
     moving.engine.set_device_tag_group(Some(chosen())).unwrap();
     let expected_old = roster_of(&moving, &original).devices[&slot(2)].clone();
     assert_eq!(expected_old.rename_id, Some([0x72; 16]));
-    let pending_package = destination_creator.engine.fresh_key_package().unwrap();
-    super::send_intents::store_pending_add(&moving, &original, &pending_package);
-    assert_eq!(pending_proposals(&moving, &original), 1);
-    let intent = SendIntent::MarkDeviceGroupMoved {
-        group_id: original.clone(),
-        slot: slot(2),
-        expected: Box::new(expected_old.clone()),
-    };
-    let SendResult::GroupEvolution { pending, .. } = moving.engine.send(intent.clone()).unwrap()
-    else {
-        panic!("old status Commit");
-    };
-    let tag_bytes = |leaf: &LeafNode| {
-        leaf.extensions()
-            .app_data_dictionary()
-            .unwrap()
-            .dictionary()
-            .get(&cgka_traits::app_components::DEVICE_TAG_COMPONENT_ID)
-            .unwrap()
-            .to_vec()
-    };
-    let valid_old_tag = tag_bytes(load_group(&moving, &original).own_leaf_node().unwrap());
-    let staged_group = load_group(&moving, &original);
-    let staged = staged_group.pending_commit().unwrap();
-    assert_eq!(
-        tag_bytes(
-            staged
-                .update_path_leaf_node()
-                .unwrap_or_else(|| staged_group.own_leaf_node().unwrap())
-        ),
-        valid_old_tag,
-        "an already-valid original tag is preserved byte-for-byte"
-    );
-    assert_eq!(
-        staged.add_proposals().count(),
-        0,
-        "unrelated Add was not admitted"
-    );
-    assert_eq!(
-        staged.queued_proposals().count(),
-        1,
-        "only the inline status update"
-    );
-    assert_eq!(pending_proposals(&moving, &original), 1);
-    moving.engine.publish_failed(pending).unwrap();
-    assert_eq!(
-        pending_proposals(&moving, &original),
-        1,
-        "failed old status leaves pending work intact"
-    );
     // Real native work prepared after the trust cut can still use this held
     // old MLS copy. Queue it through the ordinary public outbox and drain,
-    // not fabricated rows or a pre-cut-queue claim. The first failed status
-    // above separately owns valid-tag byte preservation/proposal isolation.
+    // not fabricated rows or a pre-cut-queue claim.
     let heartbeat = cgka_traits::app_event::MarmotAppEvent::new(
         hex::encode(moving.engine.self_id().as_slice()),
         13,
@@ -837,26 +785,6 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
             .as_slice(),
         moving.engine.own_signature_key(),
         "the original own signer is unchanged"
-    );
-    let marked = send_commit(&mut moving, intent, &original);
-    assert_accepted(&mut original_creator, &marked, &original);
-    let mut expected_moved = expected_old;
-    expected_moved.status = cgka_traits::app_components::DeviceStatusV1::Moved;
-    let old_after = roster_of(&moving, &original);
-    assert_eq!(
-        old_after.devices[&slot(2)],
-        expected_moved,
-        "old status changes nothing else, including user marker/settings"
-    );
-    assert_eq!(load_group(&moving, &original).members().count(), 2);
-    assert_eq!(
-        own_leaf_claim(&moving, &original, &old_after),
-        DeviceTagClaim::Device(slot(2)),
-        "old status retains its old tag despite new global trust"
-    );
-    assert_eq!(
-        own_leaf_claim(&moving, &original, &destination_roster),
-        DeviceTagClaim::Unclaimed
     );
     drop(app);
     drop(moving);
