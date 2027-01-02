@@ -1271,6 +1271,7 @@ impl AppClient {
                 "could not send owed sibling Welcomes"
             );
         }
+        self.wake_custody_for_ended_blobs();
     }
 
     fn retire_ended_sibling_welcome_resends(
@@ -1497,6 +1498,12 @@ impl AppClient {
             let Some(welcome) = Self::sendable_sibling_welcome(&owed, &exchange, &excluded) else {
                 continue;
             };
+            // Sending the ones before it took a while, and its ratchet tree's
+            // period starts now.
+            let now = Timestamp(self.wall_now_seconds());
+            let Some(owed) = self.runtime.owed_sibling_delivery(&owed.id, now)? else {
+                continue;
+            };
             let mut event = self.device_group_event(
                 KIND_SIBLING_WELCOME,
                 base64::engine::general_purpose::STANDARD.encode(&owed.content),
@@ -1523,7 +1530,7 @@ impl AppClient {
             // together, before any external effect. A backward clock holds a
             // new generation; an unexposed retry may reuse its reservation.
             let carried = self.runtime.reserve_sibling_welcome_carrier(
-                &owed.id,
+                &owed,
                 &exchange.group_id,
                 &welcome.to,
                 &carrier,
@@ -1532,6 +1539,7 @@ impl AppClient {
             if !carried {
                 continue;
             }
+            self.note_ratchet_tree_custody_changed();
             self.sibling_welcome_carriers.insert(carrier.clone());
             // A 461 whose send failed, or whose outcome is unknown after an
             // error, leaves the Welcome owed again: a second 461 for it

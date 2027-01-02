@@ -4104,7 +4104,6 @@ impl<S: StorageProvider> Engine<S> {
                         None,
                         MessageState::Failed,
                         self.wall_clock.now(),
-                        self.ratchet_tree_custody_policy.retention_secs,
                     )?;
                     let tx_provider = crate::provider::EngineOpenMlsProvider::<S>::new(
                         &self.crypto,
@@ -4559,7 +4558,6 @@ impl<S: StorageProvider> Engine<S> {
         now: cgka_traits::Timestamp,
     ) -> Result<(), GroupHydrationQuarantineReason> {
         use GroupHydrationQuarantineReason::PendingCommitRecoveryFailed;
-        let retention_secs = self.ratchet_tree_custody_policy.retention_secs;
         self.storage
             .with_transaction(|storage| {
                 crate::message_processor::transition_staged_invite_welcomes(
@@ -4569,7 +4567,6 @@ impl<S: StorageProvider> Engine<S> {
                     Some(commit_message_id),
                     MessageState::Failed,
                     now,
-                    retention_secs,
                 )?;
                 crate::ratchet_tree_custody::condemn_blob_for_commit(
                     storage,

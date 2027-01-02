@@ -365,7 +365,6 @@ impl<S: StorageProvider> Engine<S> {
                             Some(origin_commit_id),
                             MessageState::Sent,
                             self.wall_clock.now(),
-                            self.ratchet_tree_custody_policy.retention_secs,
                         )?;
                     }
                     // Capture the leaving pre-commit epoch anchor inside this
@@ -824,7 +823,6 @@ impl<S: StorageProvider> Engine<S> {
                             origin_commit_id.as_ref(),
                             MessageState::Failed,
                             self.wall_clock.now(),
-                            self.ratchet_tree_custody_policy.retention_secs,
                         )?;
                     } else if kind == crate::epoch_manager::PendingKind::CreateGroup
                         && rolled_back_fanout.is_none()

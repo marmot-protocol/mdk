@@ -3202,17 +3202,11 @@ mod pq {
     ) -> (TransportMessage, cgka_traits::ingest::PeeledMessage) {
         // Bind as a session does, releasing any external tree blob the
         // Welcome's row waits on.
-        let releases: Vec<([u8; 32], u64, u64)> = creator
-            .ratchet_tree_custody()
-            .list_outbound_blob_metadata(None, None)
-            .unwrap()
-            .into_iter()
-            .filter(|blob| {
-                blob.state
-                    != cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState::Condemned
-            })
-            .map(|blob| (blob.blob_sha256, created_at.0, created_at.0 + 86_400))
-            .collect();
+        let releases = [(
+            outbound.local_id.clone(),
+            created_at.0,
+            created_at.0 + 86_400,
+        )];
         let bound = cgka_traits::engine::SealedWelcome {
             local_id: outbound.local_id.clone(),
             rewrap_material: None,

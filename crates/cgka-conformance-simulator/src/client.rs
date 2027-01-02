@@ -50,7 +50,7 @@ use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use cgka_traits::{ConvergenceCutoffCause, ConvergencePassPhase, DurableConvergencePass};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -3367,15 +3367,12 @@ impl HarnessClient {
     ) -> Result<Vec<TransportMessage>, EngineError> {
         use cgka_traits::maintenance::WallClock as _;
         let now = cgka_traits::SystemWallClock.now().0;
-        let blobs = self
+        let releases = self
             .engine()
             .unsealed_owed_welcomes_with_refs_for_group(&phase2.new_group_id)?
             .into_iter()
-            .filter_map(|(_, pending)| pending.map(|pending| pending.blob_sha256))
-            .collect::<BTreeSet<_>>();
-        let releases = blobs
-            .into_iter()
-            .map(|blob| (blob, now, now.saturating_add(86_400)))
+            .filter(|(_, pending)| pending.is_some())
+            .map(|(welcome, _)| (welcome.local_id, now, now.saturating_add(86_400)))
             .collect::<Vec<_>>();
         let sealer = self.sealer();
         let mut sealed = Vec::with_capacity(phase2.welcomes.len());

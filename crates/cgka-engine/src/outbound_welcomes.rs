@@ -208,14 +208,14 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Replace unsealed Welcome rows with their sealed messages, writing
-    /// `fanout` and transitioning any external ratchet-tree custody records to
-    /// `Released` / `Active` (`available_until` set at release time, `R8`) in
-    /// the same transaction so the final deadline-bearing wrapper and custody
+    /// `fanout` and releasing each external-tree delivery in `sealed`, and no
+    /// other, in the same transaction. `releases` names, by its `local_id`,
+    /// when each was sealed and the deadline its reference carries (`R8`), so the final deadline-bearing wrapper and custody
     /// deadline are durable before the first Welcome publish attempt.
     pub fn bind_sealed_ratchet_tree_welcomes(
         &mut self,
         sealed: &[SealedWelcome],
-        releases: &[([u8; 32], u64, u64)],
+        releases: &[(MessageId, u64, u64)],
         fanout: Option<&OutboundFanout>,
     ) -> Result<(), EngineError> {
         let mut transport_ids = HashSet::with_capacity(sealed.len());
@@ -267,12 +267,26 @@ impl<S: StorageProvider> Engine<S> {
                 let ratchet_tree_blob_sha256 = ratchet_tree_pending
                     .as_ref()
                     .map(|pending| pending.blob_sha256);
-                if let Some(blob_sha256) = ratchet_tree_blob_sha256
-                    && !releases.iter().any(|(sha, _, _)| *sha == blob_sha256)
-                {
-                    return Err(EngineError::Backend(
-                        "external ratchet_tree Welcome cannot bind without its blob release".into(),
-                    ));
+                if let Some(blob_sha256) = ratchet_tree_blob_sha256 {
+                    let Some(&(_, released_at, available_until)) =
+                        releases.iter().find(|(id, _, _)| *id == entry.local_id)
+                    else {
+                        return Err(EngineError::Backend(
+                            "external ratchet_tree Welcome cannot bind without its release".into(),
+                        ));
+                    };
+                    // A custody row is keyed as its Add keyed it: by the
+                    // KeyPackage's event, else by its reference.
+                    let key_package = key_package_event_id
+                        .clone()
+                        .or_else(|| key_package_ref.clone().map(MessageId::new))
+                        .ok_or(EngineError::InvalidWelcome)?;
+                    storage.release_ratchet_tree_delivery(
+                        &blob_sha256,
+                        &key_package,
+                        released_at,
+                        available_until,
+                    )?;
                 }
                 let message = entry.message.clone();
                 let sealed_payload = match &origin {
@@ -323,9 +337,6 @@ impl<S: StorageProvider> Engine<S> {
                 })?;
                 storage.delete_message(&entry.local_id)?;
                 bound.push((record, origin));
-            }
-            for &(ref blob_sha256, released_at, available_until) in releases {
-                storage.release_ratchet_tree_blob(blob_sha256, released_at, available_until)?;
             }
             if let Some(fanout) = fanout {
                 storage.put_outbound_fanout(fanout)?;
@@ -722,6 +733,9 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
+    /// Whether the tree that `payload` needs is gone, or its deadline passed.
+    /// An unsealed Welcome has no deadline yet: the blob's is another
+    /// delivery's, and this one gets its own when it is released.
     fn ratchet_tree_blob_unavailable(
         &self,
         payload: Option<&StoredMessagePayload>,
@@ -734,23 +748,22 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(true);
         };
         Ok(blob.state == OutboundRatchetTreeBlobState::Condemned
-            || blob.available_until.is_some_and(|until| now.0 >= until))
+            || (payload.is_some_and(|payload| payload.welcome_ratchet_tree_pending().is_none())
+                && blob.available_until.is_some_and(|until| now.0 >= until)))
     }
 
-    fn maybe_condemn_unreferenced_blob_for_welcome_in(
+    /// After a Welcome was withdrawn, condemn its blob unless another delivery
+    /// still needs it, also before the released ones' deadline.
+    fn condemn_withdrawn_welcome_blob_in(
         storage: &S,
         group_id: &GroupId,
         blob_sha256: [u8; 32],
-        withdrawn: bool,
         now: u64,
     ) -> Result<(), EngineError> {
         let Some(blob) = storage.get_outbound_ratchet_tree_blob(&blob_sha256)? else {
             return Ok(());
         };
         if blob.state == OutboundRatchetTreeBlobState::Condemned {
-            return Ok(());
-        }
-        if !withdrawn && blob.state == OutboundRatchetTreeBlobState::Released {
             return Ok(());
         }
         for record in storage.list_openmls_messages_in_states(
@@ -783,12 +796,7 @@ impl<S: StorageProvider> Engine<S> {
                 _ => {}
             }
         }
-        let reason = if withdrawn {
-            "welcome_withdrawn"
-        } else {
-            "welcome_failed_unreleased"
-        };
-        storage.condemn_ratchet_tree_blob(&blob_sha256, reason, true, now)?;
+        storage.condemn_ratchet_tree_blob(&blob_sha256, "welcome_withdrawn", true, now)?;
         Ok(())
     }
 
@@ -1122,11 +1130,10 @@ impl<S: StorageProvider> Engine<S> {
                     .with_transaction(|storage| -> Result<(), EngineError> {
                         storage.update_message_state(id, MessageState::Failed)?;
                         if let Some(sha) = blob_sha256 {
-                            Self::maybe_condemn_unreferenced_blob_for_welcome_in(
+                            Self::condemn_withdrawn_welcome_blob_in(
                                 storage,
                                 &record.group_id,
                                 sha,
-                                true,
                                 now,
                             )?;
                         }
@@ -1222,11 +1229,10 @@ impl<S: StorageProvider> Engine<S> {
             .with_transaction(|storage| -> Result<(), EngineError> {
                 storage.put_message(&record)?;
                 if let Some(sha) = blob_sha256 {
-                    Self::maybe_condemn_unreferenced_blob_for_welcome_in(
+                    crate::ratchet_tree_custody::settle_blob(
                         storage,
                         &record.group_id,
-                        sha,
-                        false,
+                        &sha,
                         now.0,
                     )?;
                 }

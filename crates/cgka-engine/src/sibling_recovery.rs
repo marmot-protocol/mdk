@@ -19,6 +19,7 @@ use crate::own_account_devices::{
     OwedSiblingWelcome, SiblingWelcomeOriginState, SiblingWelcomeResendOutcome,
 };
 use crate::private_key_packages::private_storage;
+use crate::ratchet_tree_custody::{UNRELEASED, accept_handoff};
 use crate::reinit::{decode_base64_standard, encode_base64_standard};
 use cgka_traits::app_components::{
     ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, DeviceRosterV1,
@@ -29,7 +30,9 @@ use cgka_traits::error::EngineError;
 use cgka_traits::group::{Group, ProtocolProfile};
 use cgka_traits::group_recovery::MAX_GROUP_RECOVERY_SIGNATURE_BYTES;
 use cgka_traits::ingest::{PeeledContent, PeeledMessage};
-use cgka_traits::message::{MessageState, SiblingWelcomeOrigin, StoredMessagePayload};
+use cgka_traits::message::{
+    MessageRecord, MessageState, SiblingWelcomeOrigin, StoredMessagePayload,
+};
 use cgka_traits::ratchet_tree_reference::{
     OutboundRatchetTreeMode, RatchetTreeLocator, RatchetTreeReference,
 };
@@ -626,6 +629,34 @@ fn validate_group_id(group_id: &GroupId) -> Result<String, EngineError> {
         ));
     }
     Ok(hex::encode(bytes))
+}
+
+/// The ratchet tree that the encoded `recovery_welcome` names.
+pub(crate) fn recovery_welcome_tree(recovery_welcome: &[u8]) -> Option<RatchetTreeReference> {
+    let json = std::str::from_utf8(recovery_welcome).ok()?;
+    match SiblingRecoveryMessage::decode(json).ok()? {
+        SiblingRecoveryMessage::RecoveryWelcome(rw) => rw.ratchet_tree,
+        _ => None,
+    }
+}
+
+/// `recovery_welcome` as it leaves if it is released with its tree available
+/// until `available_until`. One that was released already, or names no tree,
+/// is returned unchanged.
+fn with_release_deadline(
+    recovery_welcome: Vec<u8>,
+    available_until: u64,
+) -> Result<Vec<u8>, EngineError> {
+    if let Ok(json) = std::str::from_utf8(&recovery_welcome)
+        && let Ok(mut decoded) = SiblingRecoveryMessage::decode(json)
+        && let SiblingRecoveryMessage::RecoveryWelcome(rw) = &mut decoded
+        && let Some(tree) = &mut rw.ratchet_tree
+        && tree.available_until == UNRELEASED
+    {
+        tree.available_until = available_until;
+        return Ok(decoded.encode()?.into_bytes());
+    }
+    Ok(recovery_welcome)
 }
 
 fn validate_json_int(value: u64, field: &str) -> Result<u64, EngineError> {
@@ -1608,33 +1639,14 @@ impl<S: StorageProvider> Engine<S> {
         Ok(false)
     }
 
-    fn condemn_recovery_welcome_blob_if_present(
-        &self,
-        group_id: &GroupId,
-        origin: &SiblingWelcomeOrigin,
-        reason: &str,
-        now: Timestamp,
-    ) -> Result<(), EngineError> {
-        if let SiblingWelcomeOrigin::ConfirmedCommit(commit_id) = origin {
-            crate::ratchet_tree_custody::condemn_blob_for_commit(
-                self.storage.as_ref(),
-                group_id,
-                commit_id,
-                reason,
-                true,
-                now.0,
-            )?;
-        }
-        Ok(())
-    }
-
     /// Confirmed `kind 479` sibling recovery Welcomes owed for delivery over
-    /// the trusted device group at `now` (`content` is the ready-to-send UTF-8
-    /// `kind 479` JSON bytes, including any released external ratchet-tree
-    /// reference). Survives coordinator restart, suspends while the Commit is
-    /// `ConvergenceDeferred` (retaining prepared Welcome and blob), resumes if
-    /// reselected before `Lifetime.not_after` / `available_until`, and retires
-    /// (condemning any uploaded blob) on expiry or terminal invalidation.
+    /// the trusted device group at `now`. `content` is the ready-to-send UTF-8
+    /// `kind 479` JSON. One that was not released yet names the deadline its
+    /// ratchet tree gets if this content is reserved
+    /// ([`Self::carry_sibling_recovery_welcome`]); a released one keeps its own.
+    /// One whose Commit is `ConvergenceDeferred` waits, with its tree kept.
+    /// One that can no longer be delivered is retired, which ends the custody
+    /// of its tree if nothing else keeps it.
     pub fn owed_sibling_recovery_welcomes(
         &self,
         now: Timestamp,
@@ -1647,55 +1659,54 @@ impl<S: StorageProvider> Engine<S> {
                 EpochId(0),
                 OpenMlsContentFilter::NoOpenMlsMessage,
             )? {
-                let Ok(StoredMessagePayload::OutboundSiblingRecoveryWelcome {
-                    recovery_welcome,
-                    deliver_until,
-                    carrier,
-                    origin,
-                    ..
-                }) = StoredMessagePayload::decode(&record.payload)
-                else {
-                    continue;
-                };
-                // Cleanly retire any pre-#574 stored outbound recovery welcome.
-                let decodable_v1 = std::str::from_utf8(&recovery_welcome)
-                    .ok()
-                    .and_then(|s| SiblingRecoveryMessage::decode(s).ok())
-                    .is_some_and(|m| matches!(m, SiblingRecoveryMessage::RecoveryWelcome(_)));
-                if !decodable_v1
-                    || self.sibling_recovery_welcome_expired(&recovery_welcome, deliver_until, now)
-                {
-                    self.condemn_recovery_welcome_blob_if_present(
-                        &record.group_id,
-                        &origin,
-                        "kp_expired_before_release",
-                        now,
-                    )?;
-                    self.update_stored_message_state(&record.id, MessageState::Failed)?;
-                    continue;
-                }
-                match self.check_sibling_welcome_origin(&record, &origin, true)? {
-                    SiblingWelcomeOriginState::Ready => {
-                        owed.push(OwedSiblingWelcome {
-                            id: record.id,
-                            group_id: record.group_id,
-                            content: recovery_welcome,
-                            carrier,
-                        });
-                    }
-                    SiblingWelcomeOriginState::Held => {}
-                    SiblingWelcomeOriginState::Withdrawn => {
-                        self.condemn_recovery_welcome_blob_if_present(
-                            &record.group_id,
-                            &origin,
-                            "commit_terminally_invalidated",
-                            now,
-                        )?;
-                    }
+                if let Ok(payload) = StoredMessagePayload::decode(&record.payload) {
+                    owed.extend(self.owed_sibling_recovery_welcome(record, payload, now)?);
                 }
             }
         }
         Ok(owed)
+    }
+
+    /// The recovery Welcome stored as `payload` in `record`, if it may be
+    /// delivered at `now`. One that can no longer be delivered is retired.
+    pub(crate) fn owed_sibling_recovery_welcome(
+        &self,
+        record: MessageRecord,
+        payload: StoredMessagePayload,
+        now: Timestamp,
+    ) -> Result<Option<OwedSiblingWelcome>, EngineError> {
+        let StoredMessagePayload::OutboundSiblingRecoveryWelcome {
+            recovery_welcome,
+            deliver_until,
+            carrier,
+            origin,
+            ..
+        } = payload
+        else {
+            return Ok(None);
+        };
+        // Cleanly retire any pre-#574 stored outbound recovery welcome.
+        let decodable_v1 = std::str::from_utf8(&recovery_welcome)
+            .ok()
+            .and_then(|s| SiblingRecoveryMessage::decode(s).ok())
+            .is_some_and(|m| matches!(m, SiblingRecoveryMessage::RecoveryWelcome(_)));
+        if !decodable_v1
+            || self.sibling_recovery_welcome_expired(&recovery_welcome, deliver_until, now)
+        {
+            self.end_sibling_delivery(&record)?;
+            return Ok(None);
+        }
+        if self.check_sibling_welcome_origin(&record, &origin, true)?
+            != SiblingWelcomeOriginState::Ready
+        {
+            return Ok(None);
+        }
+        Ok(Some(OwedSiblingWelcome {
+            id: record.id,
+            group_id: record.group_id,
+            content: with_release_deadline(recovery_welcome, self.release_deadline(now))?,
+            carrier,
+        }))
     }
 
     /// Carried `kind 479` sibling recovery Welcomes matching any of `carriers`,
@@ -1785,13 +1796,7 @@ impl<S: StorageProvider> Engine<S> {
         };
         let target = rw.to;
         let Some(entry) = roster.devices.get(&target) else {
-            self.condemn_recovery_welcome_blob_if_present(
-                &record.group_id,
-                &origin,
-                "recipient_slot_gone",
-                now,
-            )?;
-            self.update_stored_message_state(id, MessageState::Failed)?;
+            self.end_sibling_delivery(&record)?;
             return Ok(SiblingWelcomeResendOutcome::Complete);
         };
         if matches!(
@@ -1836,8 +1841,7 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Whether retained heartbeat-resend metadata for `kind 479`
     /// `recovery_welcome` `id` has ended (expiry, terminal Commit invalidation,
-    /// or terminal/discarded chat). Condemns any associated blob on expiry or
-    /// terminal invalidation.
+    /// or terminal/discarded chat).
     pub fn sibling_recovery_welcome_resend_has_ended(
         &self,
         id: &MessageId,
@@ -1861,37 +1865,22 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(true);
         }
         if self.sibling_recovery_welcome_expired(&recovery_welcome, deliver_until, now) {
-            self.condemn_recovery_welcome_blob_if_present(
-                &record.group_id,
-                &origin,
-                "kp_expired_before_release",
-                now,
-            )?;
-            self.update_stored_message_state(id, MessageState::Failed)?;
+            self.end_sibling_delivery(&record)?;
             return Ok(true);
         }
-        if self.check_sibling_welcome_origin(&record, &origin, true)?
-            == SiblingWelcomeOriginState::Withdrawn
-        {
-            self.condemn_recovery_welcome_blob_if_present(
-                &record.group_id,
-                &origin,
-                "commit_terminally_invalidated",
-                now,
-            )?;
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(self.check_sibling_welcome_origin(&record, &origin, true)?
+            == SiblingWelcomeOriginState::Withdrawn)
     }
 
-    /// Record `carrier` (the device-group event id) before publishing a `kind 479`
-    /// `recovery_welcome` row. Returns `false` if already carried, expired, or settled.
+    /// Record `carrier` (the device-group event id) before publishing the `kind 479`
+    /// `recovery_welcome` `owed`, releasing it as [`Self::carry_sibling_welcome`] does.
+    /// Returns `false` if not owed with this content, already carried, expired, or settled.
     pub fn carry_sibling_recovery_welcome(
         &self,
-        id: &MessageId,
+        owed: &OwedSiblingWelcome,
         carrier: &[u8],
     ) -> Result<bool, EngineError> {
-        self.update_owed_sibling_recovery_welcome(id, true, |current, _| {
+        self.update_owed_sibling_recovery_welcome(&owed.id, Some(&owed.content), |current, _| {
             if current.is_some() {
                 return false;
             }
@@ -1907,7 +1896,7 @@ impl<S: StorageProvider> Engine<S> {
         id: &MessageId,
         carrier: &[u8],
     ) -> Result<bool, EngineError> {
-        self.update_owed_sibling_recovery_welcome(id, false, |current, state| {
+        self.update_owed_sibling_recovery_welcome(id, None, |current, state| {
             let carried = current.as_deref() == Some(carrier);
             if carried {
                 *state = MessageState::Processed;
@@ -1923,7 +1912,7 @@ impl<S: StorageProvider> Engine<S> {
         id: &MessageId,
         carrier: &[u8],
     ) -> Result<bool, EngineError> {
-        self.update_owed_sibling_recovery_welcome(id, false, |current, _| {
+        self.update_owed_sibling_recovery_welcome(id, None, |current, _| {
             let carried = current.as_deref() == Some(carrier);
             if carried {
                 *current = None;
@@ -1935,7 +1924,7 @@ impl<S: StorageProvider> Engine<S> {
     fn update_owed_sibling_recovery_welcome(
         &self,
         id: &MessageId,
-        new_handoff: bool,
+        handoff: Option<&[u8]>,
         update: impl FnOnce(&mut Option<Vec<u8>>, &mut MessageState) -> bool,
     ) -> Result<bool, EngineError> {
         let mut record = match self.storage.get_message(id) {
@@ -1948,7 +1937,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(false);
         }
         let Ok(StoredMessagePayload::OutboundSiblingRecoveryWelcome {
-            recovery_welcome,
+            mut recovery_welcome,
             key_package_ref,
             deliver_until,
             mut carrier,
@@ -1957,37 +1946,35 @@ impl<S: StorageProvider> Engine<S> {
         else {
             return Ok(false);
         };
-        if new_handoff
-            && self.sibling_recovery_welcome_expired(
-                &recovery_welcome,
-                deliver_until,
-                self.wall_clock.now(),
-            )
+        let now = self.wall_clock.now();
+        if handoff.is_some()
+            && self.sibling_recovery_welcome_expired(&recovery_welcome, deliver_until, now)
         {
-            self.condemn_recovery_welcome_blob_if_present(
-                &record.group_id,
-                &origin,
-                "kp_expired_before_release",
-                self.wall_clock.now(),
-            )?;
-            self.update_stored_message_state(id, MessageState::Failed)?;
+            self.end_sibling_delivery(&record)?;
             return Ok(false);
         }
         match self.check_sibling_welcome_origin(&record, &origin, true)? {
-            SiblingWelcomeOriginState::Withdrawn => {
-                self.condemn_recovery_welcome_blob_if_present(
-                    &record.group_id,
-                    &origin,
-                    "commit_terminally_invalidated",
-                    self.wall_clock.now(),
-                )?;
-                return Ok(false);
-            }
-            SiblingWelcomeOriginState::Held if new_handoff => return Ok(false),
+            SiblingWelcomeOriginState::Withdrawn => return Ok(false),
+            SiblingWelcomeOriginState::Held if handoff.is_some() => return Ok(false),
             _ => {}
         }
         if !update(&mut carrier, &mut record.state) {
             return Ok(false);
+        }
+        let mut released = None;
+        if let Some(content) = handoff {
+            let Some(tree) = accept_handoff(
+                &recovery_welcome,
+                content,
+                self.release_deadline(now),
+                recovery_welcome_tree,
+                with_release_deadline,
+            )?
+            else {
+                return Ok(false);
+            };
+            recovery_welcome = content.to_vec();
+            released = tree.map(|tree| (MessageId::new(key_package_ref.clone()), tree));
         }
         record.payload = StoredMessagePayload::outbound_sibling_recovery_welcome(
             recovery_welcome,
@@ -1998,7 +1985,7 @@ impl<S: StorageProvider> Engine<S> {
         )
         .encode()
         .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
-        self.storage.put_message(&record)?;
+        self.store_sibling_delivery(&record, released.as_ref(), now)?;
         if record.state != previous {
             self.audit_group(
                 &record.group_id,
@@ -2021,11 +2008,7 @@ impl<S: StorageProvider> Engine<S> {
         now: Timestamp,
     ) -> bool {
         self.sibling_welcome_delivery_expired(deliver_until, now, || {
-            let json = std::str::from_utf8(recovery_welcome).ok()?;
-            match SiblingRecoveryMessage::decode(json).ok()? {
-                SiblingRecoveryMessage::RecoveryWelcome(rw) => rw.ratchet_tree,
-                _ => None,
-            }
+            recovery_welcome_tree(recovery_welcome)
         })
     }
 

@@ -657,7 +657,7 @@ fn take_owed_sibling_welcome(client: &AppClient) -> SiblingWelcome {
     assert!(
         client
             .runtime
-            .carry_sibling_welcome(&owed.id, &carrier)
+            .carry_sibling_welcome(&owed, &carrier)
             .unwrap()
     );
     assert!(
@@ -1486,7 +1486,7 @@ async fn a_sibling_welcome_whose_461_reached_no_one_is_sent_again() {
             .laptop
             .runtime
             .reserve_sibling_welcome_carrier(
-                &pending.id,
+                &pending,
                 &group,
                 &slot_of(&devices.phone),
                 &reserved,
@@ -1569,7 +1569,7 @@ async fn a_sibling_welcome_owed_across_a_restart_is_sent_once() {
         devices
             .laptop
             .runtime
-            .carry_sibling_welcome(&carried.id, &[0xfe; 32])
+            .carry_sibling_welcome(&carried, &[0xfe; 32])
             .unwrap()
     );
 
@@ -1600,7 +1600,7 @@ async fn a_sibling_welcome_in_flight_is_not_sent_again() {
         devices
             .laptop
             .runtime
-            .carry_sibling_welcome(&carried.id, &[0xfe; 32])
+            .carry_sibling_welcome(carried, &[0xfe; 32])
             .unwrap()
     );
     devices
@@ -1651,7 +1651,7 @@ async fn carried_sibling_welcome_outcomes_settle_while_the_chat_is_held() {
             devices
                 .laptop
                 .runtime
-                .carry_sibling_welcome(&welcome.id, &carrier)
+                .carry_sibling_welcome(&welcome, &carrier)
                 .unwrap()
         );
         devices
@@ -1671,7 +1671,7 @@ async fn carried_sibling_welcome_outcomes_settle_while_the_chat_is_held() {
             panic!("expected a pending Commit");
         };
         pending.push(token);
-        rows.push((welcome.id, carrier));
+        rows.push((welcome, carrier));
     }
     assert!(owed(&devices.laptop).is_empty());
     let effects = marmot_session::AccountDeviceEffects {
@@ -1698,10 +1698,10 @@ async fn carried_sibling_welcome_outcomes_settle_while_the_chat_is_held() {
         .unwrap();
     let storage = group_storage(&devices.laptop);
     assert_eq!(
-        storage.get_message(&rows[0].0).unwrap().state,
+        storage.get_message(&rows[0].0.id).unwrap().state,
         MessageState::Processed
     );
-    let failed = storage.get_message(&rows[1].0).unwrap();
+    let failed = storage.get_message(&rows[1].0.id).unwrap();
     assert_eq!(failed.state, MessageState::Sent);
     assert!(matches!(
         StoredMessagePayload::decode(&failed.payload).unwrap(),
@@ -1728,7 +1728,7 @@ async fn carried_sibling_welcome_outcomes_settle_while_the_chat_is_held() {
     let reserved: bool = account_database(&devices.laptop_app)
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sibling_welcome_resends WHERE welcome_id = ?1)",
-            rusqlite::params![rows[1].0.as_slice()],
+            rusqlite::params![rows[1].0.id.as_slice()],
             |row| row.get(0),
         )
         .unwrap();
@@ -1754,7 +1754,7 @@ async fn carried_sibling_welcome_outcomes_settle_while_the_chat_is_held() {
         devices
             .laptop
             .sibling_welcome_retry_at
-            .contains_key(&rows[1].0),
+            .contains_key(&rows[1].0.id),
         "delayed refusal must record retry backoff for the refused Welcome"
     );
     devices.laptop.send_owed_sibling_welcomes(&[]).await;
@@ -1762,7 +1762,7 @@ async fn carried_sibling_welcome_outcomes_settle_while_the_chat_is_held() {
     devices
         .laptop
         .sibling_welcome_retry_at
-        .insert(rows[1].0.clone(), (1, 0));
+        .insert(rows[1].0.id.clone(), (1, 0));
     devices.laptop.send_owed_sibling_welcomes(&[]).await;
     assert_eq!(group_messages_since(&devices.relay, before), 1);
     devices.laptop.send_owed_sibling_welcomes(&[]).await;
@@ -1791,7 +1791,7 @@ async fn an_unrelated_sibling_welcome_does_not_block_a_heartbeat_projection() {
         devices
             .laptop
             .runtime
-            .carry_sibling_welcome(&welcome.id, &carrier)
+            .carry_sibling_welcome(&welcome, &carrier)
             .unwrap()
     );
     let storage = group_storage(&devices.laptop);
@@ -2378,13 +2378,7 @@ async fn a_lost_published_sibling_welcome_is_repaired_after_a_later_heartbeat() 
     devices
         .laptop
         .runtime
-        .reserve_sibling_welcome_carrier(
-            &original.id,
-            &device_group,
-            &phone_slot,
-            &carrier,
-            earlier,
-        )
+        .reserve_sibling_welcome_carrier(&original, &device_group, &phone_slot, &carrier, earlier)
         .unwrap();
     devices
         .laptop

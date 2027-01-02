@@ -121,6 +121,10 @@ mod sibling_welcomes;
 #[path = "account_devices/sibling_recovery.rs"]
 mod sibling_recovery;
 
+// How long the ratchet-tree blob of a same-account Add stays available.
+#[path = "account_devices/ratchet_tree_release.rs"]
+mod ratchet_tree_release;
+
 // The setup every test that adds a sibling to a chat shares.
 #[path = "account_devices/tagged_siblings.rs"]
 mod tagged_siblings;

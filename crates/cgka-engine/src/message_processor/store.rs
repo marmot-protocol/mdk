@@ -100,7 +100,6 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
     origin_commit_id: Option<&MessageId>,
     state: MessageState,
     now: Timestamp,
-    retention_secs: u64,
 ) -> Result<(), EngineError> {
     debug_assert!(matches!(state, MessageState::Sent | MessageState::Failed));
     for mut record in storage.list_messages(group_id, source_epoch)? {
@@ -188,13 +187,11 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
                     && !blob.locators.is_empty()
                     && blob.state != OutboundRatchetTreeBlobState::Condemned
                 {
-                    let until = now.0.saturating_add(retention_secs);
                     let mut sibling = crate::private_key_packages::SiblingWelcome::decode(welcome)?;
                     sibling.ratchet_tree = Some(
-                        blob.to_reference(until)
+                        blob.to_reference(crate::ratchet_tree_custody::UNRELEASED)
                             .map_err(|error| EngineError::Backend(error.into()))?,
                     );
-                    storage.release_ratchet_tree_blob(&blob.blob_sha256, now.0, until)?;
                     sibling.encode()?
                 } else {
                     welcome.clone()
@@ -257,7 +254,6 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
                         MessageState::Failed
                     }
                     Some(blob) => {
-                        let until = now.0.saturating_add(retention_secs);
                         let Ok(recovery_json) = std::str::from_utf8(recovery_welcome) else {
                             record.state = MessageState::Failed;
                             storage.put_message(&record)?;
@@ -279,10 +275,9 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
                             continue;
                         };
                         rw.ratchet_tree = Some(
-                            blob.to_reference(until)
+                            blob.to_reference(crate::ratchet_tree_custody::UNRELEASED)
                                 .map_err(|error| EngineError::Backend(error.into()))?,
                         );
-                        storage.release_ratchet_tree_blob(&blob.blob_sha256, now.0, until)?;
                         record.payload = StoredMessagePayload::outbound_sibling_recovery_welcome(
                             decoded.encode()?.into_bytes(),
                             key_package_ref.clone(),

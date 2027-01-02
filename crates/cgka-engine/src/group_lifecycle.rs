@@ -1391,7 +1391,6 @@ impl<S: StorageProvider> Engine<S> {
         custody_records: &[RatchetTreeInviteCustodyRecord],
         ratchet_tree_reference_for_siblings: Option<RatchetTreeReference>,
         enrolled_at: Timestamp,
-        available_until_for_siblings: Option<u64>,
         mut new_group_guard: NewGroupCleanupGuard<S>,
     ) -> Result<(GroupId, SendResult), EngineError> {
         let sibling_welcomes = match (&sibling_plan, split_welcome) {
@@ -1538,16 +1537,6 @@ impl<S: StorageProvider> Engine<S> {
                         })?;
                     }
                     storage.put_ratchet_tree_invite_custody(custody_records)?;
-                    if !sibling_welcomes.is_empty()
-                        && let (Some(pending), Some(until)) =
-                            (&ratchet_tree_pending, available_until_for_siblings)
-                    {
-                        storage.release_ratchet_tree_blob(
-                            &pending.blob_sha256,
-                            enrolled_at.0,
-                            until,
-                        )?;
-                    }
                     crate::capability_manager::check_key_packages_carry_profile(
                         group_record.protocol_profile,
                         &parsed_kps,
@@ -1659,7 +1648,6 @@ impl<S: StorageProvider> Engine<S> {
                 &[],
                 None,
                 enrolled_at,
-                None,
                 new_group_guard,
             );
         }
@@ -2012,8 +2000,12 @@ impl<S: StorageProvider> Engine<S> {
             }
         }
 
-        let sibling_ref = (!prepared.siblings.is_empty()).then_some(preview_ref);
-        let available_until_for_siblings = (!prepared.siblings.is_empty()).then_some(preview_until);
+        // Only the recipients' size check needs a real deadline here: each
+        // delivery gets its own once it is released.
+        let sibling_ref = (!prepared.siblings.is_empty()).then_some(RatchetTreeReference {
+            available_until: crate::ratchet_tree_custody::UNRELEASED,
+            ..preview_ref
+        });
 
         let PreparedFoundingCreate {
             mls_group,
@@ -2050,7 +2042,6 @@ impl<S: StorageProvider> Engine<S> {
             &custody_records,
             sibling_ref,
             enrolled_at,
-            available_until_for_siblings,
             new_group_guard,
         )
     }

@@ -10,13 +10,14 @@ use crate::engine::Engine;
 use crate::provider::EngineCrypto;
 use crate::ratchet_tree_blob::{RatchetTreeBlobKey, encrypt_ratchet_tree_blob};
 use cgka_traits::error::EngineError;
+use cgka_traits::message::{MessageState, StoredMessagePayload};
 use cgka_traits::ratchet_tree_reference::{
     OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
     RATCHET_TREE_EXPORTER_CONTEXT, RATCHET_TREE_EXPORTER_LABEL, RATCHET_TREE_REFERENCE_CAPABILITY,
     RatchetTreeCustodyPolicy, RatchetTreeInviteCustodyRecord, RatchetTreeInviteCustodyState,
-    RatchetTreeLocator,
+    RatchetTreeLocator, RatchetTreeReference,
 };
-use cgka_traits::storage::StorageProvider;
+use cgka_traits::storage::{OpenMlsContentFilter, StorageError, StorageProvider};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use openmls::prelude::{
     KeyPackage as MlsKeyPackage, LeafNodeIndex, MlsGroup, RatchetTreeIn, StagedCommit,
@@ -197,6 +198,192 @@ pub(crate) fn build_blob_and_custody_from_staged_commit(
     Ok((blob, custody))
 }
 
+/// The `available_until` of a stored sibling or recovery Welcome that was not
+/// released yet. Its 30 days start when its carrier is reserved, which writes
+/// the real deadline; no delivery ever leaves with this one.
+pub(crate) const UNRELEASED: u64 = 0;
+
+/// How long after its content was read a delivery may be released with the
+/// deadline that content names: the host builds and hashes the carrier in
+/// between. Older content is read again.
+const HANDOFF_SLACK_SECS: u64 = 5;
+
+/// The tree that the stored sibling or recovery delivery `payload` names.
+pub(crate) fn sibling_delivery_tree(
+    payload: &StoredMessagePayload,
+) -> Option<RatchetTreeReference> {
+    match payload {
+        StoredMessagePayload::OutboundSiblingWelcome { welcome, .. } => {
+            crate::own_account_devices::sibling_welcome_tree(welcome)
+        }
+        StoredMessagePayload::OutboundSiblingRecoveryWelcome {
+            recovery_welcome, ..
+        } => crate::sibling_recovery::recovery_welcome_tree(recovery_welcome),
+        _ => None,
+    }
+}
+
+/// Whether a carrier may be reserved for `content`, given the delivery's
+/// `stored` content: the same bytes, or the bytes that release it now. `None`
+/// refuses; `Some(Some(tree))` releases it with the deadline that tree names,
+/// which is `full_deadline` or was it moments ago.
+pub(crate) fn accept_handoff(
+    stored: &[u8],
+    content: &[u8],
+    full_deadline: u64,
+    tree_of: fn(&[u8]) -> Option<RatchetTreeReference>,
+    with_release_deadline: fn(Vec<u8>, u64) -> Result<Vec<u8>, EngineError>,
+) -> Result<Option<Option<RatchetTreeReference>>, EngineError> {
+    if tree_of(stored).is_none_or(|tree| tree.available_until != UNRELEASED) {
+        return Ok((content == stored).then_some(None));
+    }
+    let Some(tree) = tree_of(content).filter(|tree| {
+        tree.available_until != UNRELEASED
+            && tree.available_until <= full_deadline
+            && tree.available_until.saturating_add(HANDOFF_SLACK_SECS) >= full_deadline
+    }) else {
+        return Ok(None);
+    };
+    let released = with_release_deadline(stored.to_vec(), tree.available_until)?;
+    Ok((released == content).then_some(Some(tree)))
+}
+
+/// When the delivery stored as `payload` can no longer be released, if it
+/// needs `blob` and was not released yet. `Some(None)` for one stored without
+/// a deadline.
+fn held_delivery_deadline(
+    payload: &StoredMessagePayload,
+    blob: &OutboundRatchetTreeBlobMetadata,
+) -> Option<Option<u64>> {
+    match payload {
+        StoredMessagePayload::UnsealedWelcome {
+            ratchet_tree_pending: Some(pending),
+            deliver_until,
+            ..
+        } if pending.blob_sha256 == blob.blob_sha256 => Some(deliver_until.map(|until| until.0)),
+        StoredMessagePayload::StagedSiblingWelcome {
+            origin_commit_id,
+            deliver_until,
+            ..
+        }
+        | StoredMessagePayload::StagedSiblingRecoveryWelcome {
+            origin_commit_id,
+            deliver_until,
+            ..
+        } if blob.origin_commit_id.as_ref() == Some(origin_commit_id) => {
+            Some(Some(deliver_until.0))
+        }
+        StoredMessagePayload::OutboundSiblingWelcome { deliver_until, .. }
+        | StoredMessagePayload::OutboundSiblingRecoveryWelcome { deliver_until, .. } => {
+            sibling_delivery_tree(payload)
+                .filter(|tree| {
+                    tree.blob_sha256 == blob.blob_sha256 && tree.available_until == UNRELEASED
+                })
+                .map(|_| Some(deliver_until.0))
+        }
+        _ => None,
+    }
+}
+
+/// When custody of `blob` ends as its deliveries stand now, the one rule for
+/// every path that may end it (`features/ratchet-tree-reference.md`,
+/// "Availability and lifetime"): at the latest deadline of the released
+/// deliveries, but not while one that may still be released is held, and at
+/// once when the Commit was lost or no delivery was or will be released.
+/// `None` while that is open: the Commit is not confirmed, or the blob's new
+/// group is not created.
+fn blob_custody_ends_at<S: StorageProvider>(
+    storage: &S,
+    blob: &OutboundRatchetTreeBlobMetadata,
+    now: u64,
+) -> Result<Option<u64>, EngineError> {
+    let released_until = (blob.state == OutboundRatchetTreeBlobState::Released)
+        .then_some(blob.available_until)
+        .flatten();
+    let commit_state = match &blob.origin_commit_id {
+        Some(commit_id) => match storage.get_message(commit_id) {
+            Ok(commit) => Some(commit.state),
+            Err(StorageError::NotFound) => None,
+            Err(error) => return Err(error.into()),
+        },
+        None => None,
+    };
+    if matches!(
+        commit_state,
+        Some(MessageState::EpochInvalidated | MessageState::Failed)
+    ) {
+        return Ok(Some(UNRELEASED));
+    }
+    match released_until {
+        Some(until) if now < until => return Ok(Some(until)),
+        Some(_) => {}
+        None => {
+            let open = match commit_state {
+                Some(MessageState::Processed | MessageState::ConvergenceDeferred) => false,
+                Some(_) => true,
+                None => !storage.list_groups()?.contains(&blob.group_id),
+            };
+            if open {
+                return Ok(None);
+            }
+        }
+    }
+    let mut ends_at = released_until.unwrap_or(UNRELEASED);
+    for record in storage.list_openmls_messages_in_states(
+        &blob.group_id,
+        &[MessageState::Sent],
+        EpochId(0),
+        OpenMlsContentFilter::NoOpenMlsMessage,
+    )? {
+        let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
+            continue;
+        };
+        if let Some(deadline) = held_delivery_deadline(&payload, blob) {
+            // One without a deadline is held until something settles it.
+            ends_at = ends_at.max(deadline.unwrap_or_else(|| {
+                now.saturating_add(crate::welcome_deadline::WELCOME_DELIVERY_WINDOW_SECS)
+            }));
+        }
+    }
+    Ok(Some(ends_at))
+}
+
+/// Condemn `blob` if its custody ended by `now` ([`blob_custody_ends_at`]).
+fn condemn_ended_blob<S: StorageProvider>(
+    storage: &S,
+    blob: &OutboundRatchetTreeBlobMetadata,
+    now: u64,
+) -> Result<bool, EngineError> {
+    if blob.state == OutboundRatchetTreeBlobState::Condemned
+        || blob_custody_ends_at(storage, blob, now)?.is_none_or(|ends_at| now < ends_at)
+    {
+        return Ok(false);
+    }
+    let reason = if blob.state == OutboundRatchetTreeBlobState::Released {
+        "expired"
+    } else {
+        "welcome_failed_unreleased"
+    };
+    storage.condemn_ratchet_tree_blob(&blob.blob_sha256, reason, false, now)?;
+    Ok(true)
+}
+
+/// After a delivery that needed `blob_sha256` ended, end the blob's custody
+/// too if nothing keeps it. Call it once the delivery's row says so.
+pub(crate) fn settle_blob<S: StorageProvider>(
+    storage: &S,
+    group_id: &GroupId,
+    blob_sha256: &[u8; 32],
+    now: u64,
+) -> Result<(), EngineError> {
+    for blob in storage.list_outbound_ratchet_tree_blob_metadata(Some(group_id), None)? {
+        if blob.blob_sha256 == *blob_sha256 {
+            condemn_ended_blob(storage, &blob, now)?;
+        }
+    }
+    Ok(())
+}
+
 /// Condemn any staged/released outbound ratchet-tree blob attached to `(group_id, commit_id)`.
 pub(crate) fn condemn_blob_for_commit<S: StorageProvider>(
     storage: &S,
@@ -214,8 +401,9 @@ pub(crate) fn condemn_blob_for_commit<S: StorageProvider>(
     Ok(())
 }
 
-/// Condemn any `PendingUpload` or `Uploaded` blobs of `group_id` at or after `source_epoch`
+/// Condemn any `PendingUpload` or `Uploaded` blobs of `group_id` at `source_epoch`
 /// whose staged commit is being aborted/cleared without commit id (e.g. hydration clear).
+/// A blob whose own Commit already confirmed is held for its deliveries, so it stays.
 pub(crate) fn condemn_unreleased_blobs_for_group<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
@@ -229,11 +417,30 @@ pub(crate) fn condemn_unreleased_blobs_for_group<S: StorageProvider>(
             OutboundRatchetTreeBlobState::PendingUpload | OutboundRatchetTreeBlobState::Uploaded
         ) && blob.origin_commit_id.is_some()
             && blob.source_epoch == source_epoch
+            && !confirmed_commit(storage, blob.origin_commit_id.as_ref())?
         {
             storage.condemn_ratchet_tree_blob(&blob.blob_sha256, reason, true, now)?;
         }
     }
     Ok(())
+}
+
+/// Whether the Commit `commit_id` confirmed and was not lost since.
+fn confirmed_commit<S: StorageProvider>(
+    storage: &S,
+    commit_id: Option<&MessageId>,
+) -> Result<bool, EngineError> {
+    let Some(commit_id) = commit_id else {
+        return Ok(false);
+    };
+    match storage.get_message(commit_id) {
+        Ok(commit) => Ok(matches!(
+            commit.state,
+            MessageState::Processed | MessageState::ConvergenceDeferred
+        )),
+        Err(StorageError::NotFound) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Condemn any `PendingUpload` or `Uploaded` founding blob (`origin_commit_id.is_none()`)
@@ -606,7 +813,18 @@ impl<S: StorageProvider> RatchetTreeCustody<'_, S> {
         Ok(())
     }
 
-    /// Reconcile deadline expiry across released blobs (`R8`) and unjoined
+    /// When custody of `blob` ends as its deliveries stand now: a host looks at
+    /// it again then, and keeps it available until then. A held delivery moves
+    /// it. `None` while its Commit is not confirmed or its group not created.
+    pub fn custody_ends_at(
+        &self,
+        blob: &OutboundRatchetTreeBlobMetadata,
+        now: u64,
+    ) -> Result<Option<u64>, EngineError> {
+        blob_custody_ends_at(self.engine.storage.as_ref(), blob, now)
+    }
+
+    /// Reconcile custody end across blobs (`R8`) and deadline expiry of unjoined
     /// per-invitee custody entries (`R12`), returning aggregate transition counts.
     pub fn reconcile(&self, now: u64) -> Result<RatchetTreeCustodyReconcileSummary, EngineError> {
         let mut summary = RatchetTreeCustodyReconcileSummary::default();
@@ -618,17 +836,8 @@ impl<S: StorageProvider> RatchetTreeCustody<'_, S> {
                 // immediate startup recovery happens via `condemn_orphan_founding_blobs` on open.
                 summary.blobs_condemned +=
                     condemn_orphan_founding_blobs_with_min_age(storage, now, 600)?;
-                for blob in storage.list_outbound_ratchet_tree_blob_metadata(
-                    None,
-                    Some(OutboundRatchetTreeBlobState::Released),
-                )? {
-                    if blob.available_until.is_some_and(|until| now >= until) {
-                        storage.condemn_ratchet_tree_blob(
-                            &blob.blob_sha256,
-                            "expired",
-                            false,
-                            now,
-                        )?;
+                for blob in storage.list_outbound_ratchet_tree_blob_metadata(None, None)? {
+                    if condemn_ended_blob(storage, &blob, now)? {
                         summary.blobs_condemned += 1;
                     }
                 }

@@ -536,13 +536,13 @@ fn kind_461_remains_d72_held_while_kind_479_auto_installs_corroborated_heal() {
     let carrier_bytes_2 = b"kind-479-carrier-2";
     assert!(
         bob1.engine
-            .carry_sibling_recovery_welcome(&owed_row.id, carrier_bytes_1)
+            .carry_sibling_recovery_welcome(&owed_row, carrier_bytes_1)
             .unwrap()
     );
     assert!(
         !bob1
             .engine
-            .carry_sibling_recovery_welcome(&owed_row.id, b"dup")
+            .carry_sibling_recovery_welcome(&owed_row, b"dup")
             .unwrap()
     );
     assert!(
@@ -552,7 +552,7 @@ fn kind_461_remains_d72_held_while_kind_479_auto_installs_corroborated_heal() {
     );
     assert!(
         bob1.engine
-            .carry_sibling_recovery_welcome(&owed_row.id, carrier_bytes_2)
+            .carry_sibling_recovery_welcome(&owed_row, carrier_bytes_2)
             .unwrap()
     );
     assert!(
@@ -4655,10 +4655,11 @@ fn delivery_only_rejection_and_wrapper_error_preserve_recovery_key_for_retry_car
                 .unwrap();
             bob1.engine.confirm_published(pending).unwrap();
             assert_accepted(alice, &recover_commit, &gid);
-            let (owed_row, rw_msg) = take_owed_recovery_welcome(bob1, &gid);
+            let now = Timestamp(clock_val.load(Ordering::SeqCst));
+            let (owed_row, rw_msg) = take_owed_recovery_welcome_at(bob1, &gid, now);
             assert!(
                 bob1.engine
-                    .carry_sibling_recovery_welcome(&owed_row.id, &req_id)
+                    .carry_sibling_recovery_welcome(&owed_row, &req_id)
                     .unwrap()
             );
             assert!(
@@ -5084,7 +5085,7 @@ fn authored_group_mutation_flag_fails_closed_and_resets_only_on_explicit_rejoin(
         let (owed_prev, _) = take_owed_recovery_welcome(&bob1, &gid);
         assert!(
             bob1.engine
-                .carry_sibling_recovery_welcome(&owed_prev.id, &[0x81; 32])
+                .carry_sibling_recovery_welcome(&owed_prev, &[0x81; 32])
                 .unwrap()
         );
         assert!(
@@ -5302,7 +5303,7 @@ fn authored_group_mutation_flag_fails_closed_and_resets_only_on_explicit_rejoin(
         let (owed_none, _) = take_owed_recovery_welcome(&bob1, &gid);
         assert!(
             bob1.engine
-                .carry_sibling_recovery_welcome(&owed_none.id, &[0x84; 32])
+                .carry_sibling_recovery_welcome(&owed_none, &[0x84; 32])
                 .unwrap()
         );
         assert!(
@@ -5327,7 +5328,7 @@ fn authored_group_mutation_flag_fails_closed_and_resets_only_on_explicit_rejoin(
         let (owed_up, _) = take_owed_recovery_welcome(&bob1, &gid);
         assert!(
             bob1.engine
-                .carry_sibling_recovery_welcome(&owed_up.id, &[0x87; 32])
+                .carry_sibling_recovery_welcome(&owed_up, &[0x87; 32])
                 .unwrap()
         );
         assert!(
@@ -8022,7 +8023,7 @@ fn forget_group_local_reclaims_unreferenced_fresh_recovery_signer_across_reopen(
 // Wave 2A (`marmot#574` @ 36b695e6) — Engine Lifecycle Alignment Tests
 // ============================================================================
 
-fn v4_device_with_storage_and_clock(
+pub(super) fn v4_device_with_storage_and_clock(
     account: &[u8],
     storage: SqliteAccountStorage,
     clock: Arc<AtomicU64>,
@@ -9154,7 +9155,7 @@ fn heartbeat_driven_resend_rearms_recovery_welcome_until_leaf_updates_or_expires
     let carrier_1 = b"dg-carrier-1".to_vec();
     assert!(
         bob1.engine
-            .carry_sibling_recovery_welcome(&owed1.id, &carrier_1)
+            .carry_sibling_recovery_welcome(&owed1, &carrier_1)
             .unwrap()
     );
     assert!(
@@ -9200,7 +9201,7 @@ fn heartbeat_driven_resend_rearms_recovery_welcome_until_leaf_updates_or_expires
     let carrier_2 = b"dg-carrier-2".to_vec();
     assert!(
         bob1.engine
-            .carry_sibling_recovery_welcome(&owed2.id, &carrier_2)
+            .carry_sibling_recovery_welcome(&owed2, &carrier_2)
             .unwrap()
     );
     assert!(

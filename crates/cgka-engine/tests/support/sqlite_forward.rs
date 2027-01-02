@@ -204,9 +204,10 @@ mod sqlite_delegates {
                 locators: &[RatchetTreeLocator],
                 uploaded_at: u64,
             ) -> StorageResult<()>;
-            fn release_ratchet_tree_blob(
+            fn release_ratchet_tree_delivery(
                 &self,
                 blob_sha256: &[u8; 32],
+                key_package_event_id: &MessageId,
                 released_at: u64,
                 available_until: u64,
             ) -> StorageResult<()>;

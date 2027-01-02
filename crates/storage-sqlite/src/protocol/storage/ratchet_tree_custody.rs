@@ -478,9 +478,10 @@ impl RatchetTreeCustodyStorage for SqliteAccountStorage {
         })
     }
 
-    fn release_ratchet_tree_blob(
+    fn release_ratchet_tree_delivery(
         &self,
         blob_sha256: &[u8; 32],
+        key_package_event_id: &MessageId,
         released_at: u64,
         available_until: u64,
     ) -> StorageResult<()> {
@@ -501,14 +502,23 @@ impl RatchetTreeCustodyStorage for SqliteAccountStorage {
                 params![blob_sha256.as_slice(), available_until_i],
             )
             .storage()?;
+            // Before each delivery was released on its own, the first release
+            // made every row of the blob `active`: such a row takes its own
+            // deadline here too.
             conn.execute_cached(
                 "UPDATE cgka_ratchet_tree_invite_custody
                  SET state = 'active',
-                     released_at = ?2,
-                     available_until = ?3,
-                     observed_at = ?2
-                 WHERE blob_sha256 = ?1 AND state = 'unreleased'",
-                params![blob_sha256.as_slice(), released_at_i, available_until_i],
+                     released_at = ?3,
+                     available_until = ?4,
+                     observed_at = ?3
+                 WHERE blob_sha256 = ?1 AND key_package_event_id = ?2
+                   AND state IN ('unreleased', 'active')",
+                params![
+                    blob_sha256.as_slice(),
+                    key_package_event_id.as_slice(),
+                    released_at_i,
+                    available_until_i
+                ],
             )
             .storage()?;
             Ok(())
@@ -858,11 +868,12 @@ mod tests {
         let blob = sample_blob(0x31);
         store.put_outbound_ratchet_tree_blob(&blob).unwrap();
         store
-            .put_ratchet_tree_invite_custody(&[sample_custody(
-                0x31,
-                "c1",
-                RatchetTreeInviteCustodyState::Unreleased,
-            )])
+            .put_ratchet_tree_invite_custody(&["c1", "c2", "c3"].map(|id| {
+                RatchetTreeInviteCustodyRecord {
+                    key_package_event_id: MessageId::new(id.as_bytes()),
+                    ..sample_custody(0x31, id, RatchetTreeInviteCustodyState::Unreleased)
+                }
+            }))
             .unwrap();
 
         let loc =
@@ -893,13 +904,19 @@ mod tests {
         assert_eq!(uploaded.state, OutboundRatchetTreeBlobState::Uploaded);
         assert_eq!(uploaded.locators, vec![loc.clone()]);
 
-        // First release at T+20 with deadline D1; second release keeps MAX deadline.
-        store
-            .release_ratchet_tree_blob(&[0x31; 32], 1_700_000_020, 1_702_592_020)
-            .unwrap();
-        store
-            .release_ratchet_tree_blob(&[0x31; 32], 1_700_000_025, 1_702_592_000)
-            .unwrap();
+        // Each release sets its own delivery's deadline; the blob keeps the latest.
+        let release = |id: &str, at, until| {
+            store
+                .release_ratchet_tree_delivery(
+                    &[0x31; 32],
+                    &MessageId::new(id.as_bytes()),
+                    at,
+                    until,
+                )
+                .unwrap();
+        };
+        release("c1", 1_700_000_020, 1_702_592_020);
+        release("c2", 1_700_000_025, 1_702_592_000);
         let released = stored_blob(&store, 0x31);
         assert_eq!(released.state, OutboundRatchetTreeBlobState::Released);
         assert_eq!(released.available_until, Some(1_702_592_020));
@@ -931,9 +948,23 @@ mod tests {
         let custody = store
             .list_ratchet_tree_invite_custody(Some(&blob.group_id), None)
             .unwrap();
-        assert_eq!(custody.len(), 1);
-        assert_eq!(custody[0].state, RatchetTreeInviteCustodyState::Active);
-        assert_eq!(custody[0].available_until, 1_702_592_020);
+        let rows: Vec<_> = custody
+            .iter()
+            .map(|row| (row.custody_id.as_str(), &row.state, row.available_until))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "c3",
+                    &RatchetTreeInviteCustodyState::Unreleased,
+                    custody[0].available_until
+                ),
+                ("c2", &RatchetTreeInviteCustodyState::Active, 1_702_592_000),
+                ("c1", &RatchetTreeInviteCustodyState::Active, 1_702_592_020),
+            ],
+            "a held delivery keeps waiting for its own release"
+        );
         assert!(matches!(
             store.dismiss_expired_ratchet_tree_invite_custody("c1", 1_700_000_090),
             Err(StorageError::NotFound)

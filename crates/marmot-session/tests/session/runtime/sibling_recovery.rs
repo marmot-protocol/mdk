@@ -610,7 +610,7 @@ mod sibling_recovery_runtime_tests {
             phone
                 .runtime
                 .reserve_sibling_recovery_welcome_carrier(
-                    &owed_id,
+                    &owed[0],
                     &dg,
                     &req_slot,
                     &carrier_1,
@@ -1148,10 +1148,9 @@ mod sibling_recovery_runtime_tests {
             .owed_sibling_recovery_welcomes(Timestamp(start_secs))
             .unwrap();
         assert_eq!(owed.len(), 1);
-        let owed_id = owed[0].id.clone();
 
         // Reopen Phone's session with `defer_group_hydration()` (without
-        // hydrating `dg`): `dg` exists on disk and `owed_id` is a real stored
+        // hydrating `dg`): `dg` exists on disk and `owed[0]` is a real stored
         // Welcome row, so ONLY `check_group_live` prevents writing a resend row!
         drop(phone);
         let mut supported = default_group_components();
@@ -1182,7 +1181,7 @@ mod sibling_recovery_runtime_tests {
         let carrier = [0xEF; 32];
         let err = reopened_session
             .reserve_sibling_recovery_welcome_carrier(
-                &owed_id,
+                &owed[0],
                 &dg,
                 &req_slot,
                 &carrier,

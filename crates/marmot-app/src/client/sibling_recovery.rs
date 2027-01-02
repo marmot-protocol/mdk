@@ -4851,6 +4851,7 @@ impl AppClient {
     ) -> Result<(), AppError> {
         let now = Timestamp(self.wall_now_seconds());
         let owed_list = self.runtime.owed_sibling_recovery_welcomes(now)?;
+        self.wake_custody_for_ended_blobs();
         for owed in owed_list {
             if let Some(carrier) = owed.carrier.as_deref()
                 && (self.sibling_recovery_welcome_carriers.contains(carrier)
@@ -4860,11 +4861,11 @@ impl AppClient {
             {
                 continue;
             }
-            let Ok(content_str) = String::from_utf8(owed.content) else {
+            let Ok(content_str) = std::str::from_utf8(&owed.content) else {
                 continue;
             };
             let Ok(SiblingRecoveryMessage::RecoveryWelcome(rw)) =
-                SiblingRecoveryMessage::decode(&content_str)
+                SiblingRecoveryMessage::decode(content_str)
             else {
                 continue;
             };
@@ -4902,7 +4903,16 @@ impl AppClient {
                 storage.put_sibling_recovery_coordinator_state(&coord)?;
             }
 
-            let mut event = self.device_group_event(KIND_SIBLING_RECOVERY, content_str)?;
+            // Sending the ones before it took a while, and its ratchet tree's
+            // period starts now.
+            let now = Timestamp(self.wall_now_seconds());
+            let Some(owed) = self.runtime.owed_sibling_delivery(&owed.id, now)? else {
+                continue;
+            };
+            let Ok(content) = String::from_utf8(owed.content.clone()) else {
+                continue;
+            };
+            let mut event = self.device_group_event(KIND_SIBLING_RECOVERY, content)?;
             if let Some((reserved, created_at)) =
                 storage.sibling_welcome_carrier_reservation(owed.id.as_slice())?
             {
@@ -4922,7 +4932,7 @@ impl AppClient {
             }
             let carrier = hex::decode(&event.id)?;
             if !self.runtime.reserve_sibling_recovery_welcome_carrier(
-                &owed.id,
+                &owed,
                 &exchange.group_id,
                 &rw.to,
                 &carrier,
@@ -4930,6 +4940,7 @@ impl AppClient {
             )? {
                 continue;
             }
+            self.note_ratchet_tree_custody_changed();
             self.sibling_recovery_welcome_carriers
                 .insert(carrier.clone());
 

@@ -121,6 +121,16 @@ where
         Ok(self.session.owed_sibling_welcomes(now)?)
     }
 
+    /// One owed sibling or recovery Welcome read again, right before its
+    /// carrier is built. See [`cgka_engine::Engine::owed_sibling_delivery`].
+    pub fn owed_sibling_delivery(
+        &self,
+        id: &MessageId,
+        now: Timestamp,
+    ) -> AccountResult<Option<OwedSiblingWelcome>> {
+        Ok(self.session.owed_sibling_delivery(id, now)?)
+    }
+
     /// Strictly read-only inspection of outbound sibling Welcomes for
     /// scheduling due checks. See [`cgka_engine::Engine::peek_owed_sibling_welcomes`].
     pub fn peek_owed_sibling_welcomes(
@@ -170,14 +180,14 @@ where
     /// Reserve the actual carrier and its timestamp with the engine association.
     pub fn reserve_sibling_welcome_carrier(
         &self,
-        id: &MessageId,
+        owed: &OwedSiblingWelcome,
         device_group: &cgka_traits::GroupId,
         target: &DeviceSlotId,
         carrier: &[u8],
         created_at: u64,
     ) -> AccountResult<bool> {
         Ok(self.session.reserve_sibling_welcome_carrier(
-            id,
+            owed,
             device_group,
             target,
             carrier,
@@ -187,8 +197,12 @@ where
 
     /// Record the exact carrier association. New app deliveries use the atomic
     /// timestamp reservation above. See [`cgka_engine::Engine::carry_sibling_welcome`].
-    pub fn carry_sibling_welcome(&self, id: &MessageId, carrier: &[u8]) -> AccountResult<bool> {
-        Ok(self.session.carry_sibling_welcome(id, carrier)?)
+    pub fn carry_sibling_welcome(
+        &self,
+        owed: &OwedSiblingWelcome,
+        carrier: &[u8],
+    ) -> AccountResult<bool> {
+        Ok(self.session.carry_sibling_welcome(owed, carrier)?)
     }
 
     /// Mark the sibling Welcome `id` delivered by its published `carrier`.

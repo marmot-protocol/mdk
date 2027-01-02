@@ -1532,6 +1532,14 @@ fn attach_locator(sender: &mut Engine<SqliteAccountStorage>, hash: &[u8; 32]) {
         .unwrap();
 }
 
+/// Every one of `sealed` released at `at`, available until `until`.
+fn releases(sealed: &[SealedWelcome], at: u64, until: u64) -> Vec<(MessageId, u64, u64)> {
+    sealed
+        .iter()
+        .map(|entry| (entry.local_id.clone(), at, until))
+        .collect()
+}
+
 fn sealed_welcome(welcome: &OutboundWelcome, id: MessageId) -> SealedWelcome {
     SealedWelcome {
         local_id: welcome.local_id.clone(),
@@ -1642,7 +1650,11 @@ fn pr5_r7_external_commit_keeps_group_ratchet_tree_enabled_and_excludes_0xf2e1()
     alice
         .bind_sealed_ratchet_tree_welcomes(
             std::slice::from_ref(&sealed_carol),
-            &[(pending_ref.blob_sha256, APP_TIME, available_until)],
+            &releases(
+                std::slice::from_ref(&sealed_carol),
+                APP_TIME,
+                available_until,
+            ),
             None,
         )
         .unwrap();
@@ -1859,7 +1871,11 @@ fn pr5_r5_r8_abandon_hydration_refused_founding_and_withdraw_condemn_blob() {
         panic!("expected two shared references")
     };
     alice
-        .bind_sealed_ratchet_tree_welcomes(&sealed, &[(sha, APP_TIME, APP_TIME + 60)], None)
+        .bind_sealed_ratchet_tree_welcomes(
+            &sealed,
+            &releases(&sealed, APP_TIME, APP_TIME + 60),
+            None,
+        )
         .unwrap();
     let blob = || {
         alice
@@ -1959,7 +1975,7 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
     alice
         .bind_sealed_ratchet_tree_welcomes(
             &sealed,
-            &[(blob.blob_sha256, APP_TIME, available_until)],
+            &releases(&sealed, APP_TIME, available_until),
             None,
         )
         .unwrap();
@@ -2125,6 +2141,90 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
             Err(EngineError::Storage(cgka_traits::StorageError::NotFound))
         ),
         "RemovedOrReplaced custody row must not be dismissible as an expired invitation"
+    );
+}
+
+/// A Welcome that is sealed after the others of its Commit gets its own full
+/// period, and the blob stays until then even past the first deadline.
+#[test]
+fn a_later_sealed_welcome_keeps_the_blob_and_gets_its_own_full_period() {
+    let clock = FixedClock::at(APP_TIME);
+    let (mut alice, _) = build_client_with_clock(b"own-period-alice", clock.clone());
+    alice.set_ratchet_tree_custody_policy(RatchetTreeCustodyPolicy {
+        retention_secs: 60,
+        repair_check_interval_secs: 10,
+    });
+    let (mut bob, _) = build_client_with_clock(b"own-period-bob", clock.clone());
+    let (mut carol, _) = build_client_with_clock(b"own-period-carol", clock.clone());
+    let (mut dave, _) = build_client_with_clock(b"own-period-dave", clock.clone());
+    let (gid, _) = alice
+        .create_group(group_request(
+            "own-period",
+            vec![bob.fresh_key_package().unwrap()],
+        ))
+        .unwrap();
+    let (commit, _, pending) = stage_invite(
+        &mut alice,
+        &gid,
+        vec![
+            carol.fresh_key_package().unwrap(),
+            dave.fresh_key_package().unwrap(),
+        ],
+        vec![],
+        OutboundRatchetTreeMode::ExternalReference,
+    );
+    let sha = alice
+        .ratchet_tree_custody()
+        .outbound_blob_for_commit(&gid, &commit.id)
+        .unwrap()
+        .unwrap()
+        .blob_sha256;
+    attach_locator(&mut alice, &sha);
+    alice.confirm_published(pending).unwrap();
+    let blob_at = |alice: &Engine<SqliteAccountStorage>, now| {
+        let custody = alice.ratchet_tree_custody();
+        custody.reconcile(now).unwrap();
+        custody.outbound_blob(&sha).unwrap().unwrap()
+    };
+    let seal_next = |alice: &mut Engine<SqliteAccountStorage>, now: u64| {
+        clock.set(now);
+        let (owed, _) = alice.unsealed_owed_welcomes_with_refs().unwrap();
+        let (welcome, _) = owed
+            .into_iter()
+            .find(|(_, pending)| pending.is_some())
+            .expect("an external-tree Welcome is held");
+        let sealed = [sealed_welcome(
+            &welcome,
+            sha256_id(welcome.local_id.as_slice()),
+        )];
+        alice
+            .bind_sealed_ratchet_tree_welcomes(&sealed, &releases(&sealed, now, now + 60), None)
+            .unwrap();
+    };
+
+    seal_next(&mut alice, APP_TIME);
+    let held = blob_at(&alice, APP_TIME + 100);
+    assert_eq!(held.state, OutboundRatchetTreeBlobState::Released);
+    assert!(!held.ciphertext.is_empty());
+
+    seal_next(&mut alice, APP_TIME + 100);
+    assert_eq!(
+        blob_at(&alice, APP_TIME + 159).available_until,
+        Some(APP_TIME + 160)
+    );
+    let mut deadlines: Vec<_> = alice
+        .ratchet_tree_custody()
+        .list_invite_custody(Some(&gid), None)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.blob_sha256 == sha)
+        .map(|row| row.available_until)
+        .collect();
+    deadlines.sort_unstable();
+    assert_eq!(deadlines, [APP_TIME + 60, APP_TIME + 160]);
+    assert_eq!(
+        blob_at(&alice, APP_TIME + 160).state,
+        OutboundRatchetTreeBlobState::Condemned
     );
 }
 
@@ -2394,10 +2494,11 @@ fn pr5_r7_external_invite_excludes_stored_legacy_add_proposal_and_preserves_it()
         .unwrap();
     let reference = uploaded_blob.to_reference(available_until).unwrap();
     let sealed_carol = sealed_welcome(carol_unsealed, sha256_id(b"carol-ext-no-pending-prop"));
+    let sealed = [sealed_carol];
     alice
         .bind_sealed_ratchet_tree_welcomes(
-            &[sealed_carol],
-            &[(pending_ref.blob_sha256, APP_TIME, available_until)],
+            &sealed,
+            &releases(&sealed, APP_TIME, available_until),
             None,
         )
         .unwrap();

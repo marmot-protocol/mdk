@@ -688,10 +688,10 @@ where
     /// `kind 479` `RecoveryWelcome`.
     pub fn carry_sibling_recovery_welcome(
         &self,
-        id: &MessageId,
+        owed: &OwedSiblingWelcome,
         carrier: &[u8],
     ) -> AccountResult<bool> {
-        Ok(self.session.carry_sibling_recovery_welcome(id, carrier)?)
+        Ok(self.session.carry_sibling_recovery_welcome(owed, carrier)?)
     }
 
     /// Mark an owed `kind 479` `RecoveryWelcome` delivered once `carrier`
@@ -754,14 +754,14 @@ where
     /// external publication (for heartbeat-driven resends `>= 600s` later).
     pub fn reserve_sibling_recovery_welcome_carrier(
         &self,
-        id: &MessageId,
+        owed: &OwedSiblingWelcome,
         device_group: &GroupId,
         target: &DeviceSlotId,
         carrier: &[u8],
         created_at: u64,
     ) -> AccountResult<bool> {
         Ok(self.session.reserve_sibling_recovery_welcome_carrier(
-            id,
+            owed,
             device_group,
             target,
             carrier,
