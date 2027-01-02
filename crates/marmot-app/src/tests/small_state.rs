@@ -1169,3 +1169,201 @@ async fn invitation_answers_awaiting_epoch_do_not_spin_while_device_group_is_set
     assert!(!phone.drive_changed_invitation_decisions().await);
     assert!(phone.device_group_due(&[]).unwrap().owed);
 }
+
+/// Regression for #5209: when an older app outbound intent is queued on the
+/// trusted device group, `invitation_turn_owed()` must stay dormant across
+/// unrelated worker turns (and after a worker restart with the blocker still
+/// queued) instead of repeatedly attempting and failing the epoch-pinned
+/// invitation answer send. Queued work on another group must not block it,
+/// pausing/holding maintenance must preserve the pending answer, and clearing
+/// the device-group blocker must resume sending promptly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invitation_answers_wait_for_queued_device_group_intents_without_spinning() {
+    use cgka_traits::storage::{OutboundIntentStorage as _, QueuedOutboundIntent};
+
+    let (mut devices, _bob_dir, chat) = devices_with_chat().await;
+    link(&mut devices).await;
+    let group = devices.phone.trusted_device_group().unwrap().unwrap();
+    devices.phone.run_due_maintenance().await.unwrap();
+    let phone_app = devices.phone_app.clone();
+    let account_storage = || phone_app.account_storage("alice").unwrap();
+    let phone_storage = || account_storage().app_storage();
+
+    let queued_intent = |id_byte: u8, target_group: &GroupId| QueuedOutboundIntent {
+        id: MessageId::new(vec![id_byte; 32]),
+        group_id: target_group.clone(),
+        intent: cgka_traits::engine::SendIntent::AppMessage {
+            group_id: target_group.clone(),
+            payload: b"older-queued-intent".to_vec(),
+            expected_epoch: None,
+            only_to_members: None,
+        },
+        created_at_ms: 1,
+        reissue_attempts: 0,
+    };
+
+    // 1. Stable device group with no PendingPublish and no convergence inputs,
+    //    holding an older queued outbound intent: first turn records the
+    //    unsettled refusal, then subsequent unrelated turns stay dormant.
+    let device_blocker = queued_intent(0x71, &group);
+    account_storage()
+        .put_queued_outbound_intent(&device_blocker)
+        .unwrap();
+    assert!(matches!(
+        devices.phone.runtime.epoch_state(&group),
+        Some(cgka_traits::EpochState::Stable { .. })
+    ));
+    assert!(
+        !devices
+            .phone
+            .runtime
+            .has_pending_convergence_inputs(&group)
+            .unwrap()
+    );
+    assert!(
+        devices
+            .phone
+            .runtime
+            .has_queued_outbound_intents(&group)
+            .unwrap()
+    );
+
+    invalidate_commit(&mut devices.phone, &group, 0x61);
+    assert_eq!(
+        phone_storage().unsent_invitation_decisions().unwrap().len(),
+        1
+    );
+    let published_before = devices.relay.published_events.lock().unwrap().len();
+    assert!(devices.phone.drive_changed_invitation_decisions().await);
+    assert_eq!(
+        devices.relay.published_events.lock().unwrap().len(),
+        published_before,
+        "engine refused the epoch-pinned send while an older intent was queued"
+    );
+    assert_eq!(
+        phone_storage().unsent_invitation_decisions().unwrap().len(),
+        1
+    );
+    assert!(
+        !devices.phone.invitation_turn_owed(),
+        "must not spin on unrelated turns while device group has a queued intent"
+    );
+    for _ in 0..3 {
+        assert!(!devices.phone.drive_changed_invitation_decisions().await);
+    }
+    assert!(
+        devices.phone.device_group_due(&[]).unwrap().owed,
+        "15 s maintenance fallback stays armed while answers wait on queued intent"
+    );
+
+    // 2. Queued work on an unrelated chat must not block the device-group
+    //    invitation answer once the device-group blocker clears.
+    let other_group_intent = queued_intent(0x72, &chat);
+    account_storage()
+        .put_queued_outbound_intent(&other_group_intent)
+        .unwrap();
+    account_storage()
+        .delete_queued_outbound_intent(&device_blocker.id)
+        .unwrap();
+    assert!(
+        devices.phone.invitation_turn_owed(),
+        "queued work on another group must not hold back device-group answers"
+    );
+
+    // 3. Holding/pausing maintenance preserves the pending answer until resumed.
+    devices.phone.pause_maintenance();
+    assert!(
+        !devices.phone.drive_changed_invitation_decisions().await,
+        "held worker does not send while maintenance is paused"
+    );
+    assert_eq!(
+        phone_storage().unsent_invitation_decisions().unwrap().len(),
+        1
+    );
+    devices.phone.resume_maintenance();
+    assert!(
+        devices.phone.invitation_turn_owed(),
+        "resuming a held worker preserves the pending invitation answer"
+    );
+    assert!(devices.phone.drive_changed_invitation_decisions().await);
+    assert!(
+        phone_storage()
+            .unsent_invitation_decisions()
+            .unwrap()
+            .is_empty(),
+        "pending answer sends promptly once the device-group blocker clears"
+    );
+    assert!(
+        devices.relay.published_events.lock().unwrap().len() > published_before,
+        "invitation answer published to relay"
+    );
+    account_storage()
+        .delete_queued_outbound_intent(&other_group_intent.id)
+        .unwrap();
+
+    // 4. Worker restart with the blocker still queued: after startup
+    //    maintenance encounters the refusal, unrelated turns stay dormant until
+    //    the blocker clears, then send promptly.
+    let restart_blocker = queued_intent(0x73, &group);
+    account_storage()
+        .put_queued_outbound_intent(&restart_blocker)
+        .unwrap();
+    invalidate_commit(&mut devices.phone, &group, 0x62);
+    assert_eq!(
+        phone_storage().unsent_invitation_decisions().unwrap().len(),
+        1
+    );
+
+    let Devices {
+        _dirs,
+        relay,
+        phone_app,
+        phone,
+        ..
+    } = devices;
+    drop(phone);
+    phone_app.close_storage().unwrap();
+    drop(phone_app);
+
+    let restarted_app = app_at(&_dirs[0], relay.clone());
+    let mut restarted = restarted_app.client("alice").await.unwrap();
+    let restarted_storage = || restarted_app.account_storage("alice").unwrap();
+    assert!(
+        restarted
+            .runtime
+            .has_queued_outbound_intents(&group)
+            .unwrap()
+    );
+    restarted.drive_small_state().await;
+    assert_eq!(
+        restarted_storage()
+            .app_storage()
+            .unsent_invitation_decisions()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        !restarted.invitation_turn_owed(),
+        "restarted worker must stay dormant while blocker remains queued"
+    );
+    for _ in 0..3 {
+        assert!(!restarted.drive_changed_invitation_decisions().await);
+    }
+
+    restarted_storage()
+        .delete_queued_outbound_intent(&restart_blocker.id)
+        .unwrap();
+    assert!(
+        restarted.invitation_turn_owed(),
+        "restarted worker wakes promptly once the blocker clears"
+    );
+    assert!(restarted.drive_changed_invitation_decisions().await);
+    assert!(
+        restarted_storage()
+            .app_storage()
+            .unsent_invitation_decisions()
+            .unwrap()
+            .is_empty()
+    );
+}
