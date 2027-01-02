@@ -4373,3 +4373,265 @@ async fn leaving_full_batch_in_50_40_30_preserves_unaffected_partials_and_avoids
     );
     fx.shutdown().await;
 }
+
+/// Regression for mdk#5271 Datawav review 6588050087: with an inbox, an
+/// unsettled 45-route batch, and an unsettled 10-route batch at floor `FLOOR`
+/// on a relay capped at `max_subscriptions = 4`, removing 1 route from the
+/// 45-route batch and simultaneously joining 1 new route at advancing
+/// `FLOOR + 100` must fit the new route into the 44 survivors (`[45]@FLOOR`),
+/// leaving the untouched 10-route batch live with peak `<= 4`, 0 rejections,
+/// 0 duplicate bytes for the 10-route batch, preserved replay debt, and
+/// continued live delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_unsettled_45_10_leave_and_join_fits_under_cap_of_four() {
+    const FLOOR: u64 = 1_700_000_000;
+    const CAPPED_EVENTS: usize = RELAY_REPLAY_PAGE_LIMIT + 5;
+    const CAP: usize = 4;
+
+    let fx = Fixture::new(LimitConfig {
+        max_subscriptions: CAP,
+        ..LimitConfig::default()
+    })
+    .await;
+    let url = fx.limit.url();
+    let keys = Keys::generate();
+
+    // Seed capped 505-event history in batch 0 (group 1, retained survivor) and
+    // batch 1 (group 45, untouched 10-route batch) so both batches stay
+    // unsettled (`RelayReplay::Delegated`).
+    let mut batch10_ids = HashSet::new();
+    for g in [1usize, 45usize] {
+        for j in 0..CAPPED_EVENTS {
+            let ev = group_event_at(
+                &keys,
+                g,
+                format!("cap-{g}-{j}"),
+                FLOOR + 1 + (j as u64 % 50),
+            );
+            if g == 45 {
+                batch10_ids.insert(ev.id.to_hex());
+            }
+            fx.database.save_event(&ev).await.unwrap();
+        }
+    }
+    let marker = group_event_at(&keys, 55, "join-marker-55".into(), FLOOR + 120);
+    let marker_id = marker.id.to_hex();
+    fx.database.save_event(&marker).await.unwrap();
+
+    // Activate 45-route unsettled batch (groups 0..45) at FLOOR.
+    let mut current: Vec<_> = (0..45).map(|i| fresh_group_route(i, &url)).collect();
+    fx.adapter
+        .activate_account(TransportAccountActivation {
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+            ..fx.activation(&url, current.clone())
+        })
+        .await
+        .unwrap();
+    let d0 = distinct_deliveries(&fx, SETTLE_TIMEOUT).await;
+    assert_eq!(d0, RELAY_REPLAY_PAGE_LIMIT);
+
+    // Join 10-route unsettled batch (groups 45..55) at FLOOR -> 3 live REQs.
+    current.extend((45..55).map(|i| fresh_group_route(i, &url)));
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current.clone(),
+            since: Some(cgka_traits::Timestamp(FLOOR)),
+        })
+        .await
+        .unwrap();
+    let d1 = distinct_deliveries(&fx, SETTLE_TIMEOUT).await;
+    assert_eq!(d1, RELAY_REPLAY_PAGE_LIMIT);
+    let batch10_id = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(45))
+        .await
+        .unwrap();
+    let before = fx.wait_quiet().await;
+    assert_eq!(before.active_now(), 3);
+    assert_eq!(before.rejections_total(), 0);
+    let ev_mark = before.event_log.len();
+
+    // Mixed leave-and-join at advancing floor FLOOR + 100: remove group 0 from
+    // the 45-route batch and add group 55 simultaneously under max_subscriptions = 4.
+    current.remove(0);
+    current.push(fresh_group_route(55, &url));
+    fx.adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: fx.account.clone(),
+            group_subscriptions: current,
+            since: Some(cgka_traits::Timestamp(FLOOR + 100)),
+        })
+        .await
+        .expect("mixed 45/10 leave+join must succeed under max_subscriptions = 4");
+    let got = drain_and_ack_ids(&fx, &HashSet::from([marker_id.clone()])).await;
+    assert!(got.contains(&marker_id));
+
+    let after = fx.wait_quiet().await;
+    let (_, dup10_cnt, dup10_bytes, _) =
+        window_event_accounting(&after, ev_mark, &batch10_ids, None);
+    assert_eq!(
+        (dup10_cnt, dup10_bytes),
+        (0, 0),
+        "untouched 10-route batch must not be replayed"
+    );
+    assert_eq!(after.rejections_total(), 0);
+    assert_eq!(after.total_reqs - before.total_reqs, 1);
+    assert_eq!(after.closes - before.closes, 1);
+    assert_eq!(after.active_now(), 3);
+    assert!(
+        after.peak_active() <= CAP,
+        "peak {} exceeded cap {CAP}",
+        after.peak_active()
+    );
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(45))
+            .await
+            .as_deref(),
+        Some(batch10_id.as_str()),
+        "untouched 10-route batch retains its exact subscription ID"
+    );
+    let merged_id = fx
+        .adapter
+        .group_route_subscription_id(&fx.account, &route(55))
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.adapter
+            .group_route_subscription_id(&fx.account, &route(1))
+            .await
+            .as_deref(),
+        Some(merged_id.as_str()),
+        "new route 55 joined the 44 survivors in one replacement batch"
+    );
+    let merged_since = fx
+        .adapter
+        .take_replay_status(&fx.account)
+        .await
+        .sources()
+        .find(|source| source.id() == merged_id)
+        .expect("merged replacement batch present in replay status")
+        .since();
+    assert_eq!(
+        merged_since, FLOOR,
+        "merged replacement batch preserves the unsettled survivors' older floor"
+    );
+    assert!(
+        !fx.adapter
+            .account_subscription_eose(&fx.account)
+            .await
+            .complete(),
+        "replay debt remains intact"
+    );
+
+    // Verify live delivery on both the untouched 10-route batch and the merged batch.
+    let publisher = fx.publisher().await;
+    let live_10 = group_event_at(&keys, 46, "live-10".into(), FLOOR + 130);
+    let live_new = group_event_at(&keys, 55, "live-55".into(), FLOOR + 131);
+    let live_10_id = live_10.id.to_hex();
+    let live_new_id = live_new.id.to_hex();
+    publisher.send_event(&live_10).await.unwrap();
+    publisher.send_event(&live_new).await.unwrap();
+    let live_got = drain_and_ack_ids(
+        &fx,
+        &HashSet::from([live_10_id.clone(), live_new_id.clone()]),
+    )
+    .await;
+    assert!(live_got.contains(&live_10_id));
+    assert!(live_got.contains(&live_new_id));
+    publisher.shutdown().await;
+    fx.shutdown().await;
+}
+
+/// Regression for mdk#5271 CodeRabbit r5120621325: five retained-floor
+/// families on one relay with `max_subscriptions = 20`, each adding 26 routes
+/// across 4 rounds (520 routes total), stay strictly within the 20-REQ limit
+/// with 0 rejections and 16 committed REQs (1 inbox + 15 group batches) via
+/// bounded multi-victim compaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_families_repeated_26_route_joins_stay_within_20_req_limit() {
+    const BASE_FLOOR: u64 = 1_700_000_000;
+    const CAP: usize = 20;
+
+    let fx = Fixture::new(LimitConfig {
+        max_subscriptions: CAP,
+        ..LimitConfig::default()
+    })
+    .await;
+    let url = fx.limit.url();
+    let keys = Keys::generate();
+
+    let mut current = Vec::new();
+    let mut next_group = 0usize;
+    for f in 0..5usize {
+        let floor = BASE_FLOOR + f as u64 * 10;
+        for _ in 0..26 {
+            current.push(TransportGroupSubscription {
+                group_id: group_id(next_group),
+                transport_group_id: route(next_group),
+                endpoints: vec![TransportEndpoint(url.clone())],
+                retained_since: Some(cgka_traits::Timestamp(floor)),
+            });
+            next_group += 1;
+        }
+    }
+    fx.adapter
+        .activate_account(TransportAccountActivation {
+            since: Some(cgka_traits::Timestamp(BASE_FLOOR + 100)),
+            ..fx.activation(&url, current.clone())
+        })
+        .await
+        .unwrap();
+    let after_r1 = fx.wait_quiet().await;
+    assert_eq!(after_r1.active_now(), 1 + 5);
+    assert_eq!(after_r1.rejections_total(), 0);
+
+    let mut final_markers = HashSet::new();
+    for round in 2..=4usize {
+        for f in 0..5usize {
+            let floor = BASE_FLOOR + f as u64 * 10;
+            let first_in_batch = next_group;
+            for _ in 0..26 {
+                current.push(TransportGroupSubscription {
+                    group_id: group_id(next_group),
+                    transport_group_id: route(next_group),
+                    endpoints: vec![TransportEndpoint(url.clone())],
+                    retained_since: Some(cgka_traits::Timestamp(floor)),
+                });
+                next_group += 1;
+            }
+            if round == 4 {
+                let ev = group_event_at(
+                    &keys,
+                    first_in_batch,
+                    format!("r4-f{f}"),
+                    BASE_FLOOR + 200 + f as u64,
+                );
+                final_markers.insert(ev.id.to_hex());
+                fx.database.save_event(&ev).await.unwrap();
+            }
+            fx.adapter
+                .sync_account_groups(TransportGroupSync {
+                    account_id: fx.account.clone(),
+                    group_subscriptions: current.clone(),
+                    since: Some(cgka_traits::Timestamp(BASE_FLOOR + 100 + round as u64)),
+                })
+                .await
+                .expect("26-route join round must stay within 20-REQ limit");
+            let _ = fx.wait_quiet().await;
+        }
+    }
+
+    let got = drain_and_ack_ids(&fx, &final_markers).await;
+    assert_eq!(got.len(), final_markers.len());
+    let final_stats = fx.wait_quiet().await;
+    assert_eq!(final_stats.rejections_total(), 0);
+    assert_eq!(final_stats.active_now(), 1 + 15);
+    assert!(
+        final_stats.peak_active() <= CAP,
+        "peak {} exceeded cap {CAP}",
+        final_stats.peak_active()
+    );
+    fx.shutdown().await;
+}

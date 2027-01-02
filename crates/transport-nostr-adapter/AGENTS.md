@@ -375,12 +375,14 @@ for reconnect/backoff and relay status mechanics.
   uncommitted dirty/removal/compacting repacks keep their relay spare capacity reserved until commit so a partial
   rollback cannot exceed the relay cap. Untouched partial batches still awaiting their first stored event/EOSE fold at
   zero replay cost; when the spare partial budget would be exceeded, compaction matches live partial batches in the
-  incoming batch's effective accounting family, prefers uniform settled partials (smallest-first) and absorbable
-  mixed-target partials at the target floor, and falls back to debt-preserving compaction of unsettled/delegated
-  partials or dirty same-family batches at the widest existing required floor (never advancing an unsettled batch's
-  floor), folding a victim only when its routes fit into the remaining space of the last issued batch
-  (`issued_count % GROUP_BATCH_ROUTES + victim_routes <= GROUP_BATCH_ROUTES`) so compaction never replays established
-  groups or raises peak REQs without saving a subscription. A replaced route keeps the floor it was issued at, or starts
+  incoming batch's effective accounting family (counting each dirty-batch / planned replacement once by final wire
+  target), first merges into any fitting already-dirty/planned same-family replacement so untouched batches stay live,
+  then prefers uniform settled partials (smallest-first) and absorbable mixed-target partials at the target floor, and
+  falls back to debt-preserving compaction of unsettled/delegated partials at the widest existing required floor (never
+  advancing an unsettled batch's floor). Single victims are folded only when accounting for coexisting routes at the
+  final wire floor strictly saves a REQ without raising peak add-before-close REQs; when caps remain exceeded and no
+  single victim fits, bounded multi-victim compaction folds the smallest subset of settled (Tier 0/1) victims that
+  strictly reduces total REQs within `MAX_MULTI_VICTIM_EXTRA_REQS_PER_RELAY`. A replaced route keeps the floor it was issued at, or starts
   at the sync's floor only when its own batch is settled (`batch_settled`, which relies on `request_admitted`,
   including fence-held claims transferred into `ready_history` on retirement and `transport-nostr`'s fence-capped
   `sync.since`, never from wire EOSE alone); completed coverage alone repacks nothing. Connected dirty batches and target families form one
