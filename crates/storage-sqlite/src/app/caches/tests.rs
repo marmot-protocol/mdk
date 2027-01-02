@@ -1068,6 +1068,146 @@ fn reopen_reprojects_preexisting_stitched_reinit_chains_once_without_touching_ot
     );
 }
 
+/// A database from before marmot#461 stored the highest id of edits tied for
+/// the newest second. The first open afterwards corrects that text, and the
+/// chat-list preview of it, in those rows alone.
+#[test]
+fn reopen_corrects_stored_edit_ties_once_and_leaves_other_rows_alone() {
+    use crate::SqlCipherKey;
+    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_EDIT as EDIT, QUOTE_REF_TAG};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("account.sqlite3");
+    let key = SqlCipherKey::raw([0x93; 32]);
+    let options = SqliteStorageOptions {
+        cipher_memory_security: strict_storage_test_enabled(),
+        ..SqliteStorageOptions::default()
+    };
+    let reopen =
+        || SqliteAccountStorage::open_encrypted_with_options(&path, &key, options.clone()).unwrap();
+    let (old, new, other) = ("21".repeat(16), "22".repeat(16), "29".repeat(16));
+    let row = |store: &SqliteAccountStorage, group: &str, id: &str| {
+        let row = store.app_storage().timeline_message(group, id).unwrap();
+        row.unwrap()
+    };
+
+    let store = reopen();
+    store.app_storage().install_caches(&context()).unwrap();
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, reinitialized, updated_at) VALUES
+                ('{old}', '', 'member', 1, 100), ('{new}', '', 'member', 0, 200), ('{other}', '', 'member', 0, 300);
+             INSERT INTO app_group_reinit_continuity(predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES ('{old}', '{new}', 3, 33, 150);"
+        ))
+        .unwrap();
+    for event in [
+        // Tied across the group's change of ciphersuite.
+        event(&old, "crossing", CHAT, 1, "original", Vec::new()),
+        event(&old, "crossing-z", EDIT, 9, "high", refers_to("crossing")),
+        event(&new, "crossing-a", EDIT, 9, "low", refers_to("crossing")),
+        // A tie below the newest edit decides nothing.
+        event(&new, "settled", CHAT, 20, "original", Vec::new()),
+        event(&new, "settled-a", EDIT, 21, "low", refers_to("settled")),
+        event(&new, "settled-b", EDIT, 21, "high", refers_to("settled")),
+        event(&new, "settled-c", EDIT, 22, "newest", refers_to("settled")),
+        event(&new, "damaged", CHAT, 25, "original", Vec::new()),
+        event(&new, "damaged-a", EDIT, 26, "low", refers_to("damaged")),
+        event(&new, "damaged-z", EDIT, 26, "high", refers_to("damaged")),
+        event(
+            &new,
+            "latest",
+            CHAT,
+            30,
+            "original",
+            vec![vec![QUOTE_REF_TAG.to_owned(), "settled".to_owned()]],
+        ),
+        event(&new, "latest-a", EDIT, 31, "low", refers_to("latest")),
+        event(&new, "latest-z", EDIT, 31, "high", refers_to("latest")),
+        // The same messages sent to an unrelated chat have the same ids.
+        event(&other, "latest", CHAT, 30, "original", Vec::new()),
+        event(&other, "latest-a", EDIT, 31, "low", refers_to("latest")),
+        event(&other, "latest-z", EDIT, 31, "high", refers_to("latest")),
+    ] {
+        let source = format!("{}-{}", event.group_id_hex, event.message_id_hex);
+        store
+            .app_storage()
+            .record_app_event(&StoredAppEvent {
+                source_message_id_hex: Some(source),
+                ..event
+            })
+            .unwrap();
+    }
+    store
+        .app_storage()
+        .refresh_chat_list_rows("aa", &no_mentions)
+        .unwrap();
+    // What the older version stored, damaged source tags of a tied reply and of
+    // an edit newer than a tie, an edit summary that is not text, and a row the
+    // repair must not touch. No unread work is queued.
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "UPDATE message_timeline SET plaintext = 'high',
+                 edit_json = json_set(edit_json, '$.latest_edit_message_id_hex', message_id_hex || '-z')
+             WHERE message_id_hex IN ('crossing', 'latest');
+             UPDATE chat_list_rows SET last_message_preview = 'high'
+             WHERE last_message_id_hex = 'latest';
+             UPDATE app_events SET tags_json = 'not-json' WHERE message_id_hex IN ('latest', 'settled-c');
+             UPDATE message_timeline SET plaintext = 'untouched' WHERE message_id_hex = 'settled';
+             UPDATE message_timeline SET plaintext = 'high', edit_json = x'ff' WHERE message_id_hex = 'damaged';
+             DELETE FROM chat_list_unread_dirty_messages;
+             DELETE FROM cache_schema_versions WHERE cache = 'edit_ties';",
+        )
+        .unwrap();
+    store.close().unwrap();
+
+    let store = reopen();
+    store.app_storage().install_caches(&context()).unwrap();
+    assert!(
+        rows(&store, "SELECT * FROM chat_list_unread_dirty_messages").is_empty(),
+        "queued unread work makes the first chat-list read rebuild every group"
+    );
+    assert_eq!(
+        rows(
+            &store,
+            "SELECT 1 FROM message_timeline WHERE message_id_hex = 'damaged' AND plaintext = 'high'"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(row(&store, &new, "crossing").plaintext, "low");
+    let latest = row(&store, &new, "latest");
+    assert_eq!(latest.plaintext, "low");
+    assert_eq!(latest.edit.unwrap().latest_edit_message_id_hex, "latest-a");
+    assert_eq!(latest.reply_to_message_id_hex.as_deref(), Some("settled"));
+    assert_eq!(row(&store, &other, "latest").plaintext, "low");
+    assert_eq!(row(&store, &new, "settled").plaintext, "untouched");
+    for group in [&new, &other] {
+        let chat = store.app_storage().chat_list_row(group).unwrap().unwrap();
+        assert_eq!(chat.last_message.unwrap().plaintext, "low");
+    }
+
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE message_timeline SET plaintext = 'sentinel', edit_json = json_set(edit_json, '$.latest_edit_message_id_hex', 'latest-z')
+             WHERE message_id_hex = 'latest'",
+            [],
+        )
+        .unwrap();
+    store.app_storage().install_caches(&context()).unwrap();
+    assert_eq!(
+        row(&store, &new, "latest").plaintext,
+        "sentinel",
+        "the repair runs once"
+    );
+}
+
 #[test]
 fn install_caches_cleans_premature_unstitched_reinit_dividers_once() {
     let mut conn = Connection::open_in_memory().unwrap();

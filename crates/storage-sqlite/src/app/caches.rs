@@ -22,20 +22,24 @@
 use crate::SqliteResultExt;
 use crate::app::chat_list::{
     MentionClassifier, rebuild_all_chat_list_rows_tx, rebuild_existing_chat_list_row_for_group_tx,
+    refresh_chat_list_row_for_messages_tx,
 };
 use crate::app::handle::SqliteAppStorage;
 use crate::app::reinit_lineage::{has_any_continuity_tx, resolve_reinit_head_hex_tx};
 use crate::app::timeline::{
-    rebuild_message_timeline_for_group_tx, rebuild_message_timeline_preserving_recovered_tags_tx,
+    correct_stored_edit_tx, rebuild_message_timeline_for_group_tx,
+    rebuild_message_timeline_preserving_recovered_tags_tx,
 };
 use cgka_traits::storage::{StorageError, StorageResult};
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const REINIT_TIMELINE_CONTINUITY_CACHE: &str = "reinit_timeline_continuity";
 const REINIT_TIMELINE_CONTINUITY_VERSION: i64 = 1;
 const REINIT_UNSTITCHED_DIVIDER_CLEANUP_CACHE: &str = "reinit_unstitched_divider_cleanup";
 const REINIT_UNSTITCHED_DIVIDER_CLEANUP_VERSION: i64 = 1;
+const EDIT_TIES_CACHE: &str = "edit_ties";
+const EDIT_TIES_VERSION: i64 = 1;
 
 /// A schema-only cache upgrade from `from_version` to `to_version` (such as
 /// replacing a trigger or index) that leaves every persisted cache row intact.
@@ -154,7 +158,8 @@ impl SqliteAppStorage {
     pub fn install_caches(&self, context: &CacheRebuildContext<'_>) -> StorageResult<()> {
         let timeline_rebuilt = install(self, CACHES, context)?;
         ensure_stitched_reinit_timelines_reprojected(self, timeline_rebuilt, context)?;
-        ensure_unstitched_reinit_dividers_cleaned(self, timeline_rebuilt)
+        ensure_unstitched_reinit_dividers_cleaned(self, timeline_rebuilt)?;
+        ensure_edit_ties_corrected(self, context)
     }
 }
 
@@ -351,6 +356,63 @@ fn ensure_unstitched_reinit_dividers_cleaned(
             REINIT_UNSTITCHED_DIVIDER_CLEANUP_CACHE,
             REINIT_UNSTITCHED_DIVIDER_CLEANUP_VERSION,
         )
+    })
+}
+
+/// Earlier builds showed the highest event id of edits tied for a message's
+/// newest second; the lowest wins (marmot#461). This one-shot pass re-resolves
+/// only messages with tied edits, which it finds from the modifier-edge index
+/// alone, and refreshes the chat-list rows that may quote one it corrected.
+/// That refresh also settles the unread work the correction queued, which would
+/// otherwise make the next chat-list read rebuild every group.
+/// Unrelated groups can hold the same event ids, so each group's copy counts.
+fn ensure_edit_ties_corrected(
+    storage: &SqliteAppStorage,
+    context: &CacheRebuildContext<'_>,
+) -> StorageResult<()> {
+    storage.with_transaction(|| {
+        let conn = storage.lock()?;
+        if installed_version_tx(&conn, EDIT_TIES_CACHE)? == Some(EDIT_TIES_VERSION) {
+            return Ok(());
+        }
+        let tied = conn
+            .prepare(
+                "SELECT DISTINCT group_id_hex, target_message_id_hex
+                 FROM message_modifier_edges
+                 WHERE kind = 1009 AND (target_message_id_hex, recorded_at) IN (
+                     SELECT target_message_id_hex, recorded_at
+                     FROM message_modifier_edges
+                     WHERE kind = 1009
+                     GROUP BY target_message_id_hex, recorded_at
+                     HAVING count(DISTINCT modifier_message_id_hex) > 1)",
+            )
+            .storage()?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?;
+        let mut corrected = BTreeMap::<String, Vec<String>>::new();
+        for (group_id_hex, target) in tied {
+            if correct_stored_edit_tx(&conn, &group_id_hex, &target)? {
+                let head_hex = resolve_reinit_head_hex_tx(&conn, &group_id_hex)?;
+                corrected.entry(head_hex).or_default().push(target);
+            }
+        }
+        for (head_hex, message_ids) in &corrected {
+            refresh_chat_list_row_for_messages_tx(
+                &conn,
+                context.local_account_id_hex,
+                head_hex,
+                message_ids,
+                context.mention_classifier,
+            )?;
+        }
+        if !corrected.is_empty() {
+            crate::app::account_projection::bump_chat_list_write_epoch_tx(&conn)?;
+        }
+        record_version_tx(&conn, EDIT_TIES_CACHE, EDIT_TIES_VERSION)
     })
 }
 

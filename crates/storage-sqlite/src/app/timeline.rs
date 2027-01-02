@@ -20,6 +20,7 @@ pub use chat_history::{
     HistoryImportProvenance, HistoryImportSource, ImportedAppEvent, ImportedFileKey,
     LatestHistoryImport,
 };
+pub(crate) use edits::correct_stored_edit_tx;
 pub use edits::{TimelineEditHistoryPage, TimelineEditSummary, TimelineEditVersion};
 pub use opening::{
     ConversationAnchor, ConversationOpenAnchorOutcome, ConversationOpenError,

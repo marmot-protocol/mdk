@@ -5161,7 +5161,7 @@ impl MarmotAppRuntime {
     /// unless the target is an available chat or NIP-22 comment this account sent
     /// (kind 1111 with a numeric lowercase `k` or a lowercase `e` tag);
     /// recipients remain authoritative. Competing edits resolve by `created_at`,
-    /// then the larger event id. The chat-list preview is
+    /// then the lowest event id. The chat-list preview is
     /// intentionally left untouched so an edit doesn't reorder the
     /// conversation list.
     pub async fn edit_message(

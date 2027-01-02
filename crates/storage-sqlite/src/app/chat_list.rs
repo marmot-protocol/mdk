@@ -1829,7 +1829,7 @@ fn sync_chat_list_row_tx(
     chat_list_row_tx(tx, &head_hex)
 }
 
-fn refresh_chat_list_row_for_messages_tx(
+pub(crate) fn refresh_chat_list_row_for_messages_tx(
     tx: &Connection,
     local_account_id_hex: &str,
     group_id_hex: &str,

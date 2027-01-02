@@ -2,6 +2,7 @@
 use super::*;
 use crate::SqliteAppStorage;
 use cgka_traits::agent_events::AGENT_ITEM_THREAD_ROOT_TAG;
+use std::cmp::Reverse;
 
 /// NIP-22's tags that place an agent item in a thread: `E`/`K`/`P` name the
 /// root, `e`/`k`/`p` the immediate parent (marmot-agents D-121).
@@ -216,7 +217,8 @@ pub(super) fn resolve_in_chain<'a>(
         .collect::<Vec<_>>();
     // An agent item keeps its highest version; `created_at` counts whole
     // seconds and cannot order versions sent within one (D-025). Chat edits
-    // resolve by (second, event id).
+    // resolve by second. The winner comes last: of a tie, an agent item's
+    // greatest event id, a chat edit's lowest (marmot#461).
     versions.sort_by(|a, b| {
         let key = |e: &AcceptedEdit| {
             (
@@ -224,7 +226,10 @@ pub(super) fn resolve_in_chain<'a>(
                 e.version.edited_at,
             )
         };
-        (key(a), &a.version.message_id_hex).cmp(&(key(b), &b.version.message_id_hex))
+        let by_id = a.version.message_id_hex.cmp(&b.version.message_id_hex);
+        key(a)
+            .cmp(&key(b))
+            .then(if agent_item { by_id } else { by_id.reverse() })
     });
     versions
 }
@@ -252,6 +257,62 @@ pub(super) fn accepted_versions_tx(
         &deleted,
         Some(&chain_set),
     ))
+}
+
+/// Give a stored message the edit that beats its shown one on the tie rule: the
+/// same second, a lower event id. Any other result is left alone, so an edit
+/// whose tags no longer decode cannot bring an older text back. Only the row's
+/// text and edit summary are written: it can hold media and reply links that
+/// damaged source tags no longer give. An agent item and a deleted row store no
+/// edit summary, so neither changes.
+pub(crate) fn correct_stored_edit_tx(
+    conn: &Connection,
+    group_id_hex: &str,
+    message_id_hex: &str,
+) -> StorageResult<bool> {
+    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group_id_hex)?;
+    let Some(event) = raw_app_event_chain_tx(conn, &chain, message_id_hex)? else {
+        return Ok(false);
+    };
+    if event.kind == MARMOT_APP_EVENT_KIND_AGENT_ITEM {
+        return Ok(false);
+    }
+    let Some(mut row) = projected_event_row(&event) else {
+        return Ok(false);
+    };
+    let shown = conn
+        .query_row_cached(
+            "SELECT edit_json FROM message_timeline
+             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+            params![&row.group_id_hex, message_id_hex],
+            |row| {
+                // A damaged summary skips this message; it must not fail the open.
+                let json = row.get_ref(0)?.as_str().ok();
+                Ok(json.and_then(|json| serde_json::from_str::<TimelineEditSummary>(json).ok()))
+            },
+        )
+        .optional()
+        .storage()?
+        .flatten();
+    let versions = accepted_versions_tx(conn, &row)?;
+    apply(&mut row, &versions);
+    let (Some(shown), Some(edit)) = (shown, &row.edit) else {
+        return Ok(false);
+    };
+    if edit.edited_at != shown.edited_at
+        || edit.latest_edit_message_id_hex >= shown.latest_edit_message_id_hex
+    {
+        return Ok(false);
+    }
+    let edit_json =
+        serde_json::to_string(edit).map_err(|e| StorageError::Serialization(e.to_string()))?;
+    conn.execute_cached(
+        "UPDATE message_timeline SET plaintext = ?3, edit_json = ?4
+         WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+        params![&row.group_id_hex, message_id_hex, &row.plaintext, edit_json],
+    )
+    .storage()?;
+    Ok(true)
 }
 
 pub(super) fn apply(row: &mut TimelineRow, versions: &[AcceptedEdit]) {
@@ -350,7 +411,9 @@ impl SqliteAppStorage {
                 .map(|accepted| accepted.version)
                 .collect::<Vec<_>>();
             if let Some((at, id)) = before {
-                versions.retain(|v| (v.edited_at, v.message_id_hex.as_str()) < (at, id.as_str()));
+                versions.retain(|v| {
+                    (v.edited_at, Reverse(v.message_id_hex.as_str())) < (at, Reverse(id.as_str()))
+                });
             }
             let has_more_before = versions.len() > limit;
             if has_more_before {

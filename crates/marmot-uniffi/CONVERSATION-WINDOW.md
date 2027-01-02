@@ -274,7 +274,7 @@ off the UI thread. It resolves retained edits scoped to the requested target, th
 not a constant-work history query. Normal screen reads use persisted compact metadata, not that history resolver.
 
 The same account author and exactly one `e` target are required. Invalidated and self-retracted edits are excluded;
-latest inner timestamp wins, with lexicographically greatest event id breaking ties. Removing/invalidation of a
+latest inner timestamp wins, with the lexicographically lowest event id breaking ties. Removing/invalidation of a
 winning edit falls back to the next accepted version, or original content. Deleted/invalidated/hidden targets expose
 no accepted history. Raw kind-1009 events remain available through `messages`, but no longer appear as standalone
 materialized timeline rows. This is a deliberate timeline behavior change; regenerate bindings and update clients
