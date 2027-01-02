@@ -980,9 +980,21 @@ impl AppClient {
                     || self.runtime.has_pending_outbound_fanouts(group_id)?
                 {
                     // Required publication and pending MLS still gate queued
-                    // sends. Other local mutations retain fanout precedence.
+                    // sends. Other local mutations retain fanout precedence,
+                    // but secondary replication cannot hold back a leave.
+                    let fanout_delay = self.runtime.outbound_fanout_retry_delay_ms(group_id)?;
+                    let leave_delay = if fanout_delay.is_some()
+                        && !self
+                            .runtime
+                            .queued_outbound_intents_blocked_by_fanouts(group_id)?
+                    {
+                        self.runtime.leave_redrive_delay_ms(group_id)?
+                    } else {
+                        None
+                    };
                     Ok(ConvergenceScheduleState::PendingOutbound {
-                        retry_after_ms: self.runtime.outbound_fanout_retry_delay_ms(group_id)?,
+                        retry_after_ms: fanout_delay
+                            .map(|delay| leave_delay.map_or(delay, |leave| leave.min(delay))),
                     })
                 } else if queued_outbound
                     || (matches!(
@@ -994,19 +1006,25 @@ impl AppClient {
                         .is_some_and(|request| {
                             request.status == cgka_traits::DisbandRequestStatus::Pending
                         }))
-                    || self.runtime.leave_redrive_owed(group_id)?
                 {
                     // Acceptance stores a separate durable request, not a queued
                     // outbound intent or convergence input. Keep its wakeup so
                     // the next advance can prepare the closing commit. Existing
                     // convergence and frozen publications retain their precedence;
-                    // an unrecoverable group stays paused. A leave request that
-                    // owes its step-down or SelfRemove is the same kind of
-                    // durable request (mdk#3014).
+                    // an unrecoverable group stays paused.
                     Ok(ConvergenceScheduleState::PendingOutbound {
                         retry_after_ms: None,
                     })
                 } else {
+                    // A leave request that owes its step-down or SelfRemove is
+                    // the same kind of durable request (mdk#3014). One that
+                    // waits after a refusal only sets a timer.
+                    let leave_delay = self.runtime.leave_redrive_delay_ms(group_id)?;
+                    if leave_delay == Some(0) {
+                        return Ok(ConvergenceScheduleState::PendingOutbound {
+                            retry_after_ms: None,
+                        });
+                    }
                     // Only an otherwise idle group may use the lifecycle timer.
                     // It cannot shorten a collecting pass or a fanout retry:
                     // advance_convergence cannot stage the removal behind either.
@@ -1018,7 +1036,11 @@ impl AppClient {
                     } else {
                         self.runtime.deferred_peel_cutoff_delay_ms(group_id)?
                     };
-                    match lifecycle_delay.into_iter().chain(deferred_delay).min() {
+                    match [lifecycle_delay, deferred_delay, leave_delay]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                    {
                         Some(0) => Ok(ConvergenceScheduleState::Ready),
                         Some(remaining_ms) => {
                             Ok(ConvergenceScheduleState::Collecting { remaining_ms })

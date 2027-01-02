@@ -771,13 +771,10 @@ async fn session_advance_convergence_surfaces_auto_selfremove_reproposal() {
         .await
         .unwrap();
     assert!(
-        leave.publish.iter().any(|work| matches!(
-            work,
-            PublishWork::Proposal {
-                queued_intent: None,
-                ..
-            }
-        )),
+        leave
+            .publish
+            .iter()
+            .any(|work| matches!(work, PublishWork::Proposal { .. })),
         "initial leave should publish a SelfRemove proposal"
     );
 
@@ -797,13 +794,10 @@ async fn session_advance_convergence_surfaces_auto_selfremove_reproposal() {
     set_quiescence_ms(&mut bob, 0);
     let advanced = bob.advance_convergence(&group_id).await.unwrap();
     assert!(
-        advanced.publish.iter().any(|work| matches!(
-            work,
-            PublishWork::Proposal {
-                queued_intent: None,
-                ..
-            }
-        )),
+        advanced
+            .publish
+            .iter()
+            .any(|work| matches!(work, PublishWork::Proposal { .. })),
         "expected auto SelfRemove re-proposal publish work, got {:?}",
         advanced.publish
     );
@@ -2106,7 +2100,7 @@ async fn configured_recorder_preserves_delivery_source_and_open_health() {
 }
 
 #[tokio::test]
-async fn regenerated_queued_proposal_keeps_its_original_intent() {
+async fn a_drained_leave_retires_its_queued_intent_once_prepared() {
     let dir = relaxed_storage_dir().unwrap();
     let key = raw_test_key("session queued proposal key");
     let (mut alice, mut bob, group_id) = selfremove_pair(&dir, &key, "queued proposal").await;
@@ -2130,18 +2124,21 @@ async fn regenerated_queued_proposal_keeps_its_original_intent() {
         })
         .await
         .unwrap();
-    let [original] = queued.queued.as_slice() else {
-        panic!("leave must queue behind retained convergence input: {queued:?}");
-    };
+    assert_eq!(
+        queued.queued.len(),
+        1,
+        "leave must queue behind retained convergence input"
+    );
     assert!(queued.publish.is_empty());
     set_quiescence_ms(&mut bob, 0);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let advanced = bob.advance_convergence(&group_id).await.unwrap();
         if !advanced.publish.is_empty() {
-            assert!(matches!(advanced.publish.as_slice(),
-                [PublishWork::Proposal { queued_intent: Some(regenerated), .. }]
-                    if regenerated == original));
+            assert!(matches!(
+                advanced.publish.as_slice(),
+                [PublishWork::Proposal { .. }]
+            ));
             break;
         }
         assert!(
@@ -2151,7 +2148,6 @@ async fn regenerated_queued_proposal_keeps_its_original_intent() {
         assert!(advanced.pending_convergence.contains(&group_id));
         tokio::task::yield_now().await;
     }
-    bob.retire_drained_queued_intent(original).unwrap();
     assert!(!bob.has_queued_outbound_intents(&group_id).unwrap());
     assert!(
         bob.advance_convergence(&group_id)

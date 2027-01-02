@@ -3482,7 +3482,9 @@ async fn open_and_group_state_reads_bypass_held_rw_and_record_ro_wait_telemetry(
             group_id: group.clone(),
             requested_at_ms: 777,
             last_proposed_epoch: None,
+            last_proposal: None,
             blocked: None,
+            retry: None,
         })
         .unwrap();
 

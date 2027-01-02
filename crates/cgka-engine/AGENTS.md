@@ -65,6 +65,7 @@ Each module's top-level rustdoc is the source of truth; this is an index.
 | `disband.rs` | Durable terminal group-disband workflow |
 | `reinit.rs` | Two-phase `ReInit` (`0x8010` / `marmot.group.reinit.v1` + `kind 462`/`463` codecs, `0x800e` device-group and legacy-profile exclusion, `Reinitializing -> Recovering -> Reinitialized` convergence settlement with `preflight_convergence_for_staging` and Phase-1/2 `new_group_id` free-id guards, Phase-2 `G_new` construction with rotated `0x8004` and an inline ratchet tree (`complete_reinit_phase2`) or one by reference staged as an encrypted blob before commit (`measure_reinit_phase2_inline_welcomes` / `prepare_reinit_phase2_reference` / `commit_prepared_reinit_phase2` / `abort_prepared_reinit_phase2`, crash leftovers discarded on the next attempt or when Phase 2 is abandoned; `measure_reinit_phase2_before_commit` dry-runs Phase 1 and Phase 2 on an in-memory `OverlayStorage` to measure the inline and by-reference Welcomes before committing), Epoch-1 leaf/signer authentication, durable `(leaf_index, incarnation_start_epoch)` tracking, fail-closed lapse checks, atomic secret/offer erasure, secret-scrubbed `without_secrets()` public read views, non-evicting deferred Welcome retries across transient errors and restarts via `reevaluate_pending_reinit_welcomes` / hydration, and open-time + explicit abandonment sweeps with periodic scheduling deferred to PR 2.3c) |
 | `account_devices_activation.rs` | `SendIntent::EnableAccountDevices`: one admin Commit that requires 0x800d (and removes a stray GroupContext entry under its id) through the AppDataUpdate path; one eligibility check, `account_devices_activation_refusal`, serves the host's read and the refusal before staging, and derives its leaf reason from the same per-account walk as `account_devices_activation_blockers`, which names each blocking account with one reason for the host to disclose; a send queued behind convergence is checked before it is queued, and a drain-time refusal is retired like any other (`queued_intent_refusal.rs`); no `OwnCommitIntent` re-issue |
+| `leave_retry.rs` | When a pending leave that no relay took is sent again: `leave_proposal_refused` (the session reports a SelfRemove every relay refused), the same count for a refused step-down (written in `do_publish_failed_with_fanout`'s transaction), and the wait, 30 s doubling to 1 h per epoch, that `LeaveRequest::retry` carries across restarts |
 | `link_device.rs` | `SendIntent::LinkDevice`: one admin Commit in a device group that adds the KeyPackage a link confirmed and sets its roster entry, through the shared Adds-plus-AppDataUpdates staging, taking nothing from the proposal store; refused unless the group requires 0x800e, the KeyPackage is this account's and supports the group, and the update sets exactly one device entry; never queued (`LinkDeviceUnsettled` while the group settles, an own Commit is in flight or an earlier send is queued); no `OwnCommitIntent` re-issue. Also `SendIntent::UnlinkDevice`, its undo for a link whose new device never committed (D40): one admin Commit removing exactly one listed roster entry and, if the tree still has it, one other leaf of the account, under the same rules |
 | `own_commit_intent.rs` | `OwnCommitIntent` records and re-issue of own commits superseded by branch selection (mdk#1734) |
 | `queued_intent_refusal.rs` | What the outbound drain does with a queued intent whose preparation fails on the settled state (mdk#2694): retire and announce (`GroupEvent::QueuedIntentRefused`) a refusal, keep a failure the device or a closed group-wide gate caused; check an intent's KeyPackages before it is queued (a same-account Add's sibling checks: `check_queued_sibling_add` in `own_account_devices.rs`) |
@@ -452,8 +453,8 @@ owned `GroupContextSnapshot` (exporter secret derived while the state exists) be
   Only `cancel_leave` clears a blocked request, on a `Stable`, settled group (no unresolved convergence input), after
   re-checking the branch rather than the marker. It reads everything before its one durable step, clearing the
   request, and then restores the SelfRemove auto-commit schedules a leaving account dropped without another fallible
-  call. `leave_redrive_owed` is the scheduler's level signal, true also while the stored marker disagrees with the
-  branch, and hydration schedules a group with a restored request; the drain runs the step. A pass that applies a
+  call. `leave_redrive_delay_ms` is the scheduler's level signal, `Some(0)` also while the stored marker disagrees with
+  the branch, and hydration schedules a group with a restored request; the drain runs the step. A pass that applies a
   branch while a request exists schedules the group too: a pass can apply from ingest, where no advance follows to
   re-drive the leave.
   `prepare_superseded_own_commit` leaves a leaving account's lost pure step-down (`is_pure_self_step_down`) to this
@@ -465,6 +466,18 @@ owned `GroupContextSnapshot` (exporter secret derived while the state exists) be
   `invite_leave::admin_leave::a_branch_that_blocks_a_leave_schedules_its_redrive`,
   `invite_leave::a_leave_step_down_excludes_an_authentic_stored_peer_proposal` and marmot-app's `rival_branch_leave`
   tests.
+- **A leave no relay took is sent again after a growing wait.** A SelfRemove or step-down that every relay refused is
+  held by nobody, so no peer finishes the leave. `LeaveRequest::retry` counts the refusals at one epoch, in one write
+  with the reset of `last_proposed_epoch`, or with the step-down's rollback, and the re-drive stages nothing until the
+  wait is over; any other epoch starts afresh. Hydration must not read the refused proposal, still stored as `Sent`, as
+  one that is out. Only the proposal the leave waits on (`LeaveRequest::last_proposal`) and its own step-down
+  (`is_own_step_down`) count, never a late report of an earlier one or another refused commit. The queued row of a
+  drained leave retires in the transaction that stores its SelfRemove (`queued_leave_ids`): beside the request it would
+  keep the scheduler awake for a drain that the leave gate stops. Pinned by
+  `invite_leave::a_refused_leave_waits_only_at_its_epoch_and_not_for_the_user`,
+  `record_write_atomicity::a_queued_leave_retires_with_the_proposal_that_replaces_it`,
+  `invite_leave::admin_leave::an_admins_refused_step_down_is_staged_again_after_a_growing_wait`, marmot-session's
+  `refused_leave.rs` and marmot-app's `a_refused_leave_sleeps_until_its_next_attempt`.
 - **A completed leave that loses a fork is finished by an admin.** The leaver's device may have applied the losing Commit:
   its copy is then removed for good, and it never asks again. So the selected branch's apply transaction queues
   `SendIntent::FinishUndoneLeaves` (`queue_undone_leaves_in`) on each device whose account is an admin there, one for
@@ -627,8 +640,8 @@ owned `GroupContextSnapshot` (exporter secret derived while the state exists) be
   fanout as it stages it (`drained_queued_intent_id`, `OutboundFanout::set_queued_intent`), and hydration restores it
   from the fanout it restores the pending commit from, only while that intent is still queued in the group. So
   confirmation, the size rollback and `publish_not_delivered` retire the right intent after a restart; a fanout staged
-  before the link existed retires none, and the drain prepares its intent once more. A drained application message or
-  proposal names its intent on its fanout the same way (mdk#2332), and the drain and
+  before the link existed retires none, and the drain prepares its intent once more. A drained application message
+  names its intent on its fanout the same way (mdk#2332), and the drain and
   `has_queued_intent_awaiting_preparation` treat an intent a stored `NotApplicable` fanout names as in flight, from
   storage, not from `queued_intent_by_message`, which only covers this process's drain until the fanout is stored. The
   intent retires when the fanout resolves, before the fanout does, and the host keeps the fanout while the intent is

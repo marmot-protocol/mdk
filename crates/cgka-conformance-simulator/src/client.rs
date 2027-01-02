@@ -3682,7 +3682,6 @@ impl HarnessClient {
     }
 
     fn publish_regenerated_proposal(&mut self, msg: TransportMessage) {
-        self.remember_regenerated_intent(&msg);
         self.record_accepted_input(&msg, ScenarioInputKind::Proposal);
         self.bus.send(self.bus_id, msg);
     }

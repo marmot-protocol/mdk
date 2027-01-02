@@ -715,7 +715,9 @@ mod tests {
                 group_id: group_id.clone(),
                 requested_at_ms: 42,
                 last_proposed_epoch: Some(EpochId(0)),
+                last_proposal: None,
                 blocked: None,
+                retry: None,
             },
         );
         engine.valid_proposal_groups.insert(group_id.clone());

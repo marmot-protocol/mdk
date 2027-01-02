@@ -100,10 +100,11 @@ pub const CONVERGENCE_PASS_RETRY_MAX_MS: u64 = 300_000;
 pub const CONVERGENCE_PASS_PARK_AFTER_FAILURES: u32 = 12;
 
 fn convergence_pass_retry_delay_ms(failed_attempts: u32) -> u64 {
-    let doublings = failed_attempts.saturating_sub(1).min(31);
-    CONVERGENCE_PASS_RETRY_BASE_MS
-        .saturating_mul(1_u64 << doublings)
-        .min(CONVERGENCE_PASS_RETRY_MAX_MS)
+    crate::leave_retry::exponential_retry_delay_ms(
+        CONVERGENCE_PASS_RETRY_BASE_MS,
+        CONVERGENCE_PASS_RETRY_MAX_MS,
+        failed_attempts,
+    )
 }
 
 /// Low-cardinality class of a failed attempt's error, for audit records.

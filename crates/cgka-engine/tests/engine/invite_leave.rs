@@ -1570,7 +1570,9 @@ fn recovery_departure_refusal() {
                     group_id: group_id.clone(),
                     requested_at_ms: 1,
                     last_proposed_epoch: None,
+                    last_proposal: None,
                     blocked: None,
+                    retry: None,
                 })
                 .unwrap();
         }
@@ -2549,7 +2551,9 @@ fn removed_device_copy_drops_its_leave_request_through_its_sibling_leaf() {
                 group_id: group_id.clone(),
                 requested_at_ms: 1,
                 last_proposed_epoch: None,
+                last_proposal: None,
                 blocked: None,
+                retry: None,
             })
             .unwrap();
         current_device_on(b"bob", bob_sibling_storage.clone())
@@ -3649,7 +3653,9 @@ fn realization_with_pending_leave_request_attributes_member_left() {
             group_id: group_id.clone(),
             requested_at_ms: 1,
             last_proposed_epoch: None,
+            last_proposal: None,
             blocked: None,
+            retry: None,
         })
         .unwrap();
 
@@ -5279,19 +5285,97 @@ fn a_restored_leave_request_that_owes_a_self_remove_wakes_its_group() {
             group_id: group_id.clone(),
             requested_at_ms: 0,
             last_proposed_epoch: Some(cgka_traits::EpochId(epoch.0 - 1)),
+            last_proposal: None,
             blocked: None,
+            retry: None,
         })
         .unwrap();
 
     drop(bob);
     let mut bob = build_client_on_storage(b"bob", bob_storage);
     bob.hydrate_all_stored_groups().unwrap();
-    assert!(bob.leave_redrive_owed(&group_id).unwrap());
+    assert_eq!(bob.leave_redrive_delay_ms(&group_id).unwrap(), Some(0));
     assert!(bob.drain_pending_convergence_groups().contains(&group_id));
 
     bob.advance_convergence(&group_id).unwrap();
     assert_eq!(bob.drain_auto_proposals().len(), 1, "a fresh SelfRemove");
-    assert!(!bob.leave_redrive_owed(&group_id).unwrap());
+    assert_eq!(bob.leave_redrive_delay_ms(&group_id).unwrap(), None);
+}
+
+/// A refused SelfRemove only holds the leave back at its own epoch, and only
+/// on its own: the user may ask again at once, and a group that moved on gets
+/// a fresh proposal with no wait. Nothing but the proposal the leave waits on
+/// counts as a refusal.
+#[test]
+fn a_refused_leave_waits_only_at_its_epoch_and_not_for_the_user() {
+    let clock = cgka_engine::ManualConvergenceClock::new(1_000, 10_000);
+    let mut alice = build_client(b"alice");
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut bob = build_clock_client(b"bob", storage.clone(), &clock);
+    let group_id = joined_group(&mut alice, "refused leave", &mut [&mut bob]);
+    let leave = |bob: &mut Engine<SqliteAccountStorage>| {
+        let sent = bob.send(SendIntent::Leave {
+            group_id: group_id.clone(),
+        });
+        let SendResult::Proposal { msg } = sent.unwrap() else {
+            panic!("a SelfRemove proposal")
+        };
+        msg.id
+    };
+
+    let proposal = leave(&mut bob);
+    assert_eq!(bob.leave_redrive_delay_ms(&group_id).unwrap(), None);
+    let unknown = MessageId::new(vec![7; 32]);
+    assert_eq!(bob.leave_proposal_refused(&unknown).unwrap(), None);
+    assert_eq!(
+        bob.leave_proposal_refused(&proposal).unwrap(),
+        Some(group_id.clone())
+    );
+    assert_eq!(bob.leave_proposal_refused(&proposal).unwrap(), None);
+    assert_eq!(
+        bob.leave_redrive_delay_ms(&group_id).unwrap(),
+        Some(30_000),
+        "a repeated report counts once"
+    );
+
+    // The mock transport gives equal proposals one id, so store the refused
+    // one under the id a real transport would have given it.
+    let mut refused = storage.get_message(&proposal).unwrap();
+    refused.id = MessageId::new(vec![8; 32]);
+    storage.put_message(&refused).unwrap();
+    let again = leave(&mut bob);
+    assert_eq!(
+        bob.leave_proposal_refused(&refused.id).unwrap(),
+        None,
+        "a late report of an earlier proposal is not about this one"
+    );
+    assert_eq!(bob.leave_redrive_delay_ms(&group_id).unwrap(), None);
+    bob.leave_proposal_refused(&again).unwrap();
+    assert_eq!(bob.leave_redrive_delay_ms(&group_id).unwrap(), Some(60_000));
+
+    let commit = commit_and_confirm(
+        &mut alice,
+        SendIntent::SelfUpdate {
+            group_id: group_id.clone(),
+        },
+    );
+    bob.ingest(commit).unwrap();
+    converge_buffered_commit(&mut bob, &group_id);
+    assert_eq!(bob.leave_redrive_delay_ms(&group_id).unwrap(), Some(0));
+    bob.advance_convergence(&group_id).unwrap();
+    let fresh = bob.drain_auto_proposals().remove(0);
+    bob.leave_proposal_refused(&fresh.id).unwrap();
+    assert_eq!(
+        bob.leave_redrive_delay_ms(&group_id).unwrap(),
+        Some(30_000),
+        "a new epoch counts from the start"
+    );
+    clock.set_wall_ms(0);
+    assert_eq!(
+        bob.leave_redrive_delay_ms(&group_id).unwrap(),
+        Some(0),
+        "a clock set back does not stretch the wait"
+    );
 }
 
 /// The last active admin cannot step down (mdk#3014), so its leave is
@@ -5309,12 +5393,15 @@ fn the_last_admins_leave_is_blocked_until_cancelled() {
             group_id: group_id.clone(),
             requested_at_ms: 0,
             last_proposed_epoch: None,
+            last_proposal: None,
             blocked: None,
+            retry: None,
         })
         .unwrap();
 
-    assert!(
-        alice.leave_redrive_owed(&group_id).unwrap(),
+    assert_eq!(
+        alice.leave_redrive_delay_ms(&group_id).unwrap(),
+        Some(0),
         "a marker not yet recorded keeps a wake owed"
     );
     alice.advance_convergence(&group_id).unwrap();
@@ -5332,7 +5419,7 @@ fn the_last_admins_leave_is_blocked_until_cancelled() {
         Some(LeaveBlockReason::LastActiveAdmin),
         "the marker is durable"
     );
-    assert!(!alice.leave_redrive_owed(&group_id).unwrap());
+    assert_eq!(alice.leave_redrive_delay_ms(&group_id).unwrap(), None);
 
     // An unresolved commit could still change who the admins are, so Cancel
     // waits for the group to settle.
@@ -5384,7 +5471,9 @@ fn cancel_refuses_a_leave_that_can_still_finish() {
             group_id: group_id.clone(),
             requested_at_ms: 0,
             last_proposed_epoch: None,
+            last_proposal: None,
             blocked: Some(LeaveBlockReason::LastActiveAdmin),
+            retry: None,
         })
         .unwrap();
     assert!(
@@ -6267,7 +6356,9 @@ fn a_leave_step_down_excludes_an_authentic_stored_peer_proposal() {
             group_id: gid.clone(),
             requested_at_ms: 0,
             last_proposed_epoch: None,
+            last_proposal: None,
             blocked: None,
+            retry: None,
         })
         .unwrap();
 

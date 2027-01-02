@@ -267,7 +267,9 @@ fn seed_eviction_work(handle: &SqliteAccountStorage, group_id: &GroupId, queued_
             group_id: group_id.clone(),
             requested_at_ms: 1,
             last_proposed_epoch: None,
+            last_proposal: None,
             blocked: None,
+            retry: None,
         })
         .unwrap();
     for tag in 0..queued_count {
@@ -1304,6 +1306,68 @@ fn leave_persistence_failure_rolls_back_every_transactional_write() {
         assert!(
             matches!(retry, Ok(SendResult::Proposal { .. })),
             "write {fail_on_write} must leave the same epoch retryable, got {retry:?}"
+        );
+    }
+}
+
+/// A drained leave hands off to its request in the transaction that stores its
+/// SelfRemove. When the queued row's delete fails, neither is stored and the
+/// next drain prepares it. An admin's queued leave takes the same way once the
+/// account is no admin any more.
+#[test]
+fn a_queued_leave_retires_with_the_proposal_that_replaces_it() {
+    for step_down in [false, true] {
+        let mut alice = build_selfremove_client(b"alice-queued-leave");
+        let faults = FaultStorage::in_memory();
+        let queue_delete_fault = faults.termination_fault.clone();
+        let (mut bob, storage) = faults.selfremove_client(b"bob-queued-leave");
+        let group_id = joined_pair(&mut alice, &mut bob, "queued leave", false);
+        let intent = if step_down {
+            SendIntent::StepDownAndLeave {
+                group_id: group_id.clone(),
+            }
+        } else {
+            SendIntent::Leave {
+                group_id: group_id.clone(),
+            }
+        };
+        storage
+            .put_queued_outbound_intent(&QueuedOutboundIntent {
+                id: MessageId::new(b"queued-leave".to_vec()),
+                group_id: group_id.clone(),
+                intent,
+                created_at_ms: 0,
+                reissue_attempts: 0,
+            })
+            .unwrap();
+        let rows_before = storage.list_messages(&group_id, EpochId(0)).unwrap();
+
+        queue_delete_fault.arm_on_write(1);
+        assert!(matches!(
+            bob.converge_and_drain_queued_outbound_intents(&group_id, 1_000_000),
+            Err(EngineError::Storage(_))
+        ));
+        assert_eq!(queue_delete_fault.remaining(), 0, "the row's delete failed");
+        assert_eq!(queued_intents(&storage, &group_id).len(), 1);
+        assert_eq!(storage.leave_request(&group_id).unwrap(), None);
+        assert_eq!(
+            storage.list_messages(&group_id, EpochId(0)).unwrap(),
+            rows_before
+        );
+
+        let drained = bob
+            .converge_and_drain_queued_outbound_intents(&group_id, 1_000_001)
+            .unwrap();
+        let [SendResult::Proposal { msg }] = drained.as_slice() else {
+            panic!("one SelfRemove proposal, got {drained:?}")
+        };
+        assert!(queued_intents(&storage, &group_id).is_empty());
+        assert_eq!(
+            storage
+                .leave_request(&group_id)
+                .unwrap()
+                .and_then(|request| request.last_proposal),
+            Some(msg.id.clone())
         );
     }
 }
@@ -5092,7 +5156,9 @@ fn a_blocked_leave_retries_its_marker_and_cancel_after_storage_faults() {
             group_id: group_id.clone(),
             requested_at_ms: 0,
             last_proposed_epoch: None,
+            last_proposal: None,
             blocked: None,
+            retry: None,
         })
         .unwrap();
     let stored_marker = || {
@@ -5109,15 +5175,16 @@ fn a_blocked_leave_retries_its_marker_and_cancel_after_storage_faults() {
         .unwrap();
     assert_eq!(leave_write_fault.remaining(), 0, "the marker write failed");
     assert_eq!(stored_marker(), None);
-    assert!(
-        engine.leave_redrive_owed(&group_id).unwrap(),
+    assert_eq!(
+        engine.leave_redrive_delay_ms(&group_id).unwrap(),
+        Some(0),
         "the unrecorded marker keeps a wake owed"
     );
     engine
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_001)
         .unwrap();
     assert_eq!(stored_marker(), Some(LeaveBlockReason::LastActiveAdmin));
-    assert!(!engine.leave_redrive_owed(&group_id).unwrap());
+    assert_eq!(engine.leave_redrive_delay_ms(&group_id).unwrap(), None);
 
     // The read of the schedules that Cancel restores.
     message_list_fault.arm_on_write(1);

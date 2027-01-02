@@ -59,58 +59,7 @@ async fn assert_restart_schedule(required_acks: usize, replay: InboundReplay) {
         .queue_app_message_with_audit_context(group.clone(), payload, None, Default::default())
         .await
         .unwrap();
-    let now = crate::unix_now_seconds() * 1_000;
-    let secondary = TransportEndpoint("wss://secondary.example".into());
-    let mut retained = OutboundFanout::stage(
-        TransportPublishRequest {
-            account_id: account,
-            message: TransportMessage {
-                id: MessageId::new(vec![0xa1; 32]),
-                payload: vec![0xa1],
-                timestamp: Timestamp(100),
-                causal_deps: vec![],
-                source: TransportSource("scheduler-fixture".into()),
-                envelope: TransportEnvelope::GroupMessage {
-                    transport_group_id: group.as_slice().to_vec(),
-                },
-            },
-            target: TransportPublishTarget::Group {
-                group_id: group.clone(),
-                transport_group_id: group.as_slice().to_vec(),
-                endpoints: vec![
-                    TransportEndpoint("wss://relay.example".into()),
-                    secondary.clone(),
-                ],
-            },
-            required_acks,
-        },
-        None,
-        None,
-        now,
-    )
-    .unwrap();
-    retained.mark_attempt_started_at(0, now).unwrap();
-    retained.mark_target_accepted(0).unwrap();
-    retained.mark_attempt_started_at(1, now).unwrap();
-    retained
-        .record_target_failure(
-            1,
-            TransportEndpointFailure {
-                pre_send: false,
-                size_class: None,
-                required_pow_difficulty: None,
-                endpoint: secondary,
-                reason: "acknowledgement unknown".into(),
-                kind: TransportEndpointFailureKind::PossiblyExposed,
-                rejection_category: None,
-            },
-        )
-        .unwrap();
-    client
-        .runtime
-        .session()
-        .put_outbound_fanout(&retained)
-        .unwrap();
+    let retained = retain_second_relay(&mut client, &group, required_acks);
     drop(client);
 
     // Local reopen restores persisted work without an inbound event or network-maintenance drain.
@@ -207,6 +156,99 @@ async fn assert_restart_schedule(required_acks: usize, replay: InboundReplay) {
                 .has_queued_outbound_intents(&group)
                 .unwrap()
         );
+    }
+}
+
+/// Store a message one relay took while the other waits for its next attempt.
+/// With `required_acks` 2 it is still below quorum.
+fn retain_second_relay(
+    client: &mut crate::AppClient,
+    group: &cgka_traits::GroupId,
+    required_acks: usize,
+) -> OutboundFanout {
+    let now = crate::unix_now_seconds() * 1_000;
+    let secondary = TransportEndpoint("wss://secondary.example".into());
+    let mut retained = OutboundFanout::stage(
+        TransportPublishRequest {
+            account_id: client.runtime.session().self_id(),
+            message: TransportMessage {
+                id: MessageId::new(vec![0xa1; 32]),
+                payload: vec![0xa1],
+                timestamp: Timestamp(100),
+                causal_deps: vec![],
+                source: TransportSource("scheduler-fixture".into()),
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: group.as_slice().to_vec(),
+                },
+            },
+            target: TransportPublishTarget::Group {
+                group_id: group.clone(),
+                transport_group_id: group.as_slice().to_vec(),
+                endpoints: vec![
+                    TransportEndpoint("wss://relay.example".into()),
+                    secondary.clone(),
+                ],
+            },
+            required_acks,
+        },
+        None,
+        None,
+        now,
+    )
+    .unwrap();
+    retained.mark_attempt_started_at(0, now).unwrap();
+    retained.mark_target_accepted(0).unwrap();
+    retained.mark_attempt_started_at(1, now).unwrap();
+    retained
+        .record_target_failure(
+            1,
+            TransportEndpointFailure {
+                pre_send: false,
+                size_class: None,
+                required_pow_difficulty: None,
+                endpoint: secondary,
+                reason: "acknowledgement unknown".into(),
+                kind: TransportEndpointFailureKind::PossiblyExposed,
+                rejection_category: None,
+            },
+        )
+        .unwrap();
+    client
+        .runtime
+        .session()
+        .put_outbound_fanout(&retained)
+        .unwrap();
+    retained
+}
+
+/// A message that only waits for its second relay does not hold back a leave
+/// that owes its next step. One below quorum does: nothing is staged behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leave_does_not_inherit_secondary_retry_cutoff() {
+    use cgka_traits::LeaveRequestStorage;
+    for required_acks in [1, 2] {
+        let (_dir, _, _, app) = scripted_account("wss://relay.example");
+        let mut client = client_on_app_relay_plane(&app, "alice").await;
+        let group = solo_group(&mut client, "leave behind a retry").await;
+        retain_second_relay(&mut client, &group, required_acks);
+        app.account_storage("alice")
+            .unwrap()
+            .put_leave_request(&cgka_traits::storage::LeaveRequest {
+                group_id: group.clone(),
+                requested_at_ms: 0,
+                last_proposed_epoch: None,
+                last_proposal: None,
+                blocked: None,
+                retry: None,
+            })
+            .unwrap();
+        let ConvergenceScheduleState::PendingOutbound {
+            retry_after_ms: Some(delay),
+        } = client.convergence_schedule_state(&group).unwrap()
+        else {
+            panic!("the retained message keeps a timer")
+        };
+        assert_eq!(delay == 0, required_acks == 1, "waits {delay} ms");
     }
 }
 

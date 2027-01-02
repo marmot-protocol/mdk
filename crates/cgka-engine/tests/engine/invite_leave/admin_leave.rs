@@ -126,25 +126,73 @@ fn an_admins_leave_is_recorded_before_anything_is_published() {
         .expect("Bob can commit the demoted admin's SelfRemove");
 }
 
-/// A step-down whose publication is refused is rolled back, and the leave
-/// request still owes it: the next drain stages it again rather than leaving
-/// the account an admin with a leave nothing retries.
+/// A step-down no relay takes is rolled back, and the leave request still owes
+/// it: it is staged again after a wait that doubles with each refusal, rather
+/// than on every drain. One that is accepted moves the group on, and the
+/// SelfRemove follows at once.
 #[test]
-fn an_admins_refused_step_down_is_staged_again() {
-    let (mut alice, alice_storage, _bob, gid) =
+fn an_admins_refused_step_down_is_staged_again_after_a_growing_wait() {
+    let (alice, alice_storage, _bob, gid) =
         two_admins(b"refused-step-down-alice", b"refused-step-down-bob");
-    let request = step_down_and_leave(&mut alice, &gid);
+    drop(alice);
+    let clock = cgka_engine::ManualConvergenceClock::new(1_000, 10_000);
+    let open = || {
+        let storage = alice_storage.clone();
+        let mut alice = build_clock_client(b"refused-step-down-alice", storage, &clock);
+        alice.hydrate_all_stored_groups().unwrap();
+        alice
+    };
+    let mut alice = open();
+    step_down_and_leave(&mut alice, &gid);
+
+    for wait_ms in [30_000, 60_000] {
+        alice.advance_convergence(&gid).unwrap();
+        let step_down = alice.drain_auto_publish().remove(0);
+        alice.drain_pending_convergence_groups();
+        alice.publish_failed(step_down.pending).unwrap();
+        assert!(is_admin(&alice, &gid));
+        assert!(alice.drain_pending_convergence_groups().contains(&gid));
+        drop(alice);
+        alice = open();
+        assert_eq!(
+            alice.leave_redrive_delay_ms(&gid).unwrap(),
+            Some(wait_ms),
+            "the wait outlives a restart"
+        );
+
+        clock.advance_ms(wait_ms - 1);
+        alice.advance_convergence(&gid).unwrap();
+        assert!(alice.drain_auto_publish().is_empty(), "staged too early");
+        clock.advance_ms(1);
+        assert_eq!(alice.leave_redrive_delay_ms(&gid).unwrap(), Some(0));
+    }
 
     alice.advance_convergence(&gid).unwrap();
-    let mut staged = alice.drain_auto_publish();
-    assert_eq!(staged.len(), 1, "the step-down");
-    alice.publish_failed(staged.remove(0).pending).unwrap();
-    assert!(is_admin(&alice, &gid));
-    assert_eq!(alice_storage.leave_request(&gid).unwrap(), Some(request));
-    assert!(alice.leave_redrive_owed(&gid).unwrap());
-
+    let step_down = alice.drain_auto_publish().remove(0);
+    alice.confirm_published(step_down.pending).unwrap();
+    assert_eq!(alice.leave_redrive_delay_ms(&gid).unwrap(), Some(0));
     alice.advance_convergence(&gid).unwrap();
-    assert_eq!(alice.drain_auto_publish().len(), 1, "staged again");
+    assert_eq!(alice.drain_auto_proposals().len(), 1, "the SelfRemove");
+    assert_eq!(alice.leave_redrive_delay_ms(&gid).unwrap(), None);
+}
+
+/// Only the step-down a leave staged itself makes it wait. A commit the admin
+/// had in flight when asking to leave says nothing about the leave.
+#[test]
+fn another_refused_commit_does_not_delay_an_admins_leave() {
+    let (mut alice, _storage, _bob, gid) =
+        two_admins(b"refused-rename-alice", b"refused-rename-bob");
+    let SendResult::GroupEvolution { pending, .. } = alice
+        .send(SendIntent::SelfUpdate {
+            group_id: gid.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("a self-update commit")
+    };
+    step_down_and_leave(&mut alice, &gid);
+    alice.publish_failed(pending).unwrap();
+    assert_eq!(alice.leave_redrive_delay_ms(&gid).unwrap(), Some(0));
 }
 
 /// The last active admin cannot step down, so its leave is refused before
@@ -244,7 +292,7 @@ fn a_branch_that_blocks_a_leave_schedules_its_redrive() {
     converge_buffered_commit(&mut alice, &gid);
     assert_eq!(alice.epoch(&gid).unwrap(), bob.epoch(&gid).unwrap());
     assert!(is_admin(&alice, &gid), "bob's branch undid the step-down");
-    assert!(alice.leave_redrive_owed(&gid).unwrap());
+    assert_eq!(alice.leave_redrive_delay_ms(&gid).unwrap(), Some(0));
     assert!(
         alice.drain_pending_convergence_groups().contains(&gid),
         "the selected branch wakes the leave"

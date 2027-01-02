@@ -1870,7 +1870,7 @@ impl<S: StorageProvider> Engine<S> {
             // A prepared artifact is in flight. Publication settlement still
             // owns its durable row.
             let ends_pass = match &result {
-                SendResult::ApplicationMessage { msg, .. } | SendResult::Proposal { msg } => {
+                SendResult::ApplicationMessage { msg, .. } => {
                     self.queued_intent_by_message
                         .insert(msg.id.clone(), (record.group_id, record.id));
                     false
@@ -1882,9 +1882,10 @@ impl<S: StorageProvider> Engine<S> {
                 SendResult::NoChange { .. } => {
                     !self.retire_unchanged_queued_intent(group_id, &record.id)
                 }
-                // Recording an admin's leave already retired its queued row
-                // in the request transaction.
+                // Recording a leave already retired its queued row in the
+                // request transaction.
                 SendResult::LeaveRequested { .. }
+                | SendResult::Proposal { .. }
                 | SendResult::GroupCreated { .. }
                 | SendResult::FoundingGroupCreated { .. }
                 | SendResult::DisbandRequested { .. }
@@ -2237,8 +2238,8 @@ impl<S: StorageProvider> Engine<S> {
         Ok(())
     }
 
-    /// Retire the queued intent a drained application message or proposal
-    /// was prepared from, once the event resolved: a relay accepted it, or
+    /// Retire the queued intent a drained application message was prepared
+    /// from, once the event resolved: a relay accepted it, or
     /// every relay refused it for good (mdk#2332). The event's fanout names
     /// the intent, and later passes over it retire it again, so an intent
     /// already retired counts as retired.
@@ -2812,35 +2813,45 @@ impl<S: StorageProvider> Engine<S> {
             .is_empty())
     }
 
-    /// Whether this group's durable leave request owes its next step: a fresh
-    /// step-down or a SelfRemove the drain would stage now (see
-    /// `next_leave_step`). Runtime schedulers must keep a wakeup armed while
-    /// this holds. The request is neither a queued outbound intent nor a
+    /// Milliseconds until this group's durable leave request owes its next
+    /// step, a fresh step-down or a SelfRemove the drain would then stage (see
+    /// `next_leave_step`): `Some(0)` when it owes it now, later while it waits
+    /// after every relay refused one (see `leave_retry`), and `None` when it
+    /// owes nothing. Runtime schedulers must keep a wakeup armed while this is
+    /// `Some`. The request is neither a queued outbound intent nor a
     /// convergence input, so once the step-down a leave staged has merged, a
     /// quiet group otherwise reads as idle and its SelfRemove is never sent.
     /// A stored blocked marker the selected branch no longer matches is owed
-    /// too, so a marker write that failed is retried rather than left stale.
-    pub fn leave_redrive_owed(&mut self, group_id: &GroupId) -> Result<bool, EngineError> {
+    /// now, so a marker write that failed is retried rather than left stale.
+    pub fn leave_redrive_delay_ms(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<Option<u64>, EngineError> {
         if self.quarantined_reason(group_id).is_some() || self.unhydrated_groups.contains(group_id)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(request) = self.load_leave_request_state(group_id)? else {
-            return Ok(false);
+            return Ok(None);
         };
         if let Some(state) = self.epoch_manager.state(group_id)
             && !state.is_stable()
         {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(group) = self.stored_group_record(group_id)? else {
-            return Ok(false);
+            return Ok(None);
         };
         if !crate::identity::local_copy_is_member(&group, self.identity.self_id()) {
-            return Ok(false);
+            return Ok(None);
         }
         let step = self.next_leave_step(group_id, &request, group.epoch)?;
-        Ok(step.is_owed() || request.blocked != step.blocked())
+        if request.blocked != step.blocked() {
+            return Ok(Some(0));
+        }
+        Ok(step
+            .is_owed()
+            .then(|| self.leave_retry_delay_ms(&request, group.epoch)))
     }
 
     /// Why this group's durable leave request is blocked, as the leave
@@ -5671,7 +5682,9 @@ impl<S: StorageProvider> Engine<S> {
                     group_id: group_id.clone(),
                     requested_at_ms: record.created_at_ms,
                     last_proposed_epoch: None,
+                    last_proposal: None,
                     blocked: None,
+                    retry: None,
                 })?;
                 break;
             }

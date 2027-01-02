@@ -4859,7 +4859,9 @@ impl<S: StorageProvider> Engine<S> {
                 if let Some(mut request) = storage.leave_request(&group_id)? {
                     preserved_disband_or_leave = true;
                     request.last_proposed_epoch = None;
+                    request.last_proposal = None;
                     request.blocked = None;
+                    request.retry = None;
                     storage.put_leave_request(&request)?;
                     restored_leave_request = Some(request);
                 }

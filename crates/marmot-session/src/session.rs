@@ -595,7 +595,6 @@ pub enum PublishWork {
     },
     Proposal {
         msg: TransportMessage,
-        queued_intent: Option<QueuedIntentRef>,
     },
     GroupEvolution {
         msg: TransportMessage,
@@ -611,7 +610,9 @@ pub enum PublishWork {
     /// session. Only those that sealed are listed: one whose seal failed stays
     /// owed and unsealed, and maintenance seals and sends it later, so this is
     /// not a complete list of the founding recipients.
-    FoundingGroupCreated { welcomes: Vec<TransportMessage> },
+    FoundingGroupCreated {
+        welcomes: Vec<TransportMessage>,
+    },
     AutoPublish {
         msg: TransportMessage,
         pending: PendingStateRef,
@@ -3704,9 +3705,17 @@ impl AccountDeviceSession {
             .reissue_invite_with_key_packages(commit_id, packages)?)
     }
 
-    /// See `Engine::leave_redrive_owed`.
-    pub fn leave_redrive_owed(&mut self, group_id: &GroupId) -> SessionResult<bool> {
-        Ok(self.engine.leave_redrive_owed(group_id)?)
+    /// See `Engine::leave_redrive_delay_ms`.
+    pub fn leave_redrive_delay_ms(&mut self, group_id: &GroupId) -> SessionResult<Option<u64>> {
+        Ok(self.engine.leave_redrive_delay_ms(group_id)?)
+    }
+
+    /// See `Engine::leave_proposal_refused`.
+    pub(crate) fn leave_proposal_refused(
+        &mut self,
+        message_id: &MessageId,
+    ) -> SessionResult<Option<GroupId>> {
+        Ok(self.engine.leave_proposal_refused(message_id)?)
     }
 
     /// See `Engine::cancel_leave`.
@@ -5008,10 +5017,7 @@ impl AccountDeviceSession {
                     });
                 }
                 SendResult::Proposal { msg } => {
-                    let queued_intent = self.regenerated_intent(&msg.id);
-                    effects
-                        .publish
-                        .push(PublishWork::Proposal { msg, queued_intent });
+                    effects.publish.push(PublishWork::Proposal { msg });
                 }
                 SendResult::GroupEvolution {
                     msg,
@@ -5045,10 +5051,7 @@ impl AccountDeviceSession {
             });
         }
         for msg in self.engine.drain_auto_proposals() {
-            effects.publish.push(PublishWork::Proposal {
-                msg,
-                queued_intent: None,
-            });
+            effects.publish.push(PublishWork::Proposal { msg });
         }
         effects
             .pending_convergence

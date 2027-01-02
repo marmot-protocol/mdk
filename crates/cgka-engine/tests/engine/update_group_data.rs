@@ -1231,7 +1231,15 @@ fn update_group_data_publish_failed_rolls_back() {
 /// envelope. Only the confirmed copy can represent this epoch transition.
 #[test]
 fn confirmed_step_down_survives_convergence_after_a_refused_copy() {
-    let (mut alice, storage, mut bob, _, gid) = create_admin_pair_with_peeler(ephemeral_peeler);
+    let (alice, storage, mut bob, _, gid) = create_admin_pair_with_peeler(ephemeral_peeler);
+    drop(alice);
+    let clock = cgka_engine::ManualConvergenceClock::new(1_000, 10_000);
+    let mut alice = legacy_builder(b"alice", storage.clone())
+        .peeler(ephemeral_peeler())
+        .convergence_clock(std::sync::Arc::new(clock.clone()))
+        .build()
+        .unwrap();
+    alice.hydrate_all_stored_groups().unwrap();
     let parent = alice.epoch(&gid).unwrap();
     alice
         .send(SendIntent::StepDownAndLeave {
@@ -1242,6 +1250,7 @@ fn confirmed_step_down_survives_convergence_after_a_refused_copy() {
     let refused = alice.drain_auto_publish().pop().unwrap();
     alice.publish_failed(refused.pending).unwrap();
 
+    clock.advance_ms(alice.leave_redrive_delay_ms(&gid).unwrap().unwrap());
     alice.advance_convergence(&gid).unwrap();
     let accepted = alice.drain_auto_publish().pop().unwrap();
     assert_eq!(accepted.msg.payload, refused.msg.payload);

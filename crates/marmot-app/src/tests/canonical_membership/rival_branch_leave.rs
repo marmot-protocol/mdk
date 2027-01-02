@@ -141,6 +141,10 @@ impl Fork {
 
     /// One scheduler wake: advance convergence and observe its effects.
     async fn wake(&mut self, index: usize) {
+        self.try_wake(index).await.unwrap();
+    }
+
+    async fn try_wake(&mut self, index: usize) -> Result<(), crate::AppError> {
         let client = &mut self.clients[index];
         let effects = client
             .runtime
@@ -150,7 +154,7 @@ impl Fork {
         client
             .observe_drained_session_events(&effects)
             .await
-            .unwrap();
+            .map(drop)
     }
 
     pub(super) async fn advance(&mut self, index: usize) {
@@ -459,6 +463,53 @@ fn a_member_who_left_on_a_losing_branch_reaches_the_winning_branch_and_leaves() 
         // On the winning branch the leave goes ahead: alice commits carol's
         // SelfRemove and carol's copy reads removed.
         fork.until_removed(2, &[2, 0]).await;
+    });
+}
+
+/// Every relay refuses carol's leave. Until the next attempt is due her group
+/// only holds a timer, and once a relay accepted one it holds nothing.
+#[test]
+fn a_refused_leave_sleeps_until_its_next_attempt() {
+    run_composed_app_runtime_test("refused-member-leave", || async {
+        let mut fork = Fork::new().await;
+        let group = fork.group.clone();
+        let refuse_next = |fork: &Fork| {
+            fork.relay
+                .reject_next_publish
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        let schedule =
+            |fork: &mut Fork| fork.clients[2].convergence_schedule_state(&group).unwrap();
+        let due = crate::ConvergenceScheduleState::PendingOutbound {
+            retry_after_ms: None,
+        };
+        refuse_next(&fork);
+        assert!(fork.clients[2].leave_group(&group).await.is_err());
+        assert!(fork.leaving(2));
+
+        for (wait_ms, refused) in [(30_000, true), (60_000, false)] {
+            // The worker wakes early after a failed pass. That wake sends
+            // nothing and leaves the timer where it was.
+            let published = fork.published();
+            fork.wake(2).await;
+            assert_eq!(fork.published(), published);
+            assert_eq!(
+                schedule(&mut fork),
+                crate::ConvergenceScheduleState::Collecting {
+                    remaining_ms: wait_ms
+                }
+            );
+            fork.clock.advance_ms(wait_ms);
+            assert_eq!(schedule(&mut fork), due);
+            if refused {
+                refuse_next(&fork);
+            }
+            assert_eq!(fork.try_wake(2).await.is_err(), refused);
+        }
+        assert_eq!(schedule(&mut fork), crate::ConvergenceScheduleState::Idle);
+
+        fork.until_removed(2, &[2, 0]).await;
+        assert_eq!(schedule(&mut fork), crate::ConvergenceScheduleState::Idle);
     });
 }
 

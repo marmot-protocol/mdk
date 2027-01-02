@@ -4320,7 +4320,7 @@ impl<S: StorageProvider> Engine<S> {
                 .reinitializing_in_progress(group_id)
                 .map_err(|_| GroupHydrationQuarantineReason::GroupRecordLoadFailed)?;
         // A leave request may owe a step-down or SelfRemove that nothing else
-        // records; the scheduler reads `leave_redrive_owed` to decide.
+        // records; the scheduler reads `leave_redrive_delay_ms` to decide.
         let has_leave_request = self.leave_requests.contains_key(group_id);
         if has_queued_intents
             || has_convergence_inputs
@@ -4861,29 +4861,34 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         if let Some(mut request) = self.storage.leave_request(group_id)? {
+            // A SelfRemove that every relay refused stays stored as sent, but
+            // nobody holds it, so the leave still owes one at this epoch.
+            let refused = request
+                .retry
+                .as_ref()
+                .is_some_and(|retry| retry.epoch == group.epoch);
             if request.last_proposed_epoch.is_none()
-                && self.sent_self_remove_leaving_gate_should_restore(
-                    mls_group,
-                    group,
-                    stored_message_records,
-                )?
+                && !refused
+                && let Some(sent) =
+                    self.sent_self_remove_to_restore(mls_group, group, stored_message_records)?
             {
                 request.last_proposed_epoch = Some(group.epoch);
+                request.last_proposal = Some(sent);
                 self.storage.put_leave_request(&request)?;
             }
             return Ok(Some(request));
         }
 
-        if self.sent_self_remove_leaving_gate_should_restore(
-            mls_group,
-            group,
-            stored_message_records,
-        )? {
+        if let Some(sent) =
+            self.sent_self_remove_to_restore(mls_group, group, stored_message_records)?
+        {
             let request = LeaveRequest {
                 group_id: group_id.clone(),
                 requested_at_ms: self.convergence_now_ms(),
                 last_proposed_epoch: Some(group.epoch),
+                last_proposal: Some(sent),
                 blocked: None,
+                retry: None,
             };
             self.storage.put_leave_request(&request)?;
             return Ok(Some(request));
@@ -5004,14 +5009,15 @@ impl<S: StorageProvider> Engine<S> {
         Ok(())
     }
 
-    fn sent_self_remove_leaving_gate_should_restore(
+    /// The SelfRemove this device already sent for the group's present state.
+    fn sent_self_remove_to_restore(
         &self,
         mls_group: &mut openmls::group::MlsGroup,
         group: &Group,
         stored_message_records: &[cgka_traits::message::MessageRecord],
-    ) -> Result<bool, StorageError> {
+    ) -> Result<Option<MessageId>, StorageError> {
         if !crate::identity::local_copy_is_member(group, self.identity.self_id()) {
-            return Ok(false);
+            return Ok(None);
         }
 
         for record in stored_message_records {
@@ -5046,11 +5052,11 @@ impl<S: StorageProvider> Engine<S> {
                 && matches!(queued.proposal(), Proposal::SelfRemove)
                 && crate::app_components::authorize_standalone_proposal(mls_group, &queued).is_ok()
             {
-                return Ok(true);
+                return Ok(Some(record.id.clone()));
             }
         }
 
-        Ok(false)
+        Ok(None)
     }
 
     /// Record a hydration quarantine and keep the deferred-peel account total
