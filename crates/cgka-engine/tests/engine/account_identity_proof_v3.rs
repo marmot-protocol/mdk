@@ -36,6 +36,7 @@ use cgka_engine::account_identity_proof::{
     AccountIdentityProofV3Signer,
 };
 use cgka_engine::canonicalization::ConvergenceStatus;
+use cgka_engine::commit_class::{CommitAuthorityError, authorize_staged_commit};
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
 use cgka_engine::reinit::{
@@ -106,7 +107,7 @@ const OPTIONAL_TEST_COMPONENT: AppComponentId = 0x8004;
 use crate::multi_suite::PQ_SUITE;
 use crate::multi_suite::{
     found_and_join, load_mls_group, parse_mls_key_package, publish_self_update, reinit_components,
-    routed_group,
+    routed_group, stored_private_packages,
 };
 
 const PEELER: MockPeeler = MockPeeler::DEFAULT.with_id(sha256_id);
@@ -2952,6 +2953,258 @@ fn pq_reinit_require_v3_and_keep_v2_transition_and_rejection() {
     assert!(alice_new_reqs.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
     assert!(alice_new_reqs.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
     assert_eq!(carol_new_reqs, alice_new_reqs);
+}
+
+/// A ReInit that drops `0x8009` and newly requires `0x8011`, sent to a group
+/// where Carol's leaf advertises `0x8011` without carrying a proof
+/// (`protocol-core/reinit.md`, "Conformance cases for `0x8009` omission"):
+/// receivers follow it, because each proof is checked on the successor's own
+/// tree, where one bad leaf refuses the join. This engine still does not start
+/// such a ReInit. Regression: receivers refused the Commit, and so stayed
+/// behind in the old group.
+#[test]
+fn a_v3_reinit_needs_only_support_in_the_old_group_and_proofs_in_the_new_one() {
+    let now_secs = SystemWallClock.now().0;
+    let clock = FixedClock::at(now_secs);
+    let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut alice = build_pq_client(
+        b"v3-support-alice",
+        alice_storage.clone(),
+        ProofMode::Dual,
+        &clock,
+    );
+    let mut bob = build_pq_client(
+        b"v3-support-bob",
+        bob_storage.clone(),
+        ProofMode::Dual,
+        &clock,
+    );
+    let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let open_carol =
+        |mode| build_pq_client(b"v3-support-carol", carol_storage.clone(), mode, &clock);
+    let mut carol = open_carol(ProofMode::V2Only);
+    let members = vec![
+        bob.fresh_key_package().unwrap(),
+        carol.fresh_key_package().unwrap(),
+    ];
+    let gid = found_and_join(
+        &mut alice,
+        group_request("V3 Support", members),
+        [&mut bob, &mut carol],
+    );
+
+    drop(carol);
+    let mut carol = open_carol(ProofMode::Dual);
+    carol.hydrate_all_stored_groups().unwrap();
+    let update = publish_self_update(&mut carol, &gid);
+    let carol_leaf = load_mls_group(&carol_storage, &gid)
+        .own_leaf_node()
+        .unwrap()
+        .extensions()
+        .clone();
+    let proofless = raw_commit(
+        &carol_storage,
+        &carol.self_id(),
+        &gid,
+        vec![],
+        vec![],
+        Some(with_v3_entry(&carol_leaf, None)),
+        true,
+    );
+    drop(carol);
+    for member in [&mut alice, &mut bob] {
+        deliver_commit(member, &gid, update.clone());
+        deliver_commit(member, &gid, proofless.clone());
+    }
+    let mut carol = open_carol(ProofMode::Dual);
+    carol.hydrate_all_stored_groups().unwrap();
+
+    exchange_offer(&mut alice, &mut bob, &gid, now_secs, "e".repeat(64));
+    exchange_offer(&mut alice, &mut carol, &gid, now_secs, "f".repeat(64));
+    let refusal = alice.prepare_reinit_commit_with_account_proof_transition(
+        &gid,
+        PQ_SUITE,
+        None,
+        ReInitAccountProofTransition::RequireV3Only,
+    );
+    assert!(
+        matches!(
+            refusal,
+            Err(EngineError::ReInitAuthorizationFailed(
+                "reinit_leaf_missing_required_account_proof"
+            ))
+        ),
+        "{refusal:?}"
+    );
+
+    // Another client's creator, whose staged offers are its evidence, goes on.
+    let crypto = new_crypto();
+    let provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
+    let creator_kp =
+        parse_mls_key_package(&alice.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap());
+    let creator_leaf = creator_kp.leaf_node().clone();
+    let creator_signer = signer_for(&alice_storage, &alice.self_id(), PQ_SUITE);
+    let mut old_group = load_mls_group(&alice_storage, &gid);
+    let old_signer = signer_for(&alice_storage, &alice.self_id(), DEFAULT_CIPHERSUITE);
+    let reinit_requiring = |parent: &MlsGroup, proofs: &[AppComponentId]| {
+        let mut dict = parent
+            .extensions()
+            .app_data_dictionary()
+            .unwrap()
+            .dictionary()
+            .clone();
+        let mut required = required_component_set(&alice, &gid);
+        required.remove(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+        required.extend(proofs);
+        required.insert(GROUP_REINIT_COMPONENT_ID);
+        dict.insert(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&required),
+        );
+        dict.insert(
+            GROUP_REINIT_COMPONENT_ID,
+            encode_group_reinit_origin_v1(&GroupReInitOriginV1 {
+                old_group_id: gid.as_slice().to_vec(),
+                old_group_epoch: parent.epoch().as_u64() + 1,
+                primary_creator_signature_key: creator_signer.public().to_vec(),
+            })
+            .unwrap(),
+        );
+        let capabilities = parent.extensions().required_capabilities().unwrap();
+        ReInitProposal::new(
+            openmls::group::GroupId::from_slice(&[0x58; 16]),
+            ProtocolVersion::Mls10,
+            PQ_SUITE,
+            Extensions::from_vec(vec![
+                Extension::RequiredCapabilities(capabilities.clone()),
+                Extension::AppDataDictionary(AppDataDictionaryExtension::new(dict)),
+            ])
+            .unwrap(),
+        )
+    };
+    let commit = |group: &mut MlsGroup, proposal: ReInitProposal| {
+        let bundle = group
+            .commit_builder()
+            .consume_proposal_store(false)
+            .force_self_update(false)
+            .add_proposal(Proposal::re_init(proposal))
+            .load_psks(provider.storage())
+            .unwrap()
+            .build(provider.crypto(), &old_signer, |_| true)
+            .unwrap()
+            .stage_commit(&provider)
+            .unwrap();
+        wrap_raw_mls(
+            &gid,
+            bundle.into_messages().0.tls_serialize_detached().unwrap(),
+        )
+    };
+
+    // (a) Dropping 0x8009 without requiring 0x8011 is refused.
+    let unproven = reinit_requiring(&old_group, &[]);
+    let msg = commit(&mut old_group, unproven);
+    let authority = authorize_staged_commit(
+        &old_group,
+        &gid,
+        Some(old_group.own_leaf_index()),
+        Some(&alice.self_id()),
+        old_group.pending_commit().unwrap(),
+    );
+    assert!(
+        matches!(
+            authority,
+            Err(CommitAuthorityError::Proposal(
+                ProposalRejectionCategory::AuthorizationFailed
+            ))
+        ),
+        "{authority:?}"
+    );
+    old_group.clear_pending_commit(provider.storage()).unwrap();
+    expect_commit_dropped(&mut bob, &gid, msg);
+
+    // (b) Requiring 0x8011, which every leaf advertises, is followed.
+    let proposal = reinit_requiring(&old_group, &[ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID]);
+    let msg = commit(&mut old_group, proposal.clone());
+    old_group.merge_pending_commit(&provider).unwrap();
+    bob.ingest(msg).unwrap();
+    let pass = bob
+        .converge_stored_openmls_messages_at(&gid, now_secs.saturating_mul(1_000) + 60_000)
+        .unwrap();
+    assert_eq!(pass.accepted_commits.len(), 1, "{pass:?}");
+    let new_gid = GroupId::new(vec![0x58; 16]);
+    assert_eq!(
+        bob.reinit_tombstone(&gid).unwrap().unwrap().new_group_id,
+        new_gid
+    );
+
+    // (c) The successor's tree must prove every leaf.
+    let reinit_info = old_group.reinit_info(proposal).unwrap();
+    let offers: Vec<_> = alice_storage
+        .get_group(&gid)
+        .unwrap()
+        .reinit_offers
+        .into_iter()
+        .map(|offer| cgka_traits::engine::KeyPackage::new(offer.key_package_bytes))
+        .map(|offer| parse_mls_key_package(&offer))
+        .collect();
+    assert_eq!(offers.len(), 2);
+    let welcome_with_creator_leaf = |extensions: Extensions<LeafNode>| {
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let provider =
+            EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
+        let (_, bundle) = MlsGroup::builder()
+            .with_capabilities(creator_leaf.capabilities().clone())
+            .with_leaf_node_extensions(extensions)
+            .unwrap()
+            .use_ratchet_tree_extension(true)
+            .reinit(reinit_info.clone())
+            .force_self_update(false)
+            .build_reinit(
+                &provider,
+                &creator_signer.signer(provider.crypto()),
+                CredentialWithKey {
+                    credential: creator_leaf.credential().clone(),
+                    signature_key: creator_leaf.signature_key().clone(),
+                },
+                offers.clone(),
+            )
+            .unwrap();
+        let welcome = bundle.into_messages().1.unwrap();
+        welcome.tls_serialize_detached().unwrap()
+    };
+    let proven = creator_leaf.extensions().clone();
+    let mut broken = proven
+        .app_data_dictionary()
+        .unwrap()
+        .dictionary()
+        .get(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+        .unwrap()
+        .to_vec();
+    *broken.last_mut().unwrap() ^= 1;
+    let retained = stored_private_packages(&bob_storage);
+    assert_eq!(retained.len(), 1);
+    let bob_id = bob.self_id();
+    for (label, entry) in [("missing", None), ("invalid", Some(broken))] {
+        let welcome = welcome_with_creator_leaf(with_v3_entry(&proven, entry));
+        let refusal = join_raw(&mut bob, crafted_welcome(welcome, bob_id.clone()));
+        assert!(
+            matches!(refusal, Err(EngineError::InvalidAccountIdentityProof(_))),
+            "{label}: {refusal:?}"
+        );
+        assert_eq!(stored_private_packages(&bob_storage), retained, "{label}");
+        let tombstone = bob.reinit_tombstone(&gid).unwrap().unwrap();
+        assert!(!tombstone.resumption_psk_erased, "{label}");
+    }
+    let welcome = welcome_with_creator_leaf(proven);
+    assert_eq!(
+        join_raw(&mut bob, crafted_welcome(welcome, bob_id)).unwrap(),
+        new_gid
+    );
+    let required = required_component_set(&bob, &new_gid);
+    assert!(required.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
+    assert!(!required.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
 }
 
 #[test]

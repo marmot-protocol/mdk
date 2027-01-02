@@ -120,7 +120,7 @@ pub(super) fn load_mls_group(storage: &SqliteAccountStorage, gid: &GroupId) -> M
         .expect("OpenMLS group exists")
 }
 
-fn stored_private_packages(
+pub(super) fn stored_private_packages(
     storage: &SqliteAccountStorage,
 ) -> Vec<cgka_traits::storage::IssuedPrivateKeyPackage> {
     storage
