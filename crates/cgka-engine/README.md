@@ -42,7 +42,7 @@ See [device linking](../cli/README.md#device-linking).
 - Answers `feature_status` and `upgradeable_capabilities` from every current leaf of the ratchet tree, so each device
   of an account counts on its own.
 - Stages SelfRemove-only commits for eligible remaining members, keeps durable local leave requests gated, and
-  re-proposes stale SelfRemove proposals for newer epochs.
+  re-proposes stale SelfRemove proposals for newer epochs, and after a growing wait those that every relay refused.
 
 It does **not** do transport (plug in a `TransportPeeler`), persistence beyond `StorageProvider` (pair with
 [`storage-sqlite`](../storage-sqlite/README.md); tests use its in-memory mode), CLI, FFI, or application logic.

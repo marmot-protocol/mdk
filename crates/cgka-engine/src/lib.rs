@@ -75,6 +75,7 @@ mod interrupted_rewinds;
 mod invitation_admission;
 pub mod key_package;
 pub mod leaf_advertisement;
+mod leave_retry;
 mod link_device;
 pub mod maintenance;
 mod membership_effects;

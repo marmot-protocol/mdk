@@ -2147,7 +2147,9 @@ async fn group_conversation_snapshot_reports_leave_lifecycle_and_publishes_read_
         group_id: group.clone(),
         requested_at_ms: 1_700_000_001_000,
         last_proposed_epoch: None,
+        last_proposal: None,
         blocked: None,
+        retry: None,
     };
     storage.put_leave_request(&pending).unwrap();
     client.publish_read_state();

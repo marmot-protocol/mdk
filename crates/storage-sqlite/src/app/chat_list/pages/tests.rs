@@ -50,7 +50,9 @@ fn leave_request(group_id: GroupId) -> LeaveRequest {
         group_id,
         requested_at_ms: 123,
         last_proposed_epoch: None,
+        last_proposal: None,
         blocked: None,
+        retry: None,
     }
 }
 
@@ -198,7 +200,9 @@ fn a_blocked_leave_lists_as_blocked() {
             group_id: group,
             requested_at_ms: 123,
             last_proposed_epoch: None,
+            last_proposal: None,
             blocked: Some(cgka_traits::storage::LeaveBlockReason::LastActiveAdmin),
+            retry: None,
         })
         .unwrap();
     let rows = page(&store.app_storage(), ChatListView::Left).rows;

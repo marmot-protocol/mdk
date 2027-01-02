@@ -990,10 +990,11 @@ where
         Ok(self.session.deferred_peel_cutoff_delay_ms(group_id)?)
     }
 
-    /// Whether this group's durable leave request owes its next step;
-    /// schedulers must keep a wakeup armed while this holds.
-    pub fn leave_redrive_owed(&mut self, group_id: &GroupId) -> AccountResult<bool> {
-        Ok(self.session.leave_redrive_owed(group_id)?)
+    /// Milliseconds until this group's durable leave request owes its next
+    /// step; schedulers must keep a wakeup armed while this is `Some`. See
+    /// `Engine::leave_redrive_delay_ms`.
+    pub fn leave_redrive_delay_ms(&mut self, group_id: &GroupId) -> AccountResult<Option<u64>> {
+        Ok(self.session.leave_redrive_delay_ms(group_id)?)
     }
 
     /// Cancel this group's blocked leave on this device; see

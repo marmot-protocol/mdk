@@ -1204,7 +1204,9 @@ fn direct_conversation_candidates_carry_a_queued_leave() {
             group_id: engine_id,
             requested_at_ms: 123,
             last_proposed_epoch: None,
+            last_proposal: None,
             blocked: None,
+            retry: None,
         })
         .unwrap();
     let candidates = app.direct_conversation_candidate_rows(&peer).unwrap();
@@ -3727,7 +3729,9 @@ fn chat_list_rows_report_the_durable_leave_request_at_read_time() {
             group_id: group_id.clone(),
             requested_at_ms: 1_700_000_000_123,
             last_proposed_epoch: Some(EpochId(3)),
+            last_proposal: None,
             blocked: None,
+            retry: None,
         })
         .unwrap();
 

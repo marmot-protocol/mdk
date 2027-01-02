@@ -921,7 +921,7 @@ where
                     });
                     record_failed_application_fanout(&fanout, reason, &mut output);
                 }
-                self.retire_outbound_fanout_if_settled(&fanout, &outcome);
+                self.retire_outbound_fanout_if_settled(&fanout, &outcome, &mut output);
                 output.fanout.push(outcome);
             }
         }
@@ -964,8 +964,8 @@ where
         })?)
     }
 
-    /// Retire the queued intent a resolved application message or proposal
-    /// was drained from (mdk#2332): once a relay accepted the event, or every
+    /// Retire the queued intent a resolved application message was drained
+    /// from (mdk#2332): once a relay accepted the event, or every
     /// relay refused it for good. A commit's intent retires with the commit.
     /// Returns false when the intent could not be deleted: the fanout must
     /// then stay stored, still naming it, for a later pass to retry, since a
@@ -1326,7 +1326,7 @@ where
         )?;
         // A drained commit names its queued intent in the same record, so
         // a restart still retires the intent with the commit (mdk#2332).
-        // So does a drained application message or proposal: its intent
+        // So does a drained application message: its intent
         // retires when the event resolves, on whichever pass that is, and
         // no drain prepares the intent again meanwhile.
         let drained_intent = match pending {
@@ -2172,7 +2172,7 @@ where
         }
         output.fanout.push(fanout_outcome.clone());
         if !fanout_retired_on_confirm {
-            self.retire_outbound_fanout_if_settled(&fanout, &fanout_outcome);
+            self.retire_outbound_fanout_if_settled(&fanout, &fanout_outcome, output);
         }
         Ok(status)
     }

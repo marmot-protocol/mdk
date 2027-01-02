@@ -598,7 +598,9 @@ fn same_thread_ui_reads_inside_transaction_see_uncommitted_writes_and_rollback()
             group_id: gid.clone(),
             requested_at_ms: 4242,
             last_proposed_epoch: Some(EpochId(1)),
+            last_proposal: None,
             blocked: None,
+            retry: None,
         })?;
         s.put_disband_request(&DisbandRequest {
             group_id: gid.clone(),
@@ -1031,7 +1033,9 @@ fn account_group_state_reads_group_and_leave_request_from_one_snapshot() {
                         group_id: gid.clone(),
                         requested_at_ms: step,
                         last_proposed_epoch: None,
+                        last_proposal: None,
                         blocked: None,
+                        retry: None,
                     })?;
                     s.put_disband_request(&DisbandRequest {
                         group_id: gid.clone(),

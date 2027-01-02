@@ -1521,6 +1521,7 @@ include!("runtime/read_back.rs");
 include!("runtime/abandon.rs");
 include!("runtime/change_not_delivered.rs");
 include!("runtime/drained_message_intent.rs");
+include!("runtime/refused_leave.rs");
 include!("runtime/hydrated_welcome.rs");
 include!("../support/recovery_challenge.rs");
 include!("runtime/key_package_generation_upgrade.rs");
@@ -6311,10 +6312,7 @@ async fn published_app_messages_carry_exact_source_state_and_adapter_identity() 
     let proposal_effects = runtime
         .publish_session_effects(marmot_session::SessionEffects {
             events: Vec::new(),
-            publish: vec![PublishWork::Proposal {
-                msg: proposal,
-                queued_intent: None,
-            }],
+            publish: vec![PublishWork::Proposal { msg: proposal }],
             queued: Vec::new(),
             pending_convergence: Vec::new(),
         })

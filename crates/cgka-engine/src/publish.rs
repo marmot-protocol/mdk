@@ -780,6 +780,11 @@ impl<S: StorageProvider> Engine<S> {
                 matches!(queued.proposal(), openmls::prelude::Proposal::SelfRemove)
             }) && count > 0
         });
+        let refused_leave = self.leave_request_after_refused_step_down(
+            &group_id,
+            origin_commit_id.as_ref(),
+            EpochId(mls_group.epoch().as_u64()),
+        )?;
         // Read before the durable step: after it the slot is gone, and an
         // error would send the caller back to repeat a finished rollback.
         let waiting_leaves = self
@@ -802,6 +807,9 @@ impl<S: StorageProvider> Engine<S> {
                 // outlive the events that announce it.
                 if let Some(record) = not_delivered.as_ref() {
                     storage.put_change_not_delivered(record)?;
+                }
+                if let Some(request) = refused_leave.as_ref() {
+                    storage.put_leave_request(request)?;
                 }
                 if has_pending_commit {
                     let source_epoch = EpochId(mls_group.epoch().as_u64());
@@ -902,6 +910,10 @@ impl<S: StorageProvider> Engine<S> {
 
         if let (Some(fanout), Some(rolled_back)) = (fanout.take(), rolled_back_fanout) {
             *fanout = rolled_back;
+        }
+        if let Some(request) = refused_leave {
+            self.leave_requests.insert(group_id.clone(), request);
+            self.schedule_pending_convergence_group(&group_id);
         }
         // Announced before any fallible step below: the retirement is durable.
         if let Some((record, retirement)) = retired {

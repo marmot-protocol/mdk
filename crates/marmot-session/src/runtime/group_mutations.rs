@@ -1335,11 +1335,14 @@ where
                     .await?;
                     self.rearm_unstaged_queued_intent(queued_intent, status);
                 }
-                PublishWork::Proposal { msg, queued_intent } => {
+                PublishWork::Proposal { msg } => {
+                    let message_id = msg.id.clone();
                     let status =
                         Box::pin(self.publish_one(msg, None, None, output, queue, context.clone()))
                             .await?;
-                    self.rearm_unstaged_queued_intent(queued_intent, status);
+                    if status.staged_nothing() {
+                        self.note_refused_leave(&message_id, output);
+                    }
                 }
                 PublishWork::GroupCreated { welcomes, pending } => {
                     Box::pin(self.publish_group_created(

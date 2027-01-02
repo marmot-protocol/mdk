@@ -1449,15 +1449,22 @@ impl<S: StorageProvider> Engine<S> {
             group_id: group_id.clone(),
             requested_at_ms,
             last_proposed_epoch: None,
+            last_proposal: None,
             blocked: None,
+            retry: None,
         });
         request.last_proposed_epoch = Some(proposed_epoch);
+        request.last_proposal = Some(msg.id.clone());
+        // From here the request owns the leave. A queued row left beside it
+        // would keep the scheduler awake for a drain the leave gate stops.
+        let queued = self.queued_leave_ids(&group_id)?;
         self.record_sent_openmls_message_with_leave_request(
             &msg,
             proposal_bytes.as_slice(),
             &group_id,
             proposed_epoch,
             request,
+            &queued,
         )?;
 
         Ok(SendResult::Proposal { msg })
@@ -1475,7 +1482,7 @@ impl<S: StorageProvider> Engine<S> {
     /// the engine already accepted.
     fn prepare_queued_admin_leave(&mut self, group_id: GroupId) -> Result<SendResult, EngineError> {
         if let Some(request) = self.load_leave_request_state(&group_id)? {
-            for id in self.queued_admin_leave_ids(&group_id)? {
+            for id in self.queued_leave_ids(&group_id)? {
                 self.storage.delete_queued_outbound_intent(&id)?;
             }
             self.schedule_pending_convergence_group(&group_id);
@@ -1496,14 +1503,16 @@ impl<S: StorageProvider> Engine<S> {
             group_id,
             requested_at_ms: self.convergence_now_ms(),
             last_proposed_epoch: None,
+            last_proposal: None,
             blocked: None,
+            retry: None,
         };
         match entry {
             AdminLeaveEntry::Send => self.put_leave_request_state(&request)?,
             AdminLeaveEntry::Prepare => {
                 // Leaving the row beside the request would let the drain
                 // recreate the request after a cancel.
-                let queued = self.queued_admin_leave_ids(&request.group_id)?;
+                let queued = self.queued_leave_ids(&request.group_id)?;
                 self.put_leave_request_state_replacing(&request, &queued)?;
             }
         }
@@ -1516,14 +1525,18 @@ impl<S: StorageProvider> Engine<S> {
         Ok(SendResult::LeaveRequested { request })
     }
 
-    /// The group's queued admin leaves: at most one, since a repeated
-    /// `StepDownAndLeave` returns the queued row.
-    fn queued_admin_leave_ids(&self, group_id: &GroupId) -> Result<Vec<MessageId>, EngineError> {
+    /// The group's queued leaves. Once a request owns the leave, they retire.
+    fn queued_leave_ids(&self, group_id: &GroupId) -> Result<Vec<MessageId>, EngineError> {
         Ok(self
             .storage
             .list_queued_outbound_intents(group_id)?
             .into_iter()
-            .filter(|record| matches!(record.intent, SendIntent::StepDownAndLeave { .. }))
+            .filter(|record| {
+                matches!(
+                    record.intent,
+                    SendIntent::Leave { .. } | SendIntent::StepDownAndLeave { .. }
+                )
+            })
             .map(|record| record.id)
             .collect())
     }
@@ -1632,6 +1645,11 @@ impl<S: StorageProvider> Engine<S> {
         }
         match step {
             LeaveStep::AwaitingCommit | LeaveStep::Blocked(_) => return Ok(LeaveRedrive::Idle),
+            LeaveStep::StepDown | LeaveStep::SelfRemove
+                if self.leave_retry_delay_ms(&request, group.epoch) > 0 =>
+            {
+                return Ok(LeaveRedrive::Idle);
+            }
             LeaveStep::StepDown => {
                 self.stage_leave_step_down(group_id)?;
                 return Ok(LeaveRedrive::SteppedDown);
@@ -1641,12 +1659,14 @@ impl<S: StorageProvider> Engine<S> {
 
         let (msg, proposal_bytes, proposed_epoch) = self.prepare_self_remove_proposal(group_id)?;
         request.last_proposed_epoch = Some(proposed_epoch);
+        request.last_proposal = Some(msg.id.clone());
         self.record_sent_openmls_message_with_leave_request(
             &msg,
             proposal_bytes.as_slice(),
             group_id,
             proposed_epoch,
             &request,
+            &[],
         )?;
         self.auto_proposal_buf.push_back(msg);
         Ok(LeaveRedrive::Proposed)

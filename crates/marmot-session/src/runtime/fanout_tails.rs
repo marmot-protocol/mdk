@@ -513,13 +513,15 @@ where
         {
             output.pending_convergence.push(group_id.clone());
         }
-        self.retire_outbound_fanout_if_settled(&fanout, &fanout_outcome);
+        self.retire_outbound_fanout_if_settled(&fanout, &fanout_outcome, &mut output);
         Ok(output)
     }
 
     /// Retire a settled `OutboundFanout` (merging any commit refusal atomically)
     /// once its queued intent has retired, MLS is no longer pending, and—for
     /// application messages—final projection acknowledgement is not still owed.
+    /// A SelfRemove no relay took is first handed back to its leave, which
+    /// sends a fresh one later.
     ///
     /// The publish has its result by now, and the caller must get it. So a
     /// failure here is only logged: the fanout stays stored, and a later pass
@@ -528,9 +530,19 @@ where
         &mut self,
         fanout: &OutboundFanout,
         fanout_outcome: &OutboundFanoutOutcome,
+        output: &mut AccountDeviceEffects,
     ) {
         let refusal = commit_refusal_of(fanout);
-        let intent_retired = self.retire_drained_queued_intent(fanout);
+        let refused_proposal = fanout_outcome.accepted_targets == 0
+            && fanout_outcome.outstanding_targets == 0
+            && fanout.mls_state() == FanoutMlsState::NotApplicable
+            && fanout.application_message().is_none()
+            && matches!(
+                fanout.request().message.envelope,
+                TransportEnvelope::GroupMessage { .. }
+            );
+        let leave_noted = !refused_proposal || self.note_refused_leave(fanout.message_id(), output);
+        let intent_retired = leave_noted && self.retire_drained_queued_intent(fanout);
         let cleanup = if intent_retired
             && matches!(
                 fanout_retirement(fanout, fanout_outcome),
@@ -550,6 +562,33 @@ where
                 error_kind = "outbound_fanout_cleanup",
                 "resolved publish could not clear its stored fanout; retrying on a later pass"
             );
+        }
+    }
+
+    /// Hand a proposal that reached no relay back to the leave that sent it,
+    /// and wake its group so the next attempt is scheduled. False when that
+    /// could not be stored.
+    pub(super) fn note_refused_leave(
+        &mut self,
+        message_id: &cgka_traits::MessageId,
+        output: &mut AccountDeviceEffects,
+    ) -> bool {
+        match self.session.leave_proposal_refused(message_id) {
+            Ok(group_id) => {
+                output.pending_convergence.extend(
+                    group_id.filter(|group_id| !output.pending_convergence.contains(group_id)),
+                );
+                true
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    method = "note_refused_leave",
+                    error_kind = "leave_retry",
+                    "could not store a leave's next attempt"
+                );
+                false
+            }
         }
     }
 }

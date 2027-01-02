@@ -692,6 +692,7 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
         epoch: EpochId,
         request: &LeaveRequest,
+        replaced: &[MessageId],
     ) -> Result<(), EngineError> {
         let content_id = content_dedup_id(mls_bytes);
         let openmls_msg = TransportMessage {
@@ -717,6 +718,9 @@ impl<S: StorageProvider> Engine<S> {
         self.storage.with_transaction(|storage| {
             storage.put_message(&record)?;
             storage.put_leave_request(request)?;
+            for id in replaced {
+                storage.delete_queued_outbound_intent(id)?;
+            }
             self.persist_sent_openmls_content_marker(
                 &openmls_msg,
                 content_id.clone(),

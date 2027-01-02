@@ -1076,11 +1076,30 @@ pub struct LeaveRequest {
     pub group_id: GroupId,
     pub requested_at_ms: u64,
     pub last_proposed_epoch: Option<EpochId>,
+    /// The SelfRemove proposal the leave waits on, sent at
+    /// `last_proposed_epoch`; `None` for one an older version sent.
+    #[serde(default)]
+    pub last_proposal: Option<MessageId>,
     /// Why the leave cannot move forward on the selected branch, if it
     /// cannot. Set and cleared by the engine's leave re-drive; while set, the
     /// request stays, nothing retries, and only a user Cancel clears it.
     #[serde(default)]
     pub blocked: Option<LeaveBlockReason>,
+    /// The refusals the leave met at its latest refused epoch; `None` until
+    /// every relay refuses one of its messages.
+    #[serde(default)]
+    pub retry: Option<LeaveRetry>,
+}
+
+/// Consecutive times every relay refused what a leave sent at one epoch: its
+/// SelfRemove, or an admin's step-down. The engine sends it again after a
+/// growing wait. At any other epoch the leave starts afresh, with no wait.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaveRetry {
+    pub epoch: EpochId,
+    pub failed_attempts: u32,
+    /// Wall-clock time of the last refusal, so the wait outlives a restart.
+    pub failed_at_wall_ms: u64,
 }
 
 /// Why a durable leave request cannot move forward.

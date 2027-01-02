@@ -268,15 +268,7 @@ impl<S: StorageProvider> Engine<S> {
                 // race it, and a winner that changed admins is no conflict
                 // for the user who chose to leave (mdk#3014). A commit that
                 // also changed anything else keeps the handling below.
-                if self.leave_in_progress(group_id)?
-                    && is_pure_self_step_down(
-                        &crate::app_components::admin_pubkey_from_member_id(
-                            self.identity.self_id(),
-                        )?,
-                        updates,
-                        &record.baseline,
-                    )
-                {
+                if self.leave_in_progress(group_id)? && self.is_own_step_down(record)? {
                     return Ok(None);
                 }
                 let OwnCommitBaseline::AppComponents { components } = &record.baseline else {
@@ -675,6 +667,16 @@ impl<S: StorageProvider> Engine<S> {
             SupersededIntentOutcome::Reissued,
             "a fresh invitation has been queued against canonical membership",
         )))
+    }
+
+    /// Whether `record`'s commit did nothing but take this account off the
+    /// admin list.
+    pub(crate) fn is_own_step_down(&self, record: &OwnCommitIntent) -> Result<bool, EngineError> {
+        let SendIntent::UpdateAppComponents { updates, .. } = &record.intent else {
+            return Ok(false);
+        };
+        let own = crate::app_components::admin_pubkey_from_member_id(self.identity.self_id())?;
+        Ok(is_pure_self_step_down(&own, updates, &record.baseline))
     }
 
     /// Retain the intent behind a commit this device just staged.
