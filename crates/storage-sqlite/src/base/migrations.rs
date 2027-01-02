@@ -584,6 +584,8 @@ register_migrations! {
     mod migration_0281_drop_unsent_moved_status;
     #[path = "migrations/0282_group_high_water_tips.rs"]
     mod migration_0282_group_high_water_tips;
+    #[path = "migrations/0283_sent_losing_branch_invalidation_index.rs"]
+    mod migration_0283_sent_losing_branch_invalidation_index;
 }
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,

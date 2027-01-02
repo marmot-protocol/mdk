@@ -504,16 +504,24 @@ owned `GroupContextSnapshot` (exporter secret derived while the state exists) be
   (`pre_apply_commit_states`, captured outside the apply transaction): `emit_rolled_back_commits` announces
   `CommitRolledBack` + `GroupStateInvalidated` only for a commit this pass is parking, and `emit_revalidated_commits`
   emits `GroupStateRevalidated` when an accepted commit entered the pass parked. Post-apply state cannot tell these
-  apart. The app mirrors the asymmetry: its tombstone is terminal by default (#1608) and only the evidenced
-  `GroupStateRevalidated` path clears a `SupersededByBranchSelection` row. Withdrawals under every other reason stay
-  terminal on both sides.
+  apart. The app mirrors the asymmetry: its tombstone is terminal by default (#1608), the `GroupStateRevalidated` path
+  clears `SupersededByBranchSelection` commit-origin rows and provisional `LosingBranch` locally-sent app rows whose
+  engine record returned to `Processed`, and every other withdrawal stays terminal on both sides.
 - **An application moves with the branch it rode.** A never-delivered application that decrypts only on non-selected
   branches is parked `ConvergenceDeferred` under `NonSelectedEligibleBranch` while any of those branches is eligible
   (`handle_app_message`'s losing arm mirrors `classify_losing_materialized_candidate_commits`). Graph seeding re-admits
   it, so the pass that revives the commits also delivers it; parking keeps the branch's witness weight, making
-  selection independent of arrival order. A parked application is announced to nobody. Terminal
-  `AppMessageInvalidationReason::LosingBranch` is reserved for an application no branch it decrypts on can be
-  reconsidered, and an already-delivered application a reorg takes back (mdk#965).
+  selection independent of arrival order. A never-delivered inbound application parked this way is announced to nobody.
+  A locally authored application (`Sent` with `OwnApplicationConvergenceStamp`) is likewise parked `ConvergenceDeferred`
+  so its witness weight and revival parity match peers, while `persist_openmls_canonicalization_dispositions` atomically
+  sets `provisional_losing_branch_withdrawal = true` on its `SignedOpenMlsWire` payload (clearing it again if a later
+  pass accepts the message back into `Processed`) and `emit_invalidated_app_events` announces
+  `AppMessageInvalidated { reason: LosingBranch }` once when that per-message flag transitions from `false` to `true` so
+  the author's timeline withdraws it immediately without repeating on unrelated losing branches; if a later pass
+  re-adopts its branch (`ConvergenceDeferred` -> `Processed`), the companion `GroupStateRevalidated` lets the app restore
+  it. Terminal `AppMessageInvalidationReason::LosingBranch` (`EpochInvalidated`) is reserved for an application no
+  branch it decrypts on can be reconsidered, and an already-delivered (`Processed`) application a reorg takes back
+  (mdk#965).
   - The background drain honours the park: while the group holds a parked commit from an epoch below a parked
     application's, `pending_canonical_applications` does not report that application as drainable, so the drain cannot
     hand it the `UndecryptableInCanonicalState` verdict the pass withheld or rearm on it. A parked commit at or above
@@ -566,14 +574,21 @@ owned `GroupContextSnapshot` (exporter secret derived while the state exists) be
 - **Announce-once is paid for by derived-state reconciliation, not a durable event queue.** `events_buf` is in-memory,
   so a crash between the convergence apply and the app projection loses an announcement. A commit's branch-selection
   tombstone state is derivable from `cgka_messages.state`, and engine messages and `app_events` share one account
-  database: `SqliteAppStorage::diverged_branch_selection_withdrawals` reports disagreements (`ConvergenceDeferred`
-  with live rows owes a withdrawal; `Processed` with a `SupersededByBranchSelection` tombstone owes a revival) and
-  `AppClient::reconcile_branch_selection_withdrawals` applies them on every account open. Keep that derivation total;
+  database: `SqliteAppStorage::diverged_branch_selection_withdrawals` reports commit-origin disagreements
+  (`ConvergenceDeferred` with live rows owes a withdrawal; `Processed` with a `SupersededByBranchSelection` tombstone
+  owes a revival), `SqliteAppStorage::diverged_sent_app_withdrawals` reports the same for locally sent application rows
+  (live sent rows whose engine record is `EpochInvalidated` or `ConvergenceDeferred` with durable
+  `provisional_losing_branch_withdrawal = true` owe a `LosingBranch` withdrawal — leaving `NoCanonicalBranchSelected`
+  parks and pre-upgrade unmarked tag-3 `ConvergenceDeferred` rows untouched until a selecting pass re-evaluates them —
+  and `Processed` rows with a `LosingBranch` sent tombstone owe a revival at any epoch via
+  `idx_app_events_sent_invalidated`), and `AppClient::reconcile_branch_selection_withdrawals` applies both on every
+  account open. Keep that derivation total;
   a withdrawal the stored disposition cannot express needs its own durable evidence. The maintenance consumer has the
   same gap across awaited relay publishes: `AccountDeviceRuntime::reconcile_superseded_maintenance_from_state` treats a
   `DurableGroupEvolution` whose `signed_message_id` reads `ConvergenceDeferred` or `EpochInvalidated` as superseded.
   `emit_superseded_processed_commits` already announces once by durably flipping its record to `EpochInvalidated`.
-  Both repairs flip forward only; `GroupStateRevalidated` has no account-layer consumer.
+  Those two maintenance repairs flip forward only (`GroupStateRevalidated` has no session/maintenance-layer consumer;
+  `marmot-app` consumes `GroupStateRevalidated` for commit-origin and sent-app timeline revival).
 - **Every own group evolution keeps its intent until the commit is beyond the rewind horizon.** `do_send_ready`
   records an `OwnCommitIntent` (kind, pre-staging baseline of edited fields, source epoch, attempt count) for
   `Invite`, `RemoveMembers`, `UpdateGroupData`, `UpdateAppComponents` and the roster entry replacements, keyed by the

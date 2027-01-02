@@ -172,6 +172,7 @@ struct AppliedConvergencePass {
         MessageState,
     )>,
     pre_apply_commit_states: BTreeMap<String, (MessageState, EpochId)>,
+    pre_apply_parked_own_apps: Vec<(MessageId, EpochId)>,
     group_changes: Vec<AppliedGroupChanges>,
     application_events: Vec<GroupEvent>,
     membership_effects: Option<crate::membership_effects::CanonicalMembershipEffects>,
@@ -2014,6 +2015,7 @@ impl<S: StorageProvider> Engine<S> {
             completed_pass,
             disposition_transitions,
             pre_apply_commit_states,
+            pre_apply_parked_own_apps,
             group_changes,
             application_events,
             membership_effects,
@@ -2135,7 +2137,7 @@ impl<S: StorageProvider> Engine<S> {
                 )
                 .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?;
         self.events_buf.extend(application_events);
-        self.emit_invalidated_app_events(group_id, &result)?;
+        self.emit_invalidated_app_events(group_id, &result, &pre_apply_parked_own_apps)?;
         self.emit_rejected_proposal_convergence_audits(group_id, &result);
         self.emit_rolled_back_commits(group_id, &result, &pre_apply_commit_states)?;
         self.emit_superseded_processed_commits(group_id, &result)?;
@@ -2423,6 +2425,11 @@ impl<S: StorageProvider> Engine<S> {
                 .map_err(ConvergencePassFailure::at(
                     ConvergencePassStep::PrepareApply,
                 ))?;
+        let pre_apply_parked_own_apps =
+            self.pre_apply_parked_own_apps(&result)
+                .map_err(ConvergencePassFailure::at(
+                    ConvergencePassStep::PrepareApply,
+                ))?;
         // Capture the actual source tree only after selection finishes. Yielded,
         // rejected and app-only passes must not pay for a membership snapshot.
         let previous_membership = if result.selected_tip.is_some() {
@@ -2567,6 +2574,7 @@ impl<S: StorageProvider> Engine<S> {
                 completed_pass,
                 disposition_transitions,
                 pre_apply_commit_states,
+                pre_apply_parked_own_apps,
                 group_changes,
                 application_events,
                 membership_effects,
@@ -2779,6 +2787,7 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         group_id: &GroupId,
         result: &CanonicalizationResult,
+        parked_own_apps: &[(MessageId, EpochId)],
     ) -> Result<(), OpenMlsProjectionError> {
         for invalidated in &result.invalidated_app_messages {
             // A future-epoch decrypt miss is retryable and must not be
@@ -2796,7 +2805,67 @@ impl<S: StorageProvider> Engine<S> {
                     decrypted_payload_ref: invalidated.decrypted_payload_ref.clone(),
                 });
         }
+        // A locally authored message parked on a losing-but-eligible branch
+        // stays `ConvergenceDeferred` in storage so its witness weight and
+        // revival parity match peers that never delivered it, while the
+        // author's timeline must still withdraw it immediately (`LosingBranch`).
+        for (message_id, epoch) in parked_own_apps {
+            self.events_buf
+                .push_back(GroupEvent::AppMessageInvalidated {
+                    group_id: group_id.clone(),
+                    message_id: message_id.clone(),
+                    epoch: *epoch,
+                    reason: AppMessageInvalidationReason::LosingBranch,
+                    decrypted_payload_ref: None,
+                });
+        }
         Ok(())
+    }
+
+    /// Locally authored application messages (rows carrying an
+    /// `OwnApplicationConvergenceStamp`) that this pass is parking as
+    /// `NonSelectedEligibleBranch` for the first time while their losing
+    /// branch stays eligible.
+    ///
+    /// Read BEFORE the apply transaction sets
+    /// `provisional_losing_branch_withdrawal = true` and moves them to
+    /// `ConvergenceDeferred`, mirroring [`Self::pre_apply_commit_states`]:
+    /// keying on the per-message durable flag guarantees each parked own
+    /// message announces `AppMessageInvalidated(LosingBranch)` once — even
+    /// after a prior `NoCanonicalBranchSelected` pass moved the row to
+    /// `ConvergenceDeferred`, and without repeating when an unrelated third
+    /// branch loses a later pass — while surviving restarts via open-time
+    /// reconciliation.
+    fn pre_apply_parked_own_apps(
+        &self,
+        result: &CanonicalizationResult,
+    ) -> Result<Vec<(MessageId, EpochId)>, OpenMlsProjectionError> {
+        if result.selected_branch_id.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut parked = Vec::new();
+        for deferred in &result.deferred_messages {
+            if deferred.kind != MessageKind::AppMessage
+                || deferred.reason
+                    != crate::canonicalization::DeferredMessageReason::NonSelectedEligibleBranch
+            {
+                continue;
+            }
+            let message_id = message_id_from_hex(&deferred.message_id)?;
+            let record = match self.storage.get_message(&message_id) {
+                Ok(record) => record,
+                Err(StorageError::NotFound) => continue,
+                Err(e) => return Err(OpenMlsProjectionError::Storage(format!("{e:?}"))),
+            };
+            let payload = StoredMessagePayload::decode(&record.payload)
+                .map_err(|e| OpenMlsProjectionError::Serialize(format!("{e:?}")))?;
+            if payload.own_application_stamp().is_some()
+                && !payload.is_own_application_provisionally_withdrawn()
+            {
+                parked.push((message_id, record.epoch));
+            }
+        }
+        Ok(parked)
     }
 
     fn emit_rejected_proposal_convergence_audits(

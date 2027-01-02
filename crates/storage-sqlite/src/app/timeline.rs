@@ -143,6 +143,37 @@ pub const SIBLING_RECOVERY_FORK_UNDELIVERED_REASON: &str = "sibling_recovery_for
 /// not "unify" them without migrating the stored column.
 pub const BRANCH_SELECTION_WITHDRAWAL_REASON: &str = "SupersededByBranchSelection";
 
+/// The invalidation reason a locally sent app-event row carries when branch
+/// selection withdrew it on a losing branch (`AppMessageInvalidationReason::LosingBranch`).
+/// Frozen stored data alongside [`BRANCH_SELECTION_WITHDRAWAL_REASON`]; only
+/// [`SqliteAppStorage::clear_losing_branch_withdrawal_for_processed_sent_messages`]
+/// may clear it, and only once the engine has moved the row's own
+/// `cgka_messages` record to `Processed` on a re-adopted branch.
+pub const LOSING_BRANCH_WITHDRAWAL_REASON: &str = "LosingBranch";
+
+/// Locally sent application rows whose stored engine disposition disagrees with
+/// their timeline tombstone state. See
+/// [`SqliteAppStorage::diverged_sent_app_withdrawals`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SentAppWithdrawalDivergence {
+    /// Hex `source_message_id_hex` values whose engine row is terminally
+    /// `EpochInvalidated` or provisionally withdrawn (`ConvergenceDeferred`
+    /// with `provisional_losing_branch_withdrawal = true`) while the timeline
+    /// row is still live (`invalidated = 0`).
+    pub to_withdraw: Vec<String>,
+    /// Hex `group_id_hex` values holding at least one locally sent row still
+    /// tombstoned under [`LOSING_BRANCH_WITHDRAWAL_REASON`] whose engine row is
+    /// back in `Processed` (at any epoch).
+    pub to_revive_groups: Vec<String>,
+}
+
+impl SentAppWithdrawalDivergence {
+    /// Whether locally sent timeline tombstones already agree with engine state.
+    pub fn is_empty(&self) -> bool {
+        self.to_withdraw.is_empty() && self.to_revive_groups.is_empty()
+    }
+}
+
 /// Commits whose stored engine disposition disagrees with the branch-selection
 /// tombstones on the rows they synthesized. See
 /// [`SqliteAppStorage::diverged_branch_selection_withdrawals`].
@@ -1279,10 +1310,13 @@ impl SqliteAppStorage {
     /// [`Self::clear_local_publish_failure`].
     ///
     /// The predicate is reason-scoped by design. `SupersededByBranchSelection`
-    /// is the only reason whose underlying decision a later pass can reverse;
-    /// every other withdrawal (`LosingBranch`, `BeyondAnchor`, the terminal
-    /// sweep's `local_publish_failed`) stays terminal, and a commit-scoped
-    /// predicate alone would reach rows those reasons own.
+    /// is the only origin-commit withdrawal reason this method reverses;
+    /// locally sent app rows provisionally withdrawn under
+    /// [`LOSING_BRANCH_WITHDRAWAL_REASON`] are restored only by
+    /// [`Self::clear_losing_branch_withdrawal_for_processed_sent_messages`]
+    /// once their own `cgka_messages` record is `Processed`, and every other
+    /// withdrawal (`BeyondAnchor`, received `LosingBranch`, the terminal
+    /// sweep's `local_publish_failed`) stays terminal.
     ///
     /// Returns `None` when no row matched, so a caller can tell a real revival
     /// from a no-op without a second read.
@@ -1323,6 +1357,32 @@ impl SqliteAppStorage {
             "UPDATE app_events
              SET invalidated = 0, invalidation_reason = NULL
              WHERE origin_commit_id = ?1 AND invalidated = 1 AND invalidation_reason = ?2",
+            lookup,
+            lookup,
+        )
+    }
+
+    /// Restore locally sent rows in `group_id_hex` that were provisionally
+    /// withdrawn as `LosingBranch` when their branch was parked, once a later
+    /// convergence pass re-adopted that branch and moved their `cgka_messages`
+    /// records to `Processed`.
+    ///
+    /// Scoped strictly to `direction = 'sent'`, `invalidation_reason = 'LosingBranch'`,
+    /// and engine state `Processed`: received tombstones, terminal
+    /// `EpochInvalidated` withdrawals, `ConvergenceDeferred` rows, and
+    /// `local_publish_failed` rows are untouched.
+    pub fn clear_losing_branch_withdrawal_for_processed_sent_messages(
+        &self,
+        group_id_hex: &str,
+    ) -> StorageResult<Option<TimelineProjectionUpdate>> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let group_id_hex = group_id_hex.as_ref();
+        let processed = crate::base::codec::message_state_to_i64(MessageState::Processed);
+        let lookup = params![group_id_hex, LOSING_BRANCH_WITHDRAWAL_REASON, processed];
+        self.update_invalidations(
+            Some(group_id_hex),
+            crate::cross::views::REVIVABLE_LOSING_BRANCH_SENT_SELECT_SQL,
+            crate::cross::views::REVIVABLE_LOSING_BRANCH_SENT_UPDATE_SQL,
             lookup,
             lookup,
         )
@@ -1498,6 +1558,41 @@ impl SqliteAppStorage {
         Ok(BranchSelectionWithdrawalDivergence {
             to_withdraw,
             to_revive,
+        })
+    }
+
+    /// Locally sent application rows whose timeline tombstone state disagrees
+    /// with their engine `cgka_messages.state`:
+    ///
+    /// - `to_withdraw`: live (`invalidated = 0`) `direction = 'sent'` rows
+    ///   whose engine message is terminally `EpochInvalidated` or parked
+    ///   `ConvergenceDeferred` with durable
+    ///   `provisional_losing_branch_withdrawal = true` (a crash between the
+    ///   convergence apply transaction and draining `AppMessageInvalidated`).
+    ///   `ConvergenceDeferred` rows parked by `NoCanonicalBranchSelected` carry
+    ///   `provisional_losing_branch_withdrawal = false` and stay live.
+    /// - `to_revive_groups`: groups holding a `direction = 'sent'` row still
+    ///   tombstoned under [`LOSING_BRANCH_WITHDRAWAL_REASON`] whose engine
+    ///   message is back at `Processed` at any epoch (a crash between
+    ///   re-adoption and draining `GroupStateRevalidated`, including when the
+    ///   revived commit produced no kind-1210 system row or the tip moved past
+    ///   the rewind horizon before restart).
+    pub fn diverged_sent_app_withdrawals(&self) -> StorageResult<SentAppWithdrawalDivergence> {
+        let conn = self.lock()?;
+        let processed = crate::base::codec::message_state_to_i64(MessageState::Processed);
+        let to_withdraw = crate::cross::views::sent_app_withdrawal_sources(&conn)?;
+        let to_revive_groups = conn
+            .prepare_cached(crate::cross::views::SENT_APP_REVIVAL_GROUPS_SQL)
+            .storage()?
+            .query_map(params![LOSING_BRANCH_WITHDRAWAL_REASON, processed], |row| {
+                row.get(0)
+            })
+            .storage()?
+            .collect::<Result<Vec<String>, _>>()
+            .storage()?;
+        Ok(SentAppWithdrawalDivergence {
+            to_withdraw,
+            to_revive_groups,
         })
     }
 

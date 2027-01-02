@@ -701,12 +701,14 @@ pub(crate) fn stamp_processed_own_commit_record<S: StorageProvider>(
             exact_message,
             openmls_message,
             own_application_stamp,
+            provisional_losing_branch_withdrawal,
             ..
         } => StoredMessagePayload::SignedOpenMlsWire {
             exact_message,
             openmls_message,
             stamp: Some(stamp),
             own_application_stamp,
+            provisional_losing_branch_withdrawal,
         },
         // Raw-transport rows never enter the OpenMLS candidate graph; a plain
         // state update preserves their shape.
@@ -3135,6 +3137,24 @@ pub fn persist_openmls_canonicalization_dispositions<S: StorageProvider>(
     result: &CanonicalizationResult,
 ) -> Result<(), OpenMlsProjectionError> {
     let dispositions = openmls_canonicalization_dispositions(result)?;
+    let provisionally_withdrawn_apps: HashSet<MessageId> = if result.selected_branch_id.is_some() {
+        result
+            .deferred_messages
+            .iter()
+            .filter(|deferred| {
+                deferred.kind == MessageKind::AppMessage
+                    && deferred.reason == DeferredMessageReason::NonSelectedEligibleBranch
+            })
+            .map(|deferred| message_id_from_hex(&deferred.message_id))
+            .collect::<Result<HashSet<_>, _>>()?
+    } else {
+        HashSet::new()
+    };
+    let accepted_apps: HashSet<MessageId> = result
+        .accepted_app_messages
+        .iter()
+        .map(|hex_id| message_id_from_hex(hex_id))
+        .collect::<Result<HashSet<_>, _>>()?;
     storage.with_transaction(|storage| {
         let mut withdrawn: HashMap<GroupId, (EpochId, HashSet<MessageId>)> = HashMap::new();
         for disposition in dispositions {
@@ -3150,6 +3170,31 @@ pub fn persist_openmls_canonicalization_dispositions<S: StorageProvider>(
                     *source_epoch = record.epoch;
                 }
                 origins.insert(disposition.message_id.clone());
+            }
+            let target_provisional_withdrawal = if disposition.state
+                == MessageState::ConvergenceDeferred
+                && provisionally_withdrawn_apps.contains(&disposition.message_id)
+            {
+                Some(true)
+            } else if disposition.state == MessageState::Processed
+                && accepted_apps.contains(&disposition.message_id)
+            {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(mark_withdrawn) = target_provisional_withdrawal {
+                let mut record = storage.get_message(&disposition.message_id)?;
+                if let Ok(mut payload) = StoredMessagePayload::decode(&record.payload)
+                    && payload.set_own_application_provisional_withdrawal(mark_withdrawn)
+                {
+                    record.state = disposition.state;
+                    record.payload = payload
+                        .encode()
+                        .map_err(|e| OpenMlsProjectionError::Serialize(format!("{e:?}")))?;
+                    storage.put_message(&record)?;
+                    continue;
+                }
             }
             storage.update_message_state(&disposition.message_id, disposition.state)?;
         }

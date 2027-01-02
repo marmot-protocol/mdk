@@ -83,6 +83,120 @@ pub(crate) const BRANCH_REVIVAL_ORIGINS_SQL: &str = "SELECT DISTINCT app_events.
                AND app_events.invalidation_reason = ?2
              ORDER BY app_events.origin_commit_id";
 
+/// Locally sent rows in group `?1` withdrawn for reason `?2` whose engine
+/// message has since reached canonical state `?3` (`Processed`).
+pub(crate) const REVIVABLE_LOSING_BRANCH_SENT_SELECT_SQL: &str =
+    "SELECT app_events.message_id_hex, app_events.kind, app_events.tags_json
+             FROM app_events
+             WHERE app_events.group_id_hex = ?1
+               AND app_events.direction = 'sent'
+               AND app_events.source_message_id_hex IS NOT NULL
+               AND app_events.invalidated = 1
+               AND app_events.invalidation_reason = ?2
+               AND EXISTS (
+                   SELECT 1 FROM cgka_messages
+                   WHERE cgka_messages.id = unhex(app_events.source_message_id_hex)
+                     AND lower(hex(cgka_messages.id)) = app_events.source_message_id_hex
+                     AND cgka_messages.state = ?3
+               )";
+
+/// Matching update for [`REVIVABLE_LOSING_BRANCH_SENT_SELECT_SQL`].
+pub(crate) const REVIVABLE_LOSING_BRANCH_SENT_UPDATE_SQL: &str = "UPDATE app_events
+             SET invalidated = 0, invalidation_reason = NULL
+             WHERE group_id_hex = ?1
+               AND direction = 'sent'
+               AND source_message_id_hex IS NOT NULL
+               AND invalidated = 1
+               AND invalidation_reason = ?2
+               AND EXISTS (
+                   SELECT 1 FROM cgka_messages
+                   WHERE cgka_messages.id = unhex(app_events.source_message_id_hex)
+                     AND lower(hex(cgka_messages.id)) = app_events.source_message_id_hex
+                     AND cgka_messages.state = ?3
+               )";
+
+/// Locally sent live timeline rows whose engine record is parked
+/// (`?1`, `ConvergenceDeferred`) or terminally invalidated (`?2`,
+/// `EpochInvalidated`). Indexed through `cgka_groups` ->
+/// `idx_cgka_messages_group_state_epoch` -> `idx_app_events_source_message` so
+/// converged accounts read no history. Callers filter `ConvergenceDeferred`
+/// rows through [`sent_app_withdrawal_sources`] so only rows carrying durable
+/// `provisional_losing_branch_withdrawal = true` are withdrawn (leaving
+/// `NoCanonicalBranchSelected` parks live).
+const SENT_APP_WITHDRAWAL_CANDIDATES_SQL: &str =
+    "SELECT lower(hex(cgka_messages.id)), cgka_messages.state, cgka_messages.payload
+             FROM cgka_groups
+             CROSS JOIN cgka_messages
+               ON cgka_messages.group_id = cgka_groups.id
+              AND cgka_messages.state IN (?1, ?2)
+             CROSS JOIN app_events
+               ON app_events.source_message_id_hex = lower(hex(cgka_messages.id))
+             WHERE app_events.direction = 'sent'
+               AND app_events.invalidated = 0
+             ORDER BY lower(hex(cgka_messages.id))";
+
+/// Locally sent `source_message_id_hex` values whose live timeline row owes a
+/// `LosingBranch` withdrawal according to durable engine state: every
+/// `EpochInvalidated` row, plus every `ConvergenceDeferred` row carrying
+/// `provisional_losing_branch_withdrawal = true`.
+pub(crate) fn sent_app_withdrawal_sources(
+    conn: &rusqlite::Connection,
+) -> cgka_traits::storage::StorageResult<Vec<String>> {
+    use crate::SqliteResultExt as _;
+    use cgka_traits::message::{MessageState, StoredMessagePayload};
+    use rusqlite::params;
+
+    let deferred = crate::base::codec::message_state_to_i64(MessageState::ConvergenceDeferred);
+    let epoch_invalidated =
+        crate::base::codec::message_state_to_i64(MessageState::EpochInvalidated);
+    let mut stmt = conn
+        .prepare_cached(SENT_APP_WITHDRAWAL_CANDIDATES_SQL)
+        .storage()?;
+    let rows = stmt
+        .query_map(params![deferred, epoch_invalidated], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+            ))
+        })
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()?;
+    let mut sources = Vec::new();
+    for (source_hex, state, payload_bytes) in rows {
+        if state == epoch_invalidated {
+            sources.push(source_hex);
+            continue;
+        }
+        if payload_bytes
+            .as_deref()
+            .and_then(|bytes| StoredMessagePayload::decode(bytes).ok())
+            .is_some_and(|payload| payload.is_own_application_provisionally_withdrawn())
+        {
+            sources.push(source_hex);
+        }
+    }
+    Ok(sources)
+}
+
+/// Groups with at least one locally sent row still tombstoned under reason `?1`
+/// (`LosingBranch`) whose engine record is back in canonical state `?2`
+/// (`Processed`), at any epoch. Driven by the partial index
+/// `idx_app_events_sent_invalidated` so work scales only with retained
+/// invalidated sent rows, independent of delivered chat history.
+pub(crate) const SENT_APP_REVIVAL_GROUPS_SQL: &str = "SELECT DISTINCT app_events.group_id_hex
+             FROM app_events
+             CROSS JOIN cgka_messages
+               ON cgka_messages.id = unhex(app_events.source_message_id_hex)
+              AND lower(hex(cgka_messages.id)) = app_events.source_message_id_hex
+             WHERE app_events.direction = 'sent'
+               AND app_events.source_message_id_hex IS NOT NULL
+               AND app_events.invalidated = 1
+               AND app_events.invalidation_reason = ?1
+               AND cgka_messages.state = ?2
+             ORDER BY app_events.group_id_hex";
+
 /// A conversation's archive and admin state, and whether the engine holds a
 /// pending leave request (`?2`), a disband tombstone, or a retired `ReInit`
 /// predecessor marker/lineage edge for it.

@@ -1917,6 +1917,7 @@ fn own_checkpoint_apply_parity() {
         openmls_message: sent_wire,
         stamp: None,
         own_application_stamp: None,
+        provisional_losing_branch_withdrawal: false,
     } = StoredMessagePayload::decode(&sent.payload).unwrap()
     else {
         panic!("a new self-update must retain its signed carrier before confirm")
@@ -1941,6 +1942,7 @@ fn own_checkpoint_apply_parity() {
         openmls_message,
         stamp: Some(stamp),
         own_application_stamp: None,
+        provisional_losing_branch_withdrawal: false,
     } = StoredMessagePayload::decode(&confirmed.payload).unwrap()
     else {
         panic!("confirm must preserve SignedOpenMlsWire and add the native checkpoint stamp")

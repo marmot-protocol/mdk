@@ -376,28 +376,56 @@ fn stored_signed_application_payload_round_trips_and_old_rows_default_to_unstamp
         sender: MemberId::new(vec![0xEE; 32]),
         source_epoch_authenticator: "ab".repeat(32),
     };
-    let payload = StoredMessagePayload::signed_openmls_application_wire(
+    let mut payload = StoredMessagePayload::signed_openmls_application_wire(
         exact.clone(),
         openmls.clone(),
         stamp.clone(),
     );
-    let decoded = StoredMessagePayload::decode(&payload.encode().unwrap()).unwrap();
+    let default_encoded = payload.encode().unwrap();
+    let decoded = StoredMessagePayload::decode(&default_encoded).unwrap();
     assert_eq!(decoded.as_exact_transport(), Some(&exact));
     assert_eq!(decoded.as_openmls_wire(), Some(&openmls));
     assert_eq!(decoded.own_application_stamp(), Some(&stamp));
+    assert!(!decoded.is_own_application_provisionally_withdrawn());
+    assert!(
+        serde_json::to_value(&payload).unwrap()["message"]
+            .get("provisional_losing_branch_withdrawal")
+            .is_none()
+    );
 
-    // The new field is serde-defaulted and omitted when absent, so every
+    // Durable provisional losing-branch withdrawal toggles cleanly via tag 26
+    // and JSON, while non-own payloads remain unaffected.
+    assert!(payload.set_own_application_provisional_withdrawal(true));
+    assert!(!payload.set_own_application_provisional_withdrawal(true));
+    let withdrawn_encoded = payload.encode().unwrap();
+    assert_ne!(default_encoded, withdrawn_encoded);
+    let decoded_withdrawn = StoredMessagePayload::decode(&withdrawn_encoded).unwrap();
+    assert!(decoded_withdrawn.is_own_application_provisionally_withdrawn());
+    let decoded_withdrawn_json =
+        StoredMessagePayload::decode(&serde_json::to_vec(&payload).unwrap()).unwrap();
+    assert!(decoded_withdrawn_json.is_own_application_provisionally_withdrawn());
+    assert!(payload.set_own_application_provisional_withdrawal(false));
+    assert_eq!(payload.encode().unwrap(), default_encoded);
+
+    // The new fields are serde-defaulted and omitted when absent, so every
     // pre-upgrade SignedOpenMlsWire row remains decodable.
-    let legacy_signed = StoredMessagePayload::signed_openmls_wire(exact, openmls);
+    let mut legacy_signed = StoredMessagePayload::signed_openmls_wire(exact, openmls);
+    assert!(!legacy_signed.set_own_application_provisional_withdrawal(true));
     let legacy_json = serde_json::to_value(&legacy_signed).unwrap();
     assert!(
         legacy_json["message"]
             .get("own_application_stamp")
             .is_none()
     );
+    assert!(
+        legacy_json["message"]
+            .get("provisional_losing_branch_withdrawal")
+            .is_none()
+    );
     let decoded_legacy =
         StoredMessagePayload::decode(&serde_json::to_vec(&legacy_json).unwrap()).unwrap();
     assert!(decoded_legacy.own_application_stamp().is_none());
+    assert!(!decoded_legacy.is_own_application_provisionally_withdrawn());
 }
 
 #[test]

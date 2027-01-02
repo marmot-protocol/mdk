@@ -1890,6 +1890,377 @@ fn branch_selection_withdrawal_reason_matches_the_engine_variant() {
         ),
         BRANCH_SELECTION_WITHDRAWAL_REASON
     );
+    assert_eq!(
+        format!(
+            "{:?}",
+            cgka_traits::engine::AppMessageInvalidationReason::LosingBranch
+        ),
+        LOSING_BRANCH_WITHDRAWAL_REASON
+    );
+}
+
+#[test]
+fn clear_losing_branch_withdrawal_revives_only_processed_sent_rows() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let group_id = crate::base::test_support::gid(0x41);
+    let group_hex = hex::encode(group_id.as_slice());
+
+    let put_msg = |source_hex: &str, state: MessageState| {
+        use cgka_traits::storage::MessageStorage;
+        let _ = store.put_group(&crate::base::test_support::sample_group(
+            group_id.clone(),
+            2,
+            1,
+        ));
+        let id = cgka_traits::types::MessageId::new(hex::decode(source_hex).unwrap());
+        let mut record = crate::base::test_support::sample_message(id, group_id.clone(), 2);
+        record.state = state;
+        store.put_message(&record).unwrap();
+    };
+    let put_app_row = |msg_id: &str,
+                       source_hex: &str,
+                       direction: &str,
+                       kind: u64,
+                       tags: Vec<Vec<String>>,
+                       plaintext: &str| {
+        app.record_app_event(&StoredAppEvent {
+            message_id_hex: msg_id.to_owned(),
+            source_message_id_hex: Some(source_hex.to_owned()),
+            direction: direction.to_owned(),
+            group_id_hex: group_hex.clone(),
+            sender: "aa".repeat(32),
+            plaintext: plaintext.to_owned(),
+            kind,
+            tags,
+            source_epoch: Some(2),
+            recorded_at: 100,
+            received_at: 100,
+            origin_commit_id: None,
+            moderation_grant: false,
+        })
+        .unwrap();
+    };
+
+    // Base canonical message that a losing-branch reaction targets.
+    put_msg("10".repeat(32).as_str(), MessageState::Processed);
+    put_app_row(
+        "canonical-target",
+        &"10".repeat(32),
+        "sent",
+        MARMOT_APP_EVENT_KIND_CHAT,
+        Vec::new(),
+        "canonical",
+    );
+
+    // 1) Sent chat + sent reaction whose branch revived (`Processed`): MUST revive.
+    let revived_chat_src = "11".repeat(32);
+    let revived_react_src = "12".repeat(32);
+    put_msg(&revived_chat_src, MessageState::Processed);
+    put_msg(&revived_react_src, MessageState::Processed);
+    put_app_row(
+        "revived-chat",
+        &revived_chat_src,
+        "sent",
+        MARMOT_APP_EVENT_KIND_CHAT,
+        Vec::new(),
+        "my revived chat",
+    );
+    put_app_row(
+        "revived-react",
+        &revived_react_src,
+        "sent",
+        MARMOT_APP_EVENT_KIND_REACTION,
+        vec![vec!["e".to_owned(), "canonical-target".to_owned()]],
+        "🔥",
+    );
+    app.invalidate_app_event_by_source(&revived_chat_src, LOSING_BRANCH_WITHDRAWAL_REASON)
+        .unwrap();
+    app.invalidate_app_event_by_source(&revived_react_src, LOSING_BRANCH_WITHDRAWAL_REASON)
+        .unwrap();
+
+    // 2) Sent chat still parked (`ConvergenceDeferred`): MUST stay tombstoned.
+    let parked_src = "22".repeat(32);
+    put_msg(&parked_src, MessageState::ConvergenceDeferred);
+    put_app_row(
+        "parked-chat",
+        &parked_src,
+        "sent",
+        MARMOT_APP_EVENT_KIND_CHAT,
+        Vec::new(),
+        "still parked",
+    );
+    app.invalidate_app_event_by_source(&parked_src, LOSING_BRANCH_WITHDRAWAL_REASON)
+        .unwrap();
+
+    // 3) Sent chat terminally invalidated (`EpochInvalidated`): MUST stay tombstoned.
+    let terminal_src = "33".repeat(32);
+    put_msg(&terminal_src, MessageState::EpochInvalidated);
+    put_app_row(
+        "terminal-chat",
+        &terminal_src,
+        "sent",
+        MARMOT_APP_EVENT_KIND_CHAT,
+        Vec::new(),
+        "terminal",
+    );
+    app.invalidate_app_event_by_source(&terminal_src, LOSING_BRANCH_WITHDRAWAL_REASON)
+        .unwrap();
+
+    // 4) Received chat even if engine row is `Processed`: MUST stay tombstoned.
+    let received_src = "44".repeat(32);
+    put_msg(&received_src, MessageState::Processed);
+    put_app_row(
+        "received-chat",
+        &received_src,
+        "received",
+        MARMOT_APP_EVENT_KIND_CHAT,
+        Vec::new(),
+        "peer message",
+    );
+    app.invalidate_app_event_by_source(&received_src, LOSING_BRANCH_WITHDRAWAL_REASON)
+        .unwrap();
+
+    // 5) Sent chat invalidated for `local_publish_failed`: MUST stay tombstoned.
+    let failed_src = "55".repeat(32);
+    put_msg(&failed_src, MessageState::Processed);
+    put_app_row(
+        "failed-chat",
+        &failed_src,
+        "sent",
+        MARMOT_APP_EVENT_KIND_CHAT,
+        Vec::new(),
+        "publish failed",
+    );
+    app.invalidate_app_event_by_source(&failed_src, LOCAL_PUBLISH_FAILED_REASON)
+        .unwrap();
+
+    let update = app
+        .clear_losing_branch_withdrawal_for_processed_sent_messages(&group_hex)
+        .unwrap()
+        .expect("revived sent rows must produce a projection update");
+    assert_eq!(update.group_id_hex, group_hex);
+
+    let timeline = app
+        .message_timeline(TimelineMessageQuery {
+            group_id_hex: Some(group_hex.clone()),
+            ..TimelineMessageQuery::default()
+        })
+        .unwrap()
+        .messages;
+    let status = |id: &str| {
+        timeline
+            .iter()
+            .find(|row| row.message_id_hex == id)
+            .map(|row| row.invalidation_status.clone())
+    };
+    assert_eq!(status("revived-chat"), Some(None));
+    assert_eq!(
+        timeline
+            .iter()
+            .find(|row| row.message_id_hex == "canonical-target")
+            .unwrap()
+            .reactions
+            .by_emoji
+            .get("🔥")
+            .map(Vec::len),
+        Some(1),
+        "revived sent reaction must be restored onto the target message"
+    );
+    assert_eq!(
+        status("parked-chat"),
+        Some(Some(LOSING_BRANCH_WITHDRAWAL_REASON.to_owned()))
+    );
+    assert_eq!(
+        status("terminal-chat"),
+        Some(Some(LOSING_BRANCH_WITHDRAWAL_REASON.to_owned()))
+    );
+    assert_eq!(
+        status("received-chat"),
+        Some(Some(LOSING_BRANCH_WITHDRAWAL_REASON.to_owned()))
+    );
+    assert_eq!(
+        status("failed-chat"),
+        Some(Some(LOCAL_PUBLISH_FAILED_REASON.to_owned()))
+    );
+    assert!(
+        app.clear_losing_branch_withdrawal_for_processed_sent_messages(&group_hex)
+            .unwrap()
+            .is_none(),
+        "second call must be a no-op once rows are revived"
+    );
+}
+
+#[test]
+fn diverged_sent_app_withdrawals_reports_terminal_live_and_revived_tombstoned_sent_rows() {
+    use cgka_traits::storage::MessageStorage;
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let group_id = crate::base::test_support::gid(0x7c);
+    let group_hex = hex::encode(group_id.as_slice());
+    store
+        .put_group(&crate::base::test_support::sample_group(
+            group_id.clone(),
+            10,
+            1,
+        ))
+        .unwrap();
+
+    let sample_own_app_payload = |source_hex: &str, provisionally_withdrawn: bool| {
+        let msg = cgka_traits::transport::TransportMessage {
+            id: cgka_traits::types::MessageId::new(hex::decode(source_hex).unwrap()),
+            payload: vec![1, 2, 3, 4],
+            timestamp: cgka_traits::transport::Timestamp(100),
+            causal_deps: Vec::new(),
+            source: cgka_traits::transport::TransportSource("local".into()),
+            envelope: cgka_traits::transport::TransportEnvelope::GroupMessage {
+                transport_group_id: group_id.as_slice().to_vec(),
+            },
+        };
+        let mut payload =
+            cgka_traits::message::StoredMessagePayload::signed_openmls_application_wire(
+                msg.clone(),
+                msg,
+                cgka_traits::message::OwnApplicationConvergenceStamp {
+                    sender: cgka_traits::types::MemberId::new(vec![0xaa; 32]),
+                    source_epoch_authenticator: "11".repeat(32),
+                },
+            );
+        payload.set_own_application_provisional_withdrawal(provisionally_withdrawn);
+        payload.encode().unwrap()
+    };
+    let put_msg = |source_hex: &str, epoch: u64, state: MessageState, payload: Option<Vec<u8>>| {
+        let id = cgka_traits::types::MessageId::new(hex::decode(source_hex).unwrap());
+        let mut record = crate::base::test_support::sample_message(id, group_id.clone(), epoch);
+        record.state = state;
+        if let Some(payload) = payload {
+            record.payload = payload;
+        }
+        store.put_message(&record).unwrap();
+    };
+    let put_row = |msg_id: &str, source_hex: &str, direction: &str| {
+        app.record_app_event(&StoredAppEvent {
+            group_id_hex: group_hex.clone(),
+            message_id_hex: msg_id.to_owned(),
+            source_message_id_hex: Some(source_hex.to_owned()),
+            source_epoch: Some(10),
+            direction: direction.to_owned(),
+            sender: "alice".to_owned(),
+            plaintext: msg_id.to_owned(),
+            kind: MARMOT_APP_EVENT_KIND_CHAT,
+            tags: Vec::new(),
+            recorded_at: 100,
+            received_at: 100,
+            origin_commit_id: None,
+            moderation_grant: false,
+        })
+        .unwrap();
+    };
+
+    // 1) Live sent row with terminal `EpochInvalidated`: MUST be in `to_withdraw`.
+    let terminal_live = "a1".repeat(32);
+    put_msg(&terminal_live, 9, MessageState::EpochInvalidated, None);
+    put_row("terminal-live", &terminal_live, "sent");
+
+    // 2) Live sent row parked `ConvergenceDeferred` WITH durable provisional
+    //    withdrawal flag (`NonSelectedEligibleBranch`): MUST be in `to_withdraw`.
+    let parked_withdrawn = "a2".repeat(32);
+    put_msg(
+        &parked_withdrawn,
+        10,
+        MessageState::ConvergenceDeferred,
+        Some(sample_own_app_payload(&parked_withdrawn, true)),
+    );
+    put_row("parked-withdrawn", &parked_withdrawn, "sent");
+
+    // 3) Live sent row parked `ConvergenceDeferred` WITHOUT durable provisional
+    //    withdrawal flag (`NoCanonicalBranchSelected`): MUST stay live.
+    let deferred_unselected = "a3".repeat(32);
+    put_msg(
+        &deferred_unselected,
+        10,
+        MessageState::ConvergenceDeferred,
+        Some(sample_own_app_payload(&deferred_unselected, false)),
+    );
+    put_row("deferred-unselected", &deferred_unselected, "sent");
+
+    // 4) Already-invalidated sent row with `EpochInvalidated`: no disagreement.
+    let terminal_done = "a4".repeat(32);
+    put_msg(&terminal_done, 9, MessageState::EpochInvalidated, None);
+    put_row("terminal-done", &terminal_done, "sent");
+    app.invalidate_app_event_by_source(&terminal_done, LOSING_BRANCH_WITHDRAWAL_REASON)
+        .unwrap();
+
+    // 5) Live received row with `EpochInvalidated`: excluded (sent-only query).
+    let received_live = "a5".repeat(32);
+    put_msg(&received_live, 9, MessageState::EpochInvalidated, None);
+    put_row("received-live", &received_live, "received");
+
+    // 6) Tombstoned (`LosingBranch`) sent row back at `Processed` far below
+    //    the tip (epoch 1 while group tip is 10): MUST still put `group_hex`
+    //    in `to_revive_groups` with no epoch window cutoff.
+    let revived_sent = "a6".repeat(32);
+    put_msg(&revived_sent, 1, MessageState::Processed, None);
+    put_row("revived-sent", &revived_sent, "sent");
+    app.invalidate_app_event_by_source(&revived_sent, LOSING_BRANCH_WITHDRAWAL_REASON)
+        .unwrap();
+
+    // 7) Legacy format-1 rows (`storage_format = 1, record IS NOT NULL,
+    //    payload IS NULL`, preserved by migration 0047): a terminal legacy
+    //    `EpochInvalidated` row MUST withdraw without failing on NULL payload,
+    //    an unmarked legacy `ConvergenceDeferred` row MUST stay live, and both
+    //    MUST NOT abort enumeration of the format-2 rows above.
+    let legacy_terminal = "a8".repeat(32);
+    let legacy_deferred = "a9".repeat(32);
+    {
+        let conn = store.lock().unwrap();
+        let epoch_invalidated =
+            crate::base::codec::message_state_to_i64(MessageState::EpochInvalidated);
+        let deferred = crate::base::codec::message_state_to_i64(MessageState::ConvergenceDeferred);
+        for (source_hex, state) in [
+            (&legacy_terminal, epoch_invalidated),
+            (&legacy_deferred, deferred),
+        ] {
+            conn.execute(
+                "INSERT INTO cgka_messages
+                     (id, group_id, epoch, state, storage_format, record, payload)
+                 VALUES (?1, ?2, 9, ?3, 1, x'00', NULL)",
+                rusqlite::params![hex::decode(source_hex).unwrap(), group_id.as_slice(), state],
+            )
+            .unwrap();
+        }
+    }
+    put_row("legacy-terminal", &legacy_terminal, "sent");
+    put_row("legacy-deferred", &legacy_deferred, "sent");
+
+    let divergence = app.diverged_sent_app_withdrawals().unwrap();
+    assert_eq!(
+        divergence.to_withdraw,
+        vec![
+            terminal_live.clone(),
+            parked_withdrawn.clone(),
+            legacy_terminal.clone(),
+        ]
+    );
+    assert_eq!(divergence.to_revive_groups, vec![group_hex.clone()]);
+
+    // Reconcile both sides -> second call reports empty.
+    for source_hex in [&terminal_live, &parked_withdrawn, &legacy_terminal] {
+        app.invalidate_app_event_by_source(source_hex, LOSING_BRANCH_WITHDRAWAL_REASON)
+            .unwrap();
+    }
+    app.clear_losing_branch_withdrawal_for_processed_sent_messages(&group_hex)
+        .unwrap();
+    assert!(app.diverged_sent_app_withdrawals().unwrap().is_empty());
+
+    // Non-LosingBranch tombstones (`local_publish_failed`) stay out.
+    let failed_sent = "a7".repeat(32);
+    put_msg(&failed_sent, 9, MessageState::Processed, None);
+    put_row("failed-sent", &failed_sent, "sent");
+    app.invalidate_app_event_by_source(&failed_sent, LOCAL_PUBLISH_FAILED_REASON)
+        .unwrap();
+    assert!(app.diverged_sent_app_withdrawals().unwrap().is_empty());
 }
 
 /// Seed a group plus one commit row in `cgka_messages` under `commit_hex`, in

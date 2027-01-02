@@ -19646,6 +19646,208 @@ async fn account_open_repairs_a_branch_selection_announcement_a_crash_lost() {
     drop(reopened);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_open_repairs_sent_app_withdrawal_and_out_of_window_revival_a_crash_lost() {
+    use cgka_traits::storage::MessageStorage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (account, _, app, mut client) =
+        scripted_client(&dir, "alice", &["wss://crash-sent-app.example"]).await;
+    let group_id = create_test_group(&mut client, "crash sent app repair", &[]).await;
+    let group_id_hex = hex::encode(group_id.as_slice());
+
+    // Advance the group past the 5-epoch rewind window so the revived sent row
+    // at epoch 1 sits well below `tip - 5`.
+    for step in 0..8 {
+        client
+            .update_group_profile(&group_id, Some(&format!("epoch-{step}")), None)
+            .await
+            .unwrap();
+    }
+
+    let make_own_app_payload = |id: &MessageId, provisionally_withdrawn: bool| {
+        let wire = cgka_traits::transport::TransportMessage {
+            id: id.clone(),
+            payload: vec![1, 2, 3, 4],
+            timestamp: cgka_traits::transport::Timestamp(10),
+            causal_deps: Vec::new(),
+            source: cgka_traits::transport::TransportSource("crash".into()),
+            envelope: cgka_traits::transport::TransportEnvelope::GroupMessage {
+                transport_group_id: group_id.as_slice().to_vec(),
+            },
+        };
+        let mut payload =
+            cgka_traits::message::StoredMessagePayload::signed_openmls_application_wire(
+                wire.clone(),
+                wire,
+                cgka_traits::message::OwnApplicationConvergenceStamp {
+                    sender: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
+                    source_epoch_authenticator: "11".repeat(32),
+                },
+            );
+        payload.set_own_application_provisional_withdrawal(provisionally_withdrawn);
+        payload.encode().unwrap()
+    };
+
+    let parked_withdrawn = MessageId::new(vec![0xD1; 32]);
+    let parked_unselected = MessageId::new(vec![0xD2; 32]);
+    let revived_old = MessageId::new(vec![0xD3; 32]);
+
+    {
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+        for (msg_id, src, epoch, text) in [
+            (
+                "sent-parked-withdrawn",
+                &parked_withdrawn,
+                8_u64,
+                "lost on fork",
+            ),
+            (
+                "sent-parked-unselected",
+                &parked_unselected,
+                8_u64,
+                "unselected pass",
+            ),
+            (
+                "sent-revived-old",
+                &revived_old,
+                1_u64,
+                "revived before 8 epochs",
+            ),
+        ] {
+            app_storage
+                .record_app_event(&storage_sqlite::StoredAppEvent {
+                    group_id_hex: group_id_hex.clone(),
+                    message_id_hex: msg_id.to_owned(),
+                    source_message_id_hex: Some(hex::encode(src.as_slice())),
+                    source_epoch: Some(epoch),
+                    direction: "sent".to_owned(),
+                    sender: account.account_id_hex.clone(),
+                    plaintext: text.to_owned(),
+                    kind: cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
+                    tags: Vec::new(),
+                    recorded_at: 100 + epoch,
+                    received_at: 100 + epoch,
+                    origin_commit_id: None,
+                    moderation_grant: false,
+                })
+                .unwrap();
+        }
+        // The revived message was previously withdrawn before Pass 2 revived it.
+        app_storage
+            .invalidate_app_event_by_source(
+                &hex::encode(revived_old.as_slice()),
+                storage_sqlite::LOSING_BRANCH_WITHDRAWAL_REASON,
+            )
+            .unwrap();
+
+        // Simulate crash after convergence apply committed durable engine
+        // dispositions before `events_buf` was drained into `app_events`:
+        // - `parked_withdrawn`: `ConvergenceDeferred` + durable provisional flag
+        // - `parked_unselected`: `ConvergenceDeferred` with flag = false
+        // - `revived_old`: `Processed` at epoch 1 (well below tip - 5) with no
+        //   origin-commit system row divergence
+        for (id, epoch, state, payload) in [
+            (
+                &parked_withdrawn,
+                8_u64,
+                cgka_traits::message::MessageState::ConvergenceDeferred,
+                make_own_app_payload(&parked_withdrawn, true),
+            ),
+            (
+                &parked_unselected,
+                8_u64,
+                cgka_traits::message::MessageState::ConvergenceDeferred,
+                make_own_app_payload(&parked_unselected, false),
+            ),
+            (
+                &revived_old,
+                1_u64,
+                cgka_traits::message::MessageState::Processed,
+                make_own_app_payload(&revived_old, false),
+            ),
+        ] {
+            storage
+                .put_message(&cgka_traits::message::MessageRecord {
+                    id: id.clone(),
+                    group_id: group_id.clone(),
+                    epoch: cgka_traits::EpochId(epoch),
+                    state,
+                    payload,
+                    deferred_peel: None,
+                })
+                .unwrap();
+        }
+    }
+    drop(client);
+
+    let status = |msg_id: &str| {
+        app.account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .message_timeline(storage_sqlite::TimelineMessageQuery {
+                group_id_hex: Some(group_id_hex.clone()),
+                ..storage_sqlite::TimelineMessageQuery::default()
+            })
+            .unwrap()
+            .messages
+            .into_iter()
+            .find(|row| row.message_id_hex == msg_id)
+            .map(|row| row.invalidation_status)
+    };
+    assert_eq!(status("sent-parked-withdrawn"), Some(None));
+    assert_eq!(status("sent-parked-unselected"), Some(None));
+    assert_eq!(
+        status("sent-revived-old"),
+        Some(Some(
+            storage_sqlite::LOSING_BRANCH_WITHDRAWAL_REASON.to_owned()
+        ))
+    );
+
+    // Reopen account -> `reconcile_branch_selection_withdrawals` repairs both
+    // lost announcements while leaving the unselected-pass row live.
+    let reopened = client_on_app_relay_plane(&app, "alice").await;
+    assert_eq!(
+        status("sent-parked-withdrawn"),
+        Some(Some(
+            storage_sqlite::LOSING_BRANCH_WITHDRAWAL_REASON.to_owned()
+        )),
+        "lost provisional withdrawal must be repaired on reopen"
+    );
+    assert_eq!(
+        status("sent-parked-unselected"),
+        Some(None),
+        "unselected-pass ConvergenceDeferred row must remain live on reopen"
+    );
+    assert_eq!(
+        status("sent-revived-old"),
+        Some(None),
+        "lost revival below tip - 5 must still be repaired on reopen"
+    );
+    drop(reopened);
+
+    // Fixed point on second reopen.
+    assert!(
+        app.account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .diverged_sent_app_withdrawals()
+            .unwrap()
+            .is_empty()
+    );
+    let reopened = client_on_app_relay_plane(&app, "alice").await;
+    assert_eq!(
+        status("sent-parked-withdrawn"),
+        Some(Some(
+            storage_sqlite::LOSING_BRANCH_WITHDRAWAL_REASON.to_owned()
+        ))
+    );
+    assert_eq!(status("sent-parked-unselected"), Some(None));
+    assert_eq!(status("sent-revived-old"), Some(None));
+    drop(reopened);
+}
+
 /// Shape 3 — a batch whose verdict on one commit FLIPS. A withdrawal and a
 /// revalidation of the same commit are opposite answers to one question, and a
 /// multi-pass batch can carry both: pass A re-adopts a parked commit (emitting

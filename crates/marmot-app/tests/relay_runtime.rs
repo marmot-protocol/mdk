@@ -19666,6 +19666,289 @@ async fn delete_message_scrubs_locally_immediately_and_peer_scrubs_past_rollback
     );
 }
 
+/// End-to-end regression for losing-branch own application messages: when an
+/// author sends a chat message and a reaction on a branch that later loses
+/// convergence, the author's own timeline must withdraw/tombstone both just
+/// like every peer that observed the losing branch, while keeping pre-fork own
+/// messages live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn losing_branch_withdraws_authors_own_chat_and_reaction_on_timeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    home.create_account("bob").unwrap();
+    home.create_account("carol").unwrap();
+
+    // Keep a non-zero quiescence window under `test-policy-overrides` too so
+    // both commits of Branch B fold into the first convergence pass while
+    // alice's own losing-branch messages are still `Sent` (not yet `Processed`).
+    let (_relay, app, _url) =
+        mock_app_with(&dir, |config| config.with_dev_settlement_quiescence_ms(100)).await;
+    let mut bob = app.client("bob").await.unwrap();
+    bob.publish_key_package().await.unwrap();
+    let mut carol = app.client("carol").await.unwrap();
+    carol.publish_key_package().await.unwrap();
+    let mut alice = app.client("alice").await.unwrap();
+
+    let group_id = create_client_group(&mut alice, "own losing branch", &["bob", "carol"]).await;
+    let group_hex = hex::encode(group_id.as_slice());
+    bob.sync().await.unwrap();
+    carol.sync().await.unwrap();
+
+    // Promote bob to co-admin and settle all three at epoch 2.
+    alice.promote_admin(&group_id, "bob").await.unwrap();
+    let shared_epoch = alice.group_mls_state(&group_id).unwrap().epoch;
+    sync_to_epoch(&mut bob, &group_id, shared_epoch).await;
+    sync_to_epoch(&mut carol, &group_id, shared_epoch).await;
+
+    // Author a canonical pre-fork message on the shared epoch.
+    let pre_fork_id = alice
+        .send(&group_id, b"canonical before fork")
+        .await
+        .unwrap()
+        .message_ids
+        .remove(0);
+    bob.sync().await.unwrap();
+    carol.sync().await.unwrap();
+
+    // Fork at `shared_epoch`: alice commits on Branch A and sends both a chat
+    // message and a reaction to `pre_fork_id`; carol observes Branch A.
+    alice
+        .update_group_profile(&group_id, Some("alice losing branch"), None)
+        .await
+        .unwrap();
+    let losing_epoch = alice.group_mls_state(&group_id).unwrap().epoch;
+    let losing_msg_id = alice
+        .send(&group_id, b"authored on losing branch")
+        .await
+        .unwrap()
+        .message_ids
+        .remove(0);
+    alice
+        .react_to_message(&group_id, &pre_fork_id, "🔥")
+        .await
+        .unwrap();
+    sync_to_epoch(&mut carol, &group_id, losing_epoch).await;
+
+    let timeline_row = |label: &str, msg_id: &str| {
+        app.timeline_messages_with_query(
+            label,
+            storage_sqlite::TimelineMessageQuery {
+                group_id_hex: Some(group_hex.clone()),
+                ..storage_sqlite::TimelineMessageQuery::default()
+            },
+        )
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|row| row.message_id_hex == msg_id)
+    };
+
+    for label in ["alice", "carol"] {
+        let losing_before = timeline_row(label, &losing_msg_id)
+            .expect("losing-branch message is initially visible");
+        assert_eq!(losing_before.invalidation_status, None);
+        let pre_fork_before = timeline_row(label, &pre_fork_id).expect("pre-fork message visible");
+        assert_eq!(
+            pre_fork_before.reactions.by_emoji.get("🔥").map(Vec::len),
+            Some(1)
+        );
+    }
+
+    // Bob (still on `shared_epoch`) commits two epochs on Branch B so Branch B
+    // deterministically wins convergence by commit depth.
+    bob.update_group_profile(&group_id, Some("bob winning 1"), None)
+        .await
+        .unwrap();
+    bob.update_group_profile(&group_id, Some("bob winning 2"), None)
+        .await
+        .unwrap();
+    let winning_epoch = bob.group_mls_state(&group_id).unwrap().epoch;
+    assert!(winning_epoch > losing_epoch);
+
+    // Partition heals: both alice (the author) and carol (the peer) converge
+    // onto Branch B.
+    sync_to_epoch(&mut alice, &group_id, winning_epoch).await;
+    sync_to_epoch(&mut carol, &group_id, winning_epoch).await;
+
+    for label in ["alice", "carol"] {
+        let losing_after = timeline_row(label, &losing_msg_id)
+            .expect("withdrawn losing-branch row stays as a tombstone");
+        assert_eq!(
+            losing_after.invalidation_status.as_deref(),
+            Some("LosingBranch"),
+            "{label}'s timeline must withdraw the losing-branch chat message"
+        );
+        let pre_fork_after =
+            timeline_row(label, &pre_fork_id).expect("pre-fork message must stay on timeline");
+        assert_eq!(
+            pre_fork_after.invalidation_status, None,
+            "{label}'s pre-fork canonical message must stay live"
+        );
+        assert!(
+            pre_fork_after.reactions.by_emoji.is_empty(),
+            "{label}'s timeline must retract the losing-branch reaction: {:?}",
+            pre_fork_after.reactions.by_emoji
+        );
+    }
+
+    assert!(
+        timeline_row("bob", &losing_msg_id).is_none(),
+        "bob never observed the losing-branch message"
+    );
+    let bob_pre_fork = timeline_row("bob", &pre_fork_id).expect("bob has pre-fork message");
+    assert_eq!(bob_pre_fork.invalidation_status, None);
+    assert!(bob_pre_fork.reactions.by_emoji.is_empty());
+}
+
+/// End-to-end two-pass revival regression: when an author's branch loses
+/// Pass 1 (provisionally withdrawing their own chat message and reaction on
+/// their timeline while keeping them `ConvergenceDeferred` in the engine) and
+/// a co-admin later extends that branch so it wins Pass 2, the author's
+/// timeline must restore both the chat message and reaction alongside peers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revived_branch_restores_authors_withdrawn_chat_and_reaction_on_timeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    home.create_account("bob").unwrap();
+    home.create_account("carol").unwrap();
+    home.create_account("dave").unwrap();
+
+    let (_relay, app, _url) =
+        mock_app_with(&dir, |config| config.with_dev_settlement_quiescence_ms(100)).await;
+    let mut bob = app.client("bob").await.unwrap();
+    bob.publish_key_package().await.unwrap();
+    let mut carol = app.client("carol").await.unwrap();
+    carol.publish_key_package().await.unwrap();
+    let mut dave = app.client("dave").await.unwrap();
+    dave.publish_key_package().await.unwrap();
+    let mut alice = app.client("alice").await.unwrap();
+
+    let group_id =
+        create_client_group(&mut alice, "own branch revival", &["bob", "carol", "dave"]).await;
+    let group_hex = hex::encode(group_id.as_slice());
+    bob.sync().await.unwrap();
+    carol.sync().await.unwrap();
+    dave.sync().await.unwrap();
+
+    // Promote bob and dave to co-admins and settle all four on the shared epoch.
+    alice.promote_admin(&group_id, "bob").await.unwrap();
+    alice.promote_admin(&group_id, "dave").await.unwrap();
+    let shared_epoch = alice.group_mls_state(&group_id).unwrap().epoch;
+    sync_to_epoch(&mut bob, &group_id, shared_epoch).await;
+    sync_to_epoch(&mut carol, &group_id, shared_epoch).await;
+    sync_to_epoch(&mut dave, &group_id, shared_epoch).await;
+
+    let pre_fork_id = alice
+        .send(&group_id, b"canonical target before fork")
+        .await
+        .unwrap()
+        .message_ids
+        .remove(0);
+    bob.sync().await.unwrap();
+    carol.sync().await.unwrap();
+    dave.sync().await.unwrap();
+
+    // Fork: alice commits on Branch A and authors a chat + reaction; dave
+    // catches up to Branch A (holding back its extension until Pass 2).
+    alice
+        .update_group_profile(&group_id, Some("branch-a-1"), None)
+        .await
+        .unwrap();
+    let branch_a_epoch_1 = alice.group_mls_state(&group_id).unwrap().epoch;
+    let own_msg_id = alice
+        .send(&group_id, b"revivable own message")
+        .await
+        .unwrap()
+        .message_ids
+        .remove(0);
+    alice
+        .react_to_message(&group_id, &pre_fork_id, "🔥")
+        .await
+        .unwrap();
+    sync_to_epoch(&mut dave, &group_id, branch_a_epoch_1).await;
+
+    // Bob (still on `shared_epoch`) commits two epochs on Branch B so Branch B
+    // wins Pass 1 by depth.
+    bob.update_group_profile(&group_id, Some("branch-b-1"), None)
+        .await
+        .unwrap();
+    bob.update_group_profile(&group_id, Some("branch-b-2"), None)
+        .await
+        .unwrap();
+    let branch_b_epoch = bob.group_mls_state(&group_id).unwrap().epoch;
+    assert!(branch_b_epoch > branch_a_epoch_1);
+
+    let timeline_row = |label: &str, msg_id: &str| {
+        app.timeline_messages_with_query(
+            label,
+            storage_sqlite::TimelineMessageQuery {
+                group_id_hex: Some(group_hex.clone()),
+                ..storage_sqlite::TimelineMessageQuery::default()
+            },
+        )
+        .unwrap()
+        .messages
+        .into_iter()
+        .find(|row| row.message_id_hex == msg_id)
+    };
+
+    // Pass 1: alice and carol settle on Branch B. Alice withdraws her own
+    // losing-branch chat + reaction; carol parked them undelivered.
+    sync_to_epoch(&mut alice, &group_id, branch_b_epoch).await;
+    sync_to_epoch(&mut carol, &group_id, branch_b_epoch).await;
+    assert_eq!(
+        timeline_row("alice", &own_msg_id)
+            .expect("tombstoned row stays on alice's timeline")
+            .invalidation_status
+            .as_deref(),
+        Some("LosingBranch")
+    );
+    assert!(
+        timeline_row("alice", &pre_fork_id)
+            .unwrap()
+            .reactions
+            .by_emoji
+            .is_empty(),
+        "alice's losing-branch reaction must be retracted during Pass 1"
+    );
+    assert!(
+        timeline_row("carol", &own_msg_id).is_none(),
+        "carol parked alice's message undelivered during Pass 1"
+    );
+
+    // Pass 2: dave (still on Branch A) extends Branch A by two commits so
+    // Branch A reaches depth 3 > depth 2 and wins revival!
+    dave.update_group_profile(&group_id, Some("branch-a-2"), None)
+        .await
+        .unwrap();
+    dave.update_group_profile(&group_id, Some("branch-a-3"), None)
+        .await
+        .unwrap();
+    let revived_epoch = dave.group_mls_state(&group_id).unwrap().epoch;
+    assert!(revived_epoch > branch_b_epoch);
+
+    sync_to_epoch(&mut alice, &group_id, revived_epoch).await;
+    sync_to_epoch(&mut bob, &group_id, revived_epoch).await;
+    sync_to_epoch(&mut carol, &group_id, revived_epoch).await;
+
+    for label in ["alice", "bob", "carol"] {
+        let revived = timeline_row(label, &own_msg_id)
+            .unwrap_or_else(|| panic!("{label} must show the revived message after Pass 2"));
+        assert_eq!(
+            revived.invalidation_status, None,
+            "{label}'s revived message must be live (not tombstoned)"
+        );
+        let pre_fork = timeline_row(label, &pre_fork_id).unwrap();
+        assert_eq!(
+            pre_fork.reactions.by_emoji.get("🔥").map(Vec::len),
+            Some(1),
+            "{label} must show the revived losing-branch reaction after Pass 2"
+        );
+    }
+}
+
 #[path = "relay_runtime/attachment_retention.rs"]
 mod attachment_retention;
 

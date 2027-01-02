@@ -2439,6 +2439,11 @@ CREATE INDEX account_recovery_coverage_uncovers_route_generation
                  route_kind, route_id, generation, since_seconds, until_seconds
              )
              WHERE route_kind IS NOT NULL AND route_id IS NOT NULL;
+CREATE INDEX idx_app_events_sent_invalidated
+             ON app_events (invalidation_reason, group_id_hex, source_message_id_hex)
+             WHERE direction = 'sent'
+               AND source_message_id_hex IS NOT NULL
+               AND invalidated = 1;
 CREATE VIEW visible_message_timeline AS SELECT * FROM message_timeline
             WHERE sender NOT IN (SELECT public_key FROM user_blocks)
             AND group_id_hex NOT IN (SELECT group_id_hex FROM blocked_pending_invites);
